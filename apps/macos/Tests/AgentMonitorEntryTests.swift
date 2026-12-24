@@ -1,0 +1,2987 @@
+import AppKit
+import Carbon
+import Foundation
+
+// Standalone tests for ENTRY + MACUI logic:
+//   - menu bar click routing / left-click preference
+//   - actionable-only badge counting
+//   - native panel layout math across screens
+//   - grouping, source coverage, connection policy, delta/staleness guards
+//   - notification revalidation, state preservation, lock privacy and sample sanitization
+//
+// The stubs below let this test compile against the production
+// `MenuBarAndDockCoordinator.swift` without pulling in the full app target.
+
+extension Notification.Name {
+    static let openuuLanguageDidChange = Notification.Name("openuu.languageDidChange")
+}
+
+enum SidebarTab {
+    case generalSettings
+}
+
+enum L10n {
+    static func t(_ key: String) -> String { key }
+    static func f(_ key: String, _ args: CVarArg...) -> String { key }
+}
+
+final class OpenUULogger: @unchecked Sendable {
+    static let shared = OpenUULogger()
+    func info(_ tag: String, _ msg: String) {}
+    func debug(_ tag: String, _ msg: String) {}
+}
+
+enum IconCompositor {
+    @MainActor static let brandMarkIcon = NSImage(size: NSSize(width: 18, height: 18))
+}
+
+class RemoteProxyNSWindow: NSWindow {}
+
+@MainActor
+final class MainPanelCoordinator {
+    static let shared = MainPanelCoordinator()
+    static let mainPanelWindowIdentifier = NSUserInterfaceItemIdentifier("openuu.main.panel")
+    func showMainPanel(isAutoTriggered: Bool = false) {}
+}
+
+@MainActor
+final class AppState: ObservableObject {
+    @Published var showMenuBarIcon: Bool = true
+    @Published var hideDockInBackground: Bool = false
+    @Published var isHostRunning: Bool = false
+    @Published var hasActiveHostClient: Bool = false
+    @Published var myFormattedDeviceCode: String = "123 456 789"
+    @Published var myRawDeviceCode: String = "123456789"
+    var suppressAntiFraudWarning: Bool = true
+    var hasAllHostPermissions: Bool = true
+    var selectedTab: SidebarTab = .generalSettings
+
+    var backgroundPresencePrefs: BackgroundPresencePreferences {
+        BackgroundPresencePreferences(
+            showMenuBarIcon: showMenuBarIcon,
+            hideDockInBackground: hideDockInBackground
+        )
+    }
+
+    func copyMyDeviceCode() {}
+    func stopHostService() async {}
+    func refreshPermission() {}
+    func requestStartHost() {}
+    func prepareForImmediateExit() {}
+    var windowVisibilityEvents: [Bool] = []
+    var refreshSnapshotCount: Int = 0
+    func handleUserWindowVisibilityChanged(hasOpenWindows: Bool) {
+        windowVisibilityEvents.append(hasOpenWindows)
+    }
+    func refreshIdentitySnapshot(syncWanFields: Bool = false) {
+        refreshSnapshotCount += 1
+    }
+}
+
+@main
+@MainActor
+struct AgentMonitorEntryTests {
+    static let now = Date(timeIntervalSinceReferenceDate: 800_000_000)
+
+    static func require(
+        _ condition: @autoclosure () -> Bool,
+        _ message: String = "assertion failed",
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        if !condition() {
+            fputs("FAIL \(file):\(line): \(message)\n", stderr)
+            fatalError(message)
+        }
+    }
+
+    static func makeTask(
+        base: AgentMonitorTask,
+        id: String? = nil,
+        source: AgentMonitorSource? = nil,
+        projectAlias: String? = nil,
+        sessionAlias: String? = nil,
+        phase: AgentMonitorPhase? = nil,
+        waitReason: AgentMonitorWaitReason? = nil,
+        replaceWaitReason: Bool = false,
+        actionable: Bool? = nil,
+        stale: Bool? = nil,
+        resolution: AgentMonitorTaskResolution? = nil,
+        authorizationID: String? = nil,
+        authorizationRevision: Int? = nil,
+        lastProgressAt: Date? = nil
+    ) -> AgentMonitorTask {
+        AgentMonitorTask(
+            id: id ?? base.id,
+            source: source ?? base.source,
+            hostAlias: base.hostAlias,
+            projectAlias: projectAlias ?? base.projectAlias,
+            sessionAlias: sessionAlias ?? base.sessionAlias,
+            phase: phase ?? base.phase,
+            waitReason: replaceWaitReason ? waitReason : base.waitReason,
+            confidence: base.confidence,
+            coverage: base.coverage,
+            observedAt: base.observedAt,
+            updatedAt: base.updatedAt,
+            lastProgressAt: lastProgressAt ?? base.lastProgressAt,
+            actionable: actionable ?? base.actionable,
+            stale: stale ?? base.stale,
+            resolution: resolution ?? base.resolution,
+            authorizationID: authorizationID ?? base.authorizationID,
+            authorizationRevision: authorizationRevision ?? base.authorizationRevision,
+            turns: base.turns,
+            timeline: base.timeline
+        )
+    }
+
+    static func snapshot(
+        _ base: AgentMonitorSnapshot,
+        tasks: [AgentMonitorTask]? = nil,
+        authorizations: [AgentMonitorAuthorization]? = nil,
+        connection: AgentMonitorConnectionSummary? = nil,
+        watermark: UInt64? = nil,
+        streamID: String? = nil
+    ) -> AgentMonitorSnapshot {
+        var copy = base
+        if let tasks { copy.tasks = tasks }
+        if let authorizations { copy.authorizations = authorizations }
+        if let connection { copy.connection = connection }
+        if let watermark { copy.watermark = watermark }
+        if let streamID { copy.streamID = streamID }
+        return copy
+    }
+
+    static func task(_ id: String, in snapshot: AgentMonitorSnapshot) -> AgentMonitorTask {
+        guard let task = snapshot.tasks.first(where: { $0.id == id }) else {
+            fatalError("Missing task \(id)")
+        }
+        return task
+    }
+
+    static func auth(_ id: String, in snapshot: AgentMonitorSnapshot) -> AgentMonitorAuthorization {
+        guard let auth = snapshot.authorizations.first(where: { $0.id == id }) else {
+            fatalError("Missing authorization \(id)")
+        }
+        return auth
+    }
+
+    static func statusJSON(
+        connected: Bool = false,
+        logicalOpen: Bool = false,
+        authorized: Bool = false,
+        grantState: String = "none",
+        pendingSubscription: Bool = false,
+        hostAgentEnabled: Bool = true,
+        helloReceived: Bool = false,
+        helloAckAccepted: Bool = false,
+        hostGeneration: Int = 1,
+        outboxPending: Int = 0,
+        subscriptionID: String = "",
+        linkMode: String? = nil,
+        linkTransport: String? = nil,
+        rttMS: Int? = nil,
+        physicalLAN: Bool? = nil,
+        negotiatedVersion: Int? = nil,
+        negotiatedFeatures: Int? = nil
+    ) -> String {
+        func jsonString(_ value: String?) -> String {
+            guard let value else { return "null" }
+            let escaped = value
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            return "\"\(escaped)\""
+        }
+        return """
+        {
+          "connected": \(connected),
+          "subscription_id": \(jsonString(subscriptionID)),
+          "logical_open": \(logicalOpen),
+          "authorized": \(authorized),
+          "grant_state": \(jsonString(grantState)),
+          "grant_id": null,
+          "grant_revision": null,
+          "grant_expires_at_ms": null,
+          "grant_revoked_at_ms": null,
+          "hello_received": \(helloReceived),
+          "hello_ack_accepted": \(helloAckAccepted),
+          "pending_subscription": \(pendingSubscription),
+          "host_generation": \(hostGeneration),
+          "outbox_pending": \(outboxPending),
+          "negotiated_version": \(negotiatedVersion.map(String.init) ?? "null"),
+          "negotiated_features": \(negotiatedFeatures.map(String.init) ?? "null"),
+          "link_mode": \(jsonString(linkMode)),
+          "link_transport": \(jsonString(linkTransport)),
+          "rtt_ms": \(rttMS.map(String.init) ?? "null"),
+          "physical_lan": \(physicalLAN.map { $0 ? "true" : "false" } ?? "null"),
+          "host_agent_enabled": \(hostAgentEnabled)
+        }
+        """
+    }
+
+    static func grantJSON(
+        id: String,
+        subject: String,
+        issuer: String,
+        revision: Int,
+        status: String = "active",
+        revokedAtMS: Int? = nil,
+        revokeReason: String? = nil,
+        scopes: [String] = ["status.read", "codex"],
+        issuedAtMS: Int = 1_700_000_000_000,
+        expiresAtMS: Int = 1_900_000_000_000,
+        hostGeneration: Int = 1
+    ) -> String {
+        func jsonString(_ value: String?) -> String {
+            guard let value else { return "null" }
+            let escaped = value
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            return "\"\(escaped)\""
+        }
+        let scopeJSON = scopes.map { jsonString($0) }.joined(separator: ", ")
+        return """
+        {
+          "grant_id": \(jsonString(id)),
+          "subject_device_id": \(jsonString(subject)),
+          "issuer_device_id": \(jsonString(issuer)),
+          "direction": "host_to_observer",
+          "purpose": "status_projection",
+          "revision": \(revision),
+          "issued_at_ms": \(issuedAtMS),
+          "expires_at_ms": \(expiresAtMS),
+          "scopes": [\(scopeJSON)],
+          "status": \(jsonString(status)),
+          "revoked_at_ms": \(revokedAtMS.map(String.init) ?? "null"),
+          "revoke_reason": \(jsonString(revokeReason)),
+          "host_generation": \(hostGeneration)
+        }
+        """
+    }
+
+    static func grantsJSON(_ grants: [String]) -> String {
+        "{\"host_generation\":1,\"grants\":[\(grants.joined(separator: ","))]}"
+    }
+
+    static func pendingJSON(
+        pending: Bool,
+        subject: String = "observer-device-12345678",
+        mask: Int = 15,
+        scopes: [String] = ["status.read", "codex", "orca", "claude", "antigravity"],
+        expectedRevision: Int = 0,
+        expiresAtMS: Int? = 1_900_000_000_000,
+        codingMode: Bool = false
+    ) -> String {
+        func jsonString(_ value: String) -> String {
+            "\"\(value.replacingOccurrences(of: "\"", with: "\\\""))\""
+        }
+        let scopeJSON = scopes.map { jsonString($0) }.joined(separator: ", ")
+        return """
+        {
+          "pending": \(pending),
+          "subject_device_id": \(jsonString(subject)),
+          "supported_sources_mask": \(mask),
+          "scopes": [\(scopeJSON)],
+          "expected_revision": \(expectedRevision),
+          "expires_at_ms": \(expiresAtMS.map(String.init) ?? "null"),
+          "direction": "host_to_observer",
+          "purpose": "status_projection",
+          "coding_mode": \(codingMode)
+        }
+        """
+    }
+
+    // MARK: - Preferences
+
+    static func testEntryPreferences() {
+        let suiteName = "openuu.tests.agententry.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            fatalError("Unable to create isolated defaults")
+        }
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        let initial = AgentMonitorEntryPreferences.load(from: defaults)
+        require(initial.monitoringEnabled == true, "fresh installs must enable Agent monitoring by default")
+        require(initial.leftClickOpensMenu == false, "left click must default to panel when enabled")
+        require(AgentMonitorEntryPreferences().monitoringEnabled)
+
+        let enabled = initial.settingMonitoringEnabled(true)
+        require(enabled.monitoringEnabled && !enabled.leftClickOpensMenu)
+        enabled.save(to: defaults)
+        let reloaded = AgentMonitorEntryPreferences.load(from: defaults)
+        require(reloaded == enabled)
+
+        let restored = reloaded.settingLeftClickOpensMenu(true)
+        require(restored.monitoringEnabled && restored.leftClickOpensMenu)
+        restored.save(to: defaults)
+        require(AgentMonitorEntryPreferences.load(from: defaults) == restored)
+
+        let disabled = restored.settingMonitoringEnabled(false)
+        require(!disabled.monitoringEnabled && disabled.leftClickOpensMenu)
+        disabled.save(to: defaults)
+        let reloadedDisabled = AgentMonitorEntryPreferences.load(from: defaults)
+        require(!reloadedDisabled.monitoringEnabled && reloadedDisabled.leftClickOpensMenu,
+                "explicit disable must persist and restore upstream menu behavior")
+    }
+
+    // MARK: - Menu Bar Routing & Badge Policy
+
+    static func testMenuBarRouting() {
+        typealias Coordinator = MenuBarAndDockCoordinator
+
+        require(
+            Coordinator.resolveStatusItemClick(
+                monitoringEnabled: false,
+                leftClickOpensMenu: false,
+                clickKind: .primary
+            ) == .originalMenu,
+            "disabled primary click must keep upstream menu"
+        )
+        require(
+            Coordinator.resolveStatusItemClick(
+                monitoringEnabled: false,
+                leftClickOpensMenu: false,
+                clickKind: .secondary
+            ) == .originalMenu
+        )
+        require(
+            Coordinator.resolveStatusItemClick(
+                monitoringEnabled: true,
+                leftClickOpensMenu: false,
+                clickKind: .primary
+            ) == .agentPanel,
+            "enabled primary click should toggle panel"
+        )
+        require(
+            Coordinator.resolveStatusItemClick(
+                monitoringEnabled: true,
+                leftClickOpensMenu: false,
+                clickKind: .secondary
+            ) == .originalMenu,
+            "secondary click must always show original menu"
+        )
+        require(
+            Coordinator.resolveStatusItemClick(
+                monitoringEnabled: true,
+                leftClickOpensMenu: true,
+                clickKind: .primary
+            ) == .originalMenu,
+            "left click opens original menu preference restores upstream gesture"
+        )
+        require(
+            Coordinator.resolveStatusItemClick(
+                monitoringEnabled: true,
+                leftClickOpensMenu: true,
+                clickKind: .secondary
+            ) == .originalMenu
+        )
+        require(
+            Coordinator.statusClickKind(isSecondaryEvent: true) == .secondary
+        )
+        require(
+            Coordinator.statusClickKind(isSecondaryEvent: false) == .primary
+        )
+        require(Coordinator.statusBadgeText(for: 0) == nil)
+        require(Coordinator.statusBadgeText(for: 1) == "1")
+        require(Coordinator.statusBadgeText(for: 99) == "99")
+        require(Coordinator.statusBadgeText(for: 100) == "99+")
+
+        if let leftClick = NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 0
+        ) {
+            require(!Coordinator.isSecondaryStatusClick(leftClick))
+        }
+        if let controlClick = NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: .zero,
+            modifierFlags: [.control],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 0
+        ) {
+            require(Coordinator.isSecondaryStatusClick(controlClick), "Control-click is secondary")
+        }
+        if let rightClick = NSEvent.mouseEvent(
+            with: .rightMouseUp,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 0
+        ) {
+            require(Coordinator.isSecondaryStatusClick(rightClick), "right-click is secondary")
+        }
+    }
+
+    static func testActionableBadgePolicy() {
+        let base = AgentMonitorSampleData.snapshot(at: now)
+        let actionable = AgentMonitorActionableBadge.actionableTasks(
+            tasks: base.tasks,
+            authorizations: base.authorizations,
+            at: now
+        )
+        require(actionable.count == 2, "only waiting approval/input tasks are actionable")
+        require(Set(actionable.map(\.id)) == ["task-sample-approval", "task-sample-input"])
+        require(AgentMonitorActionableBadge.badgeText(for: 0) == nil, "zero badge must leave icon untouched")
+        require(AgentMonitorActionableBadge.badgeText(for: 2) == "2")
+        require(AgentMonitorActionableBadge.badgeText(for: 99) == "99")
+        require(AgentMonitorActionableBadge.badgeText(for: 100) == "99+")
+
+        let running = task("task-sample-running", in: base)
+        let approval = task("task-sample-approval", in: base)
+        let input = task("task-sample-input", in: base)
+
+        let runningButFlagged = makeTask(base: running, phase: .running, actionable: true)
+        let approvalNotActionable = makeTask(base: approval, actionable: false)
+        let approvalResolved = makeTask(base: approval, resolution: .resolved)
+        let approvalRevoked = makeTask(base: approval, resolution: .revoked)
+        let approvalWaitingStale = makeTask(
+            base: approval,
+            actionable: true,
+            stale: true,
+            lastProgressAt: now.addingTimeInterval(-1_500)
+        )
+        let failedFlagged = makeTask(base: approval, phase: .failed, actionable: true)
+        let completedFlagged = makeTask(base: approval, phase: .completed, actionable: true)
+        let unknownFlagged = makeTask(
+            base: approval,
+            phase: .unknown,
+            waitReason: nil,
+            replaceWaitReason: true,
+            actionable: true
+        )
+
+        require(
+            AgentMonitorActionableBadge.count(
+                tasks: [runningButFlagged, approvalNotActionable, approvalResolved],
+                authorizations: base.authorizations,
+                at: now
+            ) == 0,
+            "running, non-actionable, resolved tasks must not count"
+        )
+        require(
+            AgentMonitorActionableBadge.count(
+                tasks: [approvalRevoked, failedFlagged, completedFlagged, unknownFlagged],
+                authorizations: base.authorizations,
+                at: now
+            ) == 0,
+            "ended/revoked/unknown tasks must not count even if flagged"
+        )
+        require(
+            AgentMonitorActionableBadge.count(
+                tasks: [approvalWaitingStale],
+                authorizations: base.authorizations,
+                at: now
+            ) == 1,
+            "stale waiting task remains pending and needs review, not silently resolved"
+        )
+        require(
+            AgentMonitorActionableBadge.count(
+                tasks: [approval, input],
+                authorizations: base.authorizations,
+                at: now.addingTimeInterval(90_000)
+            ) == 0,
+            "expired authorizations must not contribute to actionable badge"
+        )
+        require(
+            AgentMonitorActionableBadge.count(
+                tasks: [approval],
+                authorizations: [],
+                at: now
+            ) == 0,
+            "missing authorization must not contribute to badge"
+        )
+        require(approvalWaitingStale.needsReview(at: now))
+        require(approvalWaitingStale.phase == .waitingApproval, "stale must not rewrite phase")
+        require(approvalWaitingStale.phase.isWaitingForAction)
+        require(approvalWaitingStale.group == .pending)
+        require(makeTask(base: approval, phase: .unknown, waitReason: nil, replaceWaitReason: true).group == .abnormal)
+        require(makeTask(base: approval, phase: .stoppedUnconfirmed, waitReason: nil, replaceWaitReason: true).group == .abnormal)
+        require(makeTask(base: approval, phase: .background, waitReason: nil, replaceWaitReason: true).group == .running)
+        require(makeTask(base: approval, phase: .loaded, waitReason: nil, replaceWaitReason: true).group == .running)
+        require(makeTask(base: approval, phase: .completed, waitReason: nil, replaceWaitReason: true).group == .ended)
+        require(approvalResolved.group == .ended)
+        require(approvalRevoked.group == .ended)
+    }
+
+    // MARK: - Layout Math
+
+    static func testPanelLayoutMath() {
+        let primary = AgentMonitorScreenGeometry(
+            frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 875)
+        )
+        let secondaryLeft = AgentMonitorScreenGeometry(
+            frame: CGRect(x: -1920, y: 0, width: 1920, height: 1080),
+            visibleFrame: CGRect(x: -1920, y: 0, width: 1920, height: 1055)
+        )
+        let rightScreen = AgentMonitorScreenGeometry(
+            frame: CGRect(x: 1440, y: 0, width: 1920, height: 1080),
+            visibleFrame: CGRect(x: 1440, y: 0, width: 1920, height: 1055)
+        )
+        let screens = [primary, secondaryLeft, rightScreen]
+
+        let primaryAnchor = CGRect(x: 1398, y: 876, width: 24, height: 24)
+        let selectedPrimary = AgentMonitorPanelLayout.screenGeometry(for: primaryAnchor, screens: screens)
+        require(selectedPrimary == primary, "anchor must select the screen it lives on")
+        let primaryFrame = AgentMonitorPanelLayout.targetFrame(
+            anchorRect: primaryAnchor,
+            visibleFrame: primary.visibleFrame
+        )
+        require(primaryFrame.width == 620, "default width should be 620 pt when it fits")
+        require(primaryFrame.height == 680, "default height should be 680 pt when it fits")
+        require(primaryFrame.minX >= 8 && primaryFrame.maxX <= 1440 - 8, "right-edge clamp required")
+        require(primaryFrame.minY >= 8 && primaryFrame.maxY <= 875 - 8, "vertical bounds clamp required")
+        require(primaryFrame.maxX == 1432, "anchored near right edge should align to trailing margin")
+
+        let secondaryAnchor = CGRect(x: -44, y: 1056, width: 24, height: 24)
+        let selectedSecondary = AgentMonitorPanelLayout.screenGeometry(for: secondaryAnchor, screens: screens)
+        require(selectedSecondary == secondaryLeft, "negative-coordinate secondary screen must be supported")
+        let secondaryFrame = AgentMonitorPanelLayout.targetFrame(
+            anchorRect: secondaryAnchor,
+            visibleFrame: secondaryLeft.visibleFrame
+        )
+        require(secondaryFrame.minX >= -1920 + 8 && secondaryFrame.maxX <= -8)
+        require(secondaryFrame.maxX == -8, "secondary screen trailing clamp expected")
+        require(secondaryFrame.minY >= 8 && secondaryFrame.maxY <= 1055 - 8)
+
+        let rightAnchor = CGRect(x: 3310, y: 1056, width: 24, height: 24)
+        let selectedRight = AgentMonitorPanelLayout.screenGeometry(for: rightAnchor, screens: screens)
+        require(selectedRight == rightScreen, "third screen selection expected")
+        let rightFrame = AgentMonitorPanelLayout.targetFrame(
+            anchorRect: rightAnchor,
+            visibleFrame: rightScreen.visibleFrame
+        )
+        require(rightFrame.minX >= 1448 && rightFrame.maxX <= 3352)
+
+        let tiny = AgentMonitorScreenGeometry(
+            frame: CGRect(x: 0, y: 0, width: 500, height: 500),
+            visibleFrame: CGRect(x: 0, y: 0, width: 500, height: 500)
+        )
+        let tinyFrame = AgentMonitorPanelLayout.targetFrame(
+            anchorRect: CGRect(x: 450, y: 480, width: 24, height: 24),
+            visibleFrame: tiny.visibleFrame
+        )
+        require(tinyFrame.width == 484, "panel width must shrink to visible frame")
+        require(tinyFrame.height == 484, "panel height must shrink to visible frame")
+        require(tinyFrame.minX >= 8 && tinyFrame.maxX <= 492)
+        require(tinyFrame.minY >= 8 && tinyFrame.maxY <= 492)
+
+        let autoHideVisible = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let autoHideAnchor = CGRect(x: 1398, y: 876, width: 24, height: 24)
+        let autoHideFrame = AgentMonitorPanelLayout.targetFrame(
+            anchorRect: autoHideAnchor,
+            visibleFrame: autoHideVisible
+        )
+        require(autoHideFrame.maxY <= autoHideAnchor.minY, "panel must stay below the icon when menu bar overlays")
+
+        let notchVisible = CGRect(x: 0, y: 0, width: 1512, height: 944)
+        let notchAnchor = CGRect(x: 1460, y: 945, width: 24, height: 24)
+        let notchFrame = AgentMonitorPanelLayout.targetFrame(
+            anchorRect: notchAnchor,
+            visibleFrame: notchVisible
+        )
+        require(notchFrame.maxY <= notchAnchor.minY)
+        require(notchFrame.minY >= 8 && notchFrame.maxY <= 936)
+        require(notchFrame.minX >= 8 && notchFrame.maxX <= 1504)
+
+        let distantAnchor = CGRect(x: 10_000, y: 10_000, width: 24, height: 24)
+        require(
+            AgentMonitorPanelLayout.screenGeometry(for: distantAnchor, screens: screens) == rightScreen,
+            "nearest-screen fallback expected"
+        )
+    }
+
+    // MARK: - Grouping, Search & Source Coverage
+
+    static func testGroupingSearchAndSourceCoverage() {
+        let base = AgentMonitorSampleData.snapshot(at: now)
+        let model = AgentMonitorPanelModel(snapshot: base, now: now)
+
+        require(model.count(for: .pending) == 2)
+        require(model.count(for: .abnormal) == 2)
+        require(model.count(for: .running) == 2)
+        require(model.count(for: .ended) == 1)
+        require(model.actionableCount == 2)
+        require(model.unreadCount == 2)
+        require(model.selectedGroup == .pending)
+        require(model.selectedTaskID == "task-sample-approval")
+        require(model.onlineDeviceCount == 2, "expired authorization must not count as online")
+
+        let pending = model.visibleTasks(for: .pending)
+        require(pending.map(\.id) == ["task-sample-approval", "task-sample-input"])
+        require(model.visibleTasks(for: .abnormal).map(\.id).sorted() == ["task-sample-failed", "task-sample-limited"])
+        require(model.visibleTasks(for: .running).map(\.id).sorted() == ["task-sample-review", "task-sample-running"])
+        require(model.visibleTasks(for: .ended).map(\.id) == ["task-sample-completed"])
+
+        model.setSearchText("示例项目 C")
+        require(model.visibleTasks(for: .running).map(\.id) == ["task-sample-running"])
+        require(model.visibleTasks(for: .pending).isEmpty)
+        model.setSearchText("claude")
+        require(model.visibleTasks(for: .pending).map(\.id) == ["task-sample-input"])
+        require(model.visibleTasks(for: .abnormal).map(\.id) == ["task-sample-failed"])
+        model.setSearchText("prompt")
+        require(model.visibleTasks(for: .pending).isEmpty, "no forbidden content is searchable")
+        model.setSearchText("")
+        model.setSourceFilter(.orca)
+        require(model.visibleTasks(for: .running).map(\.id) == ["task-sample-running"])
+        require(model.visibleTasks(for: .pending).isEmpty)
+        model.setSourceFilter(nil)
+        model.toggleUnreadOnly()
+        require(model.visibleTasks(for: .pending).count == 2)
+        require(model.visibleTasks(for: .running).isEmpty)
+        model.toggleUnreadOnly()
+
+        model.selectTask("task-sample-input")
+        require(model.unreadCount == 1)
+        require(model.unreadTaskIDs.contains("task-sample-approval"))
+        require(model.selectedTaskID == "task-sample-input")
+        model.selectGroup(.running)
+        require(model.selectedGroup == .running)
+        require(model.selectedTaskID == "task-sample-running", "group switch should select most recently updated task")
+        model.selectTask("task-sample-running")
+        require(model.selectedTaskID == "task-sample-running")
+
+        let coverage = model.sourceCoverage
+        require(coverage.map(\.source) == [.codex, .orca, .claudeCode, .antigravity])
+        require(coverage.map(\.status) == [.ok, .ok, .degraded, .offline])
+        require(model.sourceCoverageSummary.availableCount == 3)
+        require(model.sourceCoverageSummary.offlineCount == 1)
+        require(model.sourceCoverageSummary.summaryText == "3 / 4 来源可用")
+        require(model.sourceHealth(for: .claudeCode).coverage.contains("仅阶段"))
+        require(model.sourceHealth(for: .antigravity).status == .offline)
+
+        var partial = base
+        partial.sources = [base.sources[0]]
+        let partialModel = AgentMonitorPanelModel(snapshot: partial, now: now)
+        require(partialModel.sourceCoverage.count == 4)
+        require(partialModel.sourceCoverage.map(\.source) == [.codex, .orca, .claudeCode, .antigravity])
+        require(partialModel.sourceCoverage.map(\.status) == [.ok, .unknown, .unknown, .unknown])
+        require(partialModel.sourceCoverageSummary.unknownCount == 3)
+        require(partialModel.sourceCoverageSummary.availableCount == 1)
+        for missing in partialModel.sourceCoverage.dropFirst() {
+            require(!missing.coverage.isEmpty && missing.confidence == .unknown)
+        }
+
+        let review = task("task-sample-review", in: base)
+        let running = task("task-sample-running", in: base)
+        require(review.needsReview(at: now), "stale background task must be flagged for review")
+        require(!running.needsReview(at: now))
+        let borderline = makeTask(base: running, lastProgressAt: now.addingTimeInterval(-1_199))
+        require(!borderline.needsReview(at: now))
+        let overdue = makeTask(base: running, lastProgressAt: now.addingTimeInterval(-1_200))
+        require(overdue.needsReview(at: now), "20 minutes without progress requires review")
+        require(overdue.phase == .running, "overdue must not be rewritten to failed/completed")
+    }
+
+    // MARK: - Connection & Cost Policy
+
+    static func testConnectionAndCostPolicy() {
+        let base = AgentMonitorSampleData.snapshot(at: now)
+        let model = AgentMonitorPanelModel(snapshot: base, now: now)
+
+        require(model.connection.mode == .followOpenUU)
+        require(model.connection.verifiedPath == .relay)
+        require(model.effectiveSyncStatus == .synced, "follow_openuu allows the upstream relay")
+        require(model.isDirectOnlySelectable == false)
+        require(AgentMonitorDirectOnlyCapability.isAvailable == false)
+        require(model.requestConnectionMode(.directOnly, now: now) == false)
+        require(model.connection.mode == .followOpenUU, "unconfirmed direct_only must not fake a switch")
+        require(model.banner?.style == .warning)
+        require(model.banner?.message.contains("未开放") == true)
+
+        var confirmedRelay = base.connection
+        confirmedRelay.directOnlySendConfirmed = true
+        confirmedRelay.verifiedPath = .relay
+        confirmedRelay.heartbeatAckAt = now
+        let relayModel = AgentMonitorPanelModel(
+            snapshot: snapshot(base, connection: confirmedRelay),
+            now: now
+        )
+        require(relayModel.isDirectOnlySelectable == false)
+        require(relayModel.requestConnectionMode(.directOnly, now: now) == false)
+        require(relayModel.connection.mode == .followOpenUU)
+        require(relayModel.effectiveSyncStatus == .synced, "blocked direct_only must not change follow_openuu relay behavior")
+
+        var confirmedDirect = base.connection
+        confirmedDirect.directOnlySendConfirmed = true
+        confirmedDirect.verifiedPath = .lanDirect
+        confirmedDirect.heartbeatAckAt = now
+        confirmedDirect.queuedProjectionCount = 0
+        let directModel = AgentMonitorPanelModel(
+            snapshot: snapshot(base, connection: confirmedDirect),
+            now: now
+        )
+        require(directModel.isDirectOnlySelectable == false)
+        require(directModel.requestConnectionMode(.directOnly, now: now) == false)
+        require(directModel.connection.mode == .followOpenUU)
+        require(directModel.effectiveSyncStatus == .synced)
+        require(directModel.requestConnectionMode(.followOpenUU, now: now))
+        require(directModel.connection.mode == .followOpenUU)
+        require(directModel.effectiveSyncStatus == .synced)
+
+        // An externally supplied direct_only state must pause rather than claim
+        // strict direct sending is active while the capability is blocked.
+        var legacyDirectOnly = confirmedDirect
+        legacyDirectOnly.mode = .directOnly
+        legacyDirectOnly.syncStatus = .synced
+        legacyDirectOnly.unavailableReason = nil
+        let legacyModel = AgentMonitorPanelModel(
+            snapshot: snapshot(base, connection: legacyDirectOnly),
+            now: now
+        )
+        require(legacyModel.isDirectOnlySelectable == false)
+        require(legacyModel.effectiveSyncStatus == .pausedUnavailable)
+        require(legacyModel.effectiveUnavailableReason?.contains("不可直连") == true)
+        require(legacyModel.retrySync(now: now.addingTimeInterval(5)) == false)
+        require(legacyModel.effectiveSyncStatus == .pausedUnavailable)
+        require(legacyModel.connection.queuedProjectionCount >= 1)
+        require(legacyModel.connection.lastRetryAt == now.addingTimeInterval(5))
+        require(legacyModel.banner?.message.contains("等待可用直连路径") == true)
+        require(legacyModel.requestConnectionMode(.directOnly, now: now.addingTimeInterval(7)) == false)
+        require(legacyModel.connection.mode == .directOnly, "rejecting direct_only must not mutate external state")
+        require(legacyModel.requestConnectionMode(.followOpenUU, now: now.addingTimeInterval(10)))
+        require(legacyModel.connection.mode == .followOpenUU)
+        require(legacyModel.connection.syncStatus == .syncing, "queued projection stays syncing until acknowledged")
+
+        var legacyRelayDirectOnly = confirmedRelay
+        legacyRelayDirectOnly.mode = .directOnly
+        legacyRelayDirectOnly.syncStatus = .synced
+        let legacyRelayModel = AgentMonitorPanelModel(
+            snapshot: snapshot(base, connection: legacyRelayDirectOnly),
+            now: now
+        )
+        require(legacyRelayModel.effectiveSyncStatus == .pausedUnavailable, "relay path can never satisfy direct_only")
+        require(legacyRelayModel.requestConnectionMode(.directOnly, now: now) == false)
+        require(legacyRelayModel.connection.mode == .directOnly)
+
+        var staleConnection = base.connection
+        staleConnection.heartbeatAckAt = now.addingTimeInterval(-46)
+        let staleModel = AgentMonitorPanelModel(
+            snapshot: snapshot(base, connection: staleConnection),
+            now: now
+        )
+        require(staleModel.effectiveSyncStatus == .offline)
+        require(staleModel.effectiveUnavailableReason?.contains("45 秒") == true)
+        require(staleModel.retrySync(now: now) == false)
+        require(staleModel.effectiveSyncStatus == .offline)
+        require(staleModel.connection.syncStatus == .offline, "retry must not claim a recovered heartbeat")
+
+        var unauthorizedConnection = base.connection
+        unauthorizedConnection.syncStatus = .unauthorized
+        unauthorizedConnection.heartbeatAckAt = now.addingTimeInterval(-100)
+        let unauthorizedModel = AgentMonitorPanelModel(
+            snapshot: snapshot(base, connection: unauthorizedConnection),
+            now: now
+        )
+        require(unauthorizedModel.effectiveSyncStatus == .unauthorized)
+        require(unauthorizedModel.retrySync(now: now) == false)
+        require(unauthorizedModel.effectiveSyncStatus == .unauthorized)
+    }
+
+    // MARK: - Notification Revalidation & Revocation
+
+    static func testNotificationRevalidationAndRevocation() {
+        let base = AgentMonitorSampleData.snapshot(at: now)
+        let approvalReference = base.notifications[0]
+        let inputReference = base.notifications[1]
+        let model = AgentMonitorPanelModel(snapshot: base, now: now)
+
+        model.selectSection(.sources)
+        model.selectGroup(.running)
+        model.setSearchText("orca")
+        model.setSourceFilter(.orca)
+        model.toggleUnreadOnly()
+        model.openOverlay(.settings)
+
+        require(model.openNotification(approvalReference, now: now) == .opened(taskID: "task-sample-approval"))
+        require(model.selectedSection == .tasks)
+        require(model.selectedGroup == .pending)
+        require(model.selectedTaskID == "task-sample-approval")
+        require(model.searchText.isEmpty)
+        require(!model.unreadOnly)
+        require(model.sourceFilter == nil)
+        require(model.activeOverlay == nil)
+        require(model.unreadCount == 1)
+        require(!model.isTaskUnread("task-sample-approval"))
+        require(model.isTaskUnread("task-sample-input"))
+
+        let resolvedDelta = AgentMonitorDelta(
+            streamID: base.streamID,
+            rangeID: 1,
+            watermark: base.watermark + 1,
+            observedAt: now.addingTimeInterval(2),
+            sources: [],
+            upsertedTasks: [],
+            resolvedTaskIDs: ["task-sample-approval"],
+            revokedAuthorizationIDs: [],
+            connection: nil
+        )
+        require(model.apply(delta: resolvedDelta, now: now.addingTimeInterval(2)))
+        require(model.selectedTaskID == "task-sample-input", "resolved pending request must not stay active")
+        require(task("task-sample-approval", in: model.snapshot).resolution == .resolved)
+        require(task("task-sample-approval", in: model.snapshot).group == .ended)
+        require(model.actionableCount == 1)
+        require(model.unreadCount == 1)
+
+        model.selectTask("task-sample-approval")
+        let resolvedOutcome = model.openNotification(approvalReference, now: now.addingTimeInterval(3))
+        require(resolvedOutcome == .invalidated(reason: .resolved))
+        require(model.selectedTaskID == nil, "old notification must not reopen a resolved request")
+        require(model.banner?.message.contains("已失效") == true)
+        require(model.banner?.message.contains("已解决") == true)
+        require(model.supportedLocalActions(for: task("task-sample-approval", in: model.snapshot)).isEmpty)
+        require(model.performLocalAction(.muteTask, taskID: "task-sample-approval") == false)
+
+        let revokedModel = AgentMonitorPanelModel(snapshot: base, now: now)
+        revokedModel.requestRevokeAuthorization("grant-sample-study")
+        require(revokedModel.pendingConfirmation != nil)
+        require(!revokedModel.canDismissPanel)
+        require(revokedModel.handleEscape())
+        require(revokedModel.pendingConfirmation == nil)
+        require(!auth("grant-sample-study", in: revokedModel.snapshot).isRevoked)
+        require(revokedModel.confirmPendingAction(now: now.addingTimeInterval(1)) == false)
+        revokedModel.requestRevokeAuthorization("grant-sample-study")
+        require(revokedModel.confirmPendingAction(now: now.addingTimeInterval(1)) == false)
+        require(revokedModel.banner?.style == .error)
+
+        var revokeRequest: (id: String, revision: Int)?
+        let revokeTime = now.addingTimeInterval(1)
+        revokedModel.revokeAuthorizationHandler = { authorization in
+            revokeRequest = (authorization.id, authorization.revision)
+            let revokedMS = Int(revokeTime.timeIntervalSince1970 * 1_000)
+            let grants = grantsJSON([
+                grantJSON(
+                    id: "grant-sample-study",
+                    subject: "observer-study-device",
+                    issuer: "host-study-device",
+                    revision: 4,
+                    status: "revoked",
+                    revokedAtMS: revokedMS,
+                    revokeReason: "user_revoked",
+                    scopes: ["status.read", "codex"]
+                ),
+                grantJSON(
+                    id: "grant-sample-living",
+                    subject: "observer-living-device",
+                    issuer: "host-living-device",
+                    revision: 1,
+                    status: "active",
+                    scopes: ["status.read"]
+                ),
+            ])
+            let applied = revokedModel.applyHostRuntimeState(
+                statusJSON: statusJSON(
+                    connected: true,
+                    logicalOpen: true,
+                    authorized: false,
+                    grantState: "revoked",
+                    hostAgentEnabled: true
+                ),
+                grantsJSON: grants,
+                pendingJSON: pendingJSON(pending: false),
+                now: revokeTime
+            )
+            return applied ? .success("已撤销测试授权") : .failure("撤销后状态刷新失败")
+        }
+        revokedModel.requestRevokeAuthorization("grant-sample-study")
+        require(revokedModel.confirmPendingAction(now: revokeTime))
+        require(revokeRequest?.id == "grant-sample-study")
+        require(revokeRequest?.revision == 3, "FFI revoke must receive the original revision")
+        let revokedAuth = auth("grant-sample-study", in: revokedModel.snapshot)
+        require(revokedAuth.isRevoked)
+        require(revokedAuth.revision == 4)
+        require(revokedAuth.revokedReason == "user_revoked")
+        require(revokedModel.actionableCount == 0)
+        require(revokedModel.unreadCount == 0)
+        require(task("task-sample-approval", in: revokedModel.snapshot).resolution == .revoked)
+        require(task("task-sample-approval", in: revokedModel.snapshot).group == .ended)
+        require(task("task-sample-running", in: revokedModel.snapshot).resolution == .active)
+        require(auth("grant-sample-living", in: revokedModel.snapshot).isRevoked == false)
+        require(revokedModel.openNotification(approvalReference, now: now.addingTimeInterval(2)) == .invalidated(reason: .revoked))
+        require(revokedModel.openNotification(inputReference, now: now.addingTimeInterval(2)) == .invalidated(reason: .revoked))
+        require(revokedModel.selectedTaskID == nil)
+
+        var changedAuths = base.authorizations
+        let studyIndex = changedAuths.firstIndex(where: { $0.id == "grant-sample-study" })!
+        changedAuths[studyIndex].revision = 4
+        let changedModel = AgentMonitorPanelModel(
+            snapshot: snapshot(base, authorizations: changedAuths),
+            now: now
+        )
+        require(
+            changedModel.openNotification(approvalReference, now: now)
+                == .invalidated(reason: .authorizationChanged)
+        )
+
+        var expiredAuths = base.authorizations
+        let expiredIndex = expiredAuths.firstIndex(where: { $0.id == "grant-sample-study" })!
+        expiredAuths[expiredIndex].expiresAt = now.addingTimeInterval(-1)
+        let expiredModel = AgentMonitorPanelModel(
+            snapshot: snapshot(base, authorizations: expiredAuths),
+            now: now
+        )
+        require(expiredModel.actionableCount == 0)
+        require(expiredModel.unreadCount == 0)
+        require(
+            expiredModel.openNotification(approvalReference, now: now)
+                == .invalidated(reason: .authorizationExpired)
+        )
+
+        let nonActionableReference = AgentMonitorNotificationReference(
+            dedupeKey: "non-actionable",
+            taskID: "task-sample-approval",
+            kind: .waiting,
+            createdAt: now,
+            actionable: false,
+            authorizationID: "grant-sample-study",
+            authorizationRevision: 3
+        )
+        let nonActionableModel = AgentMonitorPanelModel(snapshot: base, now: now)
+        require(
+            nonActionableModel.openNotification(nonActionableReference, now: now)
+                == .invalidated(reason: .notActionable)
+        )
+
+        let missingReference = AgentMonitorNotificationReference(
+            dedupeKey: "missing",
+            taskID: "missing-task",
+            kind: .waiting,
+            createdAt: now,
+            actionable: true,
+            authorizationID: "grant-sample-study",
+            authorizationRevision: 3
+        )
+        let missingModel = AgentMonitorPanelModel(snapshot: base, now: now)
+        require(
+            missingModel.openNotification(missingReference, now: now)
+                == .invalidated(reason: .missingTask)
+        )
+    }
+
+    // MARK: - Delta Guards, Staleness & Snapshot Rebuild
+
+    static func testDeltaAndStalenessGuards() {
+        let base = AgentMonitorSampleData.snapshot(at: now)
+        let model = AgentMonitorPanelModel(snapshot: base, now: now)
+        let approvalBase = task("task-sample-approval", in: base)
+
+        let resolveDelta = AgentMonitorDelta(
+            streamID: base.streamID,
+            rangeID: 1,
+            watermark: base.watermark + 1,
+            observedAt: now.addingTimeInterval(5),
+            sources: [],
+            upsertedTasks: [],
+            resolvedTaskIDs: ["task-sample-approval"],
+            revokedAuthorizationIDs: [],
+            connection: nil
+        )
+        require(model.apply(delta: resolveDelta, now: now.addingTimeInterval(5)))
+        require(model.lastAppliedRangeID == 1)
+        require(model.snapshot.watermark == base.watermark + 1)
+        require(model.actionableCount == 1)
+        require(model.unreadCount == 1)
+
+        let duplicateRange = AgentMonitorDelta(
+            streamID: base.streamID,
+            rangeID: 1,
+            watermark: base.watermark + 2,
+            observedAt: now.addingTimeInterval(6),
+            sources: [],
+            upsertedTasks: [],
+            resolvedTaskIDs: [],
+            revokedAuthorizationIDs: [],
+            connection: nil
+        )
+        require(model.apply(delta: duplicateRange, now: now.addingTimeInterval(6)) == false)
+        require(model.snapshot.watermark == base.watermark + 1)
+
+        let gapDelta = AgentMonitorDelta(
+            streamID: base.streamID,
+            rangeID: 3,
+            watermark: base.watermark + 3,
+            observedAt: now.addingTimeInterval(7),
+            sources: [],
+            upsertedTasks: [],
+            resolvedTaskIDs: [],
+            revokedAuthorizationIDs: [],
+            connection: nil
+        )
+        require(model.apply(delta: gapDelta, now: now.addingTimeInterval(7)) == false)
+        require(model.requiresSnapshotRebuild)
+        require(model.snapshot.watermark == base.watermark + 1)
+        require(model.banner?.message.contains("缺口") == true)
+
+        let whileGap = AgentMonitorDelta(
+            streamID: base.streamID,
+            rangeID: 2,
+            watermark: base.watermark + 2,
+            observedAt: now.addingTimeInterval(8),
+            sources: [],
+            upsertedTasks: [],
+            resolvedTaskIDs: [],
+            revokedAuthorizationIDs: [],
+            connection: nil
+        )
+        require(model.apply(delta: whileGap, now: now.addingTimeInterval(8)) == false)
+        require(model.snapshot.watermark == base.watermark + 1)
+
+        let staleSnapshot = snapshot(base, watermark: base.watermark - 10)
+        require(model.apply(snapshot: staleSnapshot, now: now.addingTimeInterval(9)) == false)
+        require(model.snapshot.watermark == base.watermark + 1)
+
+        let rebuiltSnapshot = snapshot(
+            base,
+            watermark: base.watermark + 100,
+            streamID: base.streamID
+        )
+        require(model.apply(snapshot: rebuiltSnapshot, now: now.addingTimeInterval(10)))
+        require(!model.requiresSnapshotRebuild)
+        require(model.lastAppliedRangeID == 0)
+
+        let firstAfterRebuild = AgentMonitorDelta(
+            streamID: base.streamID,
+            rangeID: 5,
+            watermark: base.watermark + 101,
+            observedAt: now.addingTimeInterval(11),
+            sources: [],
+            upsertedTasks: [],
+            resolvedTaskIDs: [],
+            revokedAuthorizationIDs: [],
+            connection: nil
+        )
+        require(model.apply(delta: firstAfterRebuild, now: now.addingTimeInterval(11)))
+        require(model.lastAppliedRangeID == 5)
+
+        let wrongStream = AgentMonitorDelta(
+            streamID: "other-stream",
+            rangeID: 6,
+            watermark: base.watermark + 200,
+            observedAt: now.addingTimeInterval(12),
+            sources: [],
+            upsertedTasks: [],
+            resolvedTaskIDs: [],
+            revokedAuthorizationIDs: [],
+            connection: nil
+        )
+        require(model.apply(delta: wrongStream, now: now.addingTimeInterval(12)) == false)
+
+        let replayResolved = makeTask(base: approvalBase, actionable: true, resolution: .active)
+        let replayDelta = AgentMonitorDelta(
+            streamID: base.streamID,
+            rangeID: 6,
+            watermark: base.watermark + 102,
+            observedAt: now.addingTimeInterval(13),
+            sources: [],
+            upsertedTasks: [replayResolved],
+            resolvedTaskIDs: [],
+            revokedAuthorizationIDs: [],
+            connection: nil
+        )
+        require(model.apply(delta: replayDelta, now: now.addingTimeInterval(13)))
+        let afterReplay = task("task-sample-approval", in: model.snapshot)
+        require(afterReplay.resolution == .resolved, "replay must not resurrect a resolved request")
+        require(afterReplay.actionable == false)
+        require(model.actionableCount == 1, "only input task remains actionable")
+
+        let newWaiting = makeTask(
+            base: approvalBase,
+            id: "task-sample-new-waiting",
+            projectAlias: "示例项目 G",
+            sessionAlias: "会话 08",
+            phase: .waitingInput,
+            waitReason: .userInput,
+            replaceWaitReason: true,
+            actionable: true,
+            authorizationID: "grant-sample-living",
+            authorizationRevision: 1
+        )
+        let newTaskDelta = AgentMonitorDelta(
+            streamID: base.streamID,
+            rangeID: 7,
+            watermark: base.watermark + 103,
+            observedAt: now.addingTimeInterval(14),
+            sources: [],
+            upsertedTasks: [newWaiting],
+            resolvedTaskIDs: [],
+            revokedAuthorizationIDs: [],
+            connection: nil
+        )
+        require(model.apply(delta: newTaskDelta, now: now.addingTimeInterval(14)))
+        require(model.actionableCount == 2)
+        require(model.isTaskUnread("task-sample-new-waiting"), "new actionable task must become unread")
+
+        let revokeDelta = AgentMonitorDelta(
+            streamID: base.streamID,
+            rangeID: 8,
+            watermark: base.watermark + 104,
+            observedAt: now.addingTimeInterval(15),
+            sources: [],
+            upsertedTasks: [],
+            resolvedTaskIDs: [],
+            revokedAuthorizationIDs: ["grant-sample-living"],
+            connection: nil
+        )
+        require(model.apply(delta: revokeDelta, now: now.addingTimeInterval(15)))
+        require(auth("grant-sample-living", in: model.snapshot).isRevoked)
+        require(task("task-sample-new-waiting", in: model.snapshot).resolution == .revoked)
+        require(model.actionableCount == 1, "unrelated study grant keeps its pending input task")
+        require(model.unreadCount == 1)
+
+        let staleDelta = AgentMonitorDelta(
+            streamID: base.streamID,
+            rangeID: 9,
+            watermark: base.watermark + 105,
+            observedAt: now.addingTimeInterval(16),
+            sources: [],
+            upsertedTasks: [newWaiting],
+            resolvedTaskIDs: [],
+            revokedAuthorizationIDs: [],
+            connection: nil
+        )
+        require(model.apply(delta: staleDelta, now: now.addingTimeInterval(16)))
+        require(task("task-sample-new-waiting", in: model.snapshot).resolution == .revoked)
+        require(model.actionableCount == 1)
+
+        // A resolved task whose phase is not waiting for action must not be
+        // revived by a replayed upsert either.
+        let runningBase = task("task-sample-running", in: base)
+        let runningModel = AgentMonitorPanelModel(snapshot: base, now: now)
+        let resolveRunning = AgentMonitorDelta(
+            streamID: base.streamID,
+            rangeID: 1,
+            watermark: base.watermark + 1,
+            observedAt: now.addingTimeInterval(20),
+            sources: [],
+            upsertedTasks: [],
+            resolvedTaskIDs: ["task-sample-running"],
+            revokedAuthorizationIDs: [],
+            connection: nil
+        )
+        require(runningModel.apply(delta: resolveRunning, now: now.addingTimeInterval(20)))
+        require(task("task-sample-running", in: runningModel.snapshot).resolution == .resolved)
+        let replayedRunning = makeTask(base: runningBase, actionable: true, resolution: .active)
+        let replayRunningDelta = AgentMonitorDelta(
+            streamID: base.streamID,
+            rangeID: 2,
+            watermark: base.watermark + 2,
+            observedAt: now.addingTimeInterval(21),
+            sources: [],
+            upsertedTasks: [replayedRunning],
+            resolvedTaskIDs: [],
+            revokedAuthorizationIDs: [],
+            connection: nil
+        )
+        require(runningModel.apply(delta: replayRunningDelta, now: now.addingTimeInterval(21)))
+        let afterRunningReplay = task("task-sample-running", in: runningModel.snapshot)
+        require(afterRunningReplay.resolution == .resolved, "replay must not resurrect resolved non-waiting task")
+        require(afterRunningReplay.actionable == false)
+    }
+
+    // MARK: - State Preservation, Overlays, Lock & Actions
+
+    static func testStatePreservationOverlaysAndLock() {
+        let base = AgentMonitorSampleData.snapshot(at: now)
+        let model = AgentMonitorPanelModel(snapshot: base, now: now)
+
+        model.selectSection(.tasks)
+        model.selectGroup(.running)
+        model.selectTask("task-sample-running")
+        model.setSearchText("示例")
+        model.setSourceFilter(.orca)
+        model.toggleUnreadOnly()
+
+        model.openOverlay(.settings)
+        require(model.isInteractionBusy)
+        require(!model.canDismissPanel)
+        require(model.handleEscape(), "Escape first closes child overlay")
+        require(model.activeOverlay == nil)
+        require(model.selectedSection == .tasks)
+        require(model.selectedGroup == .running)
+        require(model.selectedTaskID == "task-sample-running")
+        require(model.searchText == "示例")
+        require(model.sourceFilter == .orca)
+        require(model.unreadOnly)
+        require(!model.handleEscape(), "Escape without child interaction dismisses panel")
+
+        model.requestRevokeAuthorization("grant-sample-living")
+        require(!model.canDismissPanel)
+        require(model.handleEscape(), "Escape cancels confirmation without revoking")
+        require(model.pendingConfirmation == nil)
+        require(!auth("grant-sample-living", in: model.snapshot).isRevoked)
+        require(model.selectedTaskID == "task-sample-running")
+
+        model.markPanelHidden(now: now.addingTimeInterval(20))
+        require(model.lastPanelHiddenAt == now.addingTimeInterval(20))
+        let hiddenDelta = AgentMonitorDelta(
+            streamID: base.streamID,
+            rangeID: 1,
+            watermark: base.watermark + 1,
+            observedAt: now.addingTimeInterval(21),
+            sources: [],
+            upsertedTasks: [],
+            resolvedTaskIDs: ["task-sample-completed"],
+            revokedAuthorizationIDs: [],
+            connection: nil
+        )
+        require(model.apply(delta: hiddenDelta, now: now.addingTimeInterval(21)))
+        model.tick(now: now.addingTimeInterval(22))
+        model.handlePanelBecameVisible()
+        require(model.lastPanelHiddenAt == nil)
+        require(model.selectedSection == .tasks)
+        require(model.selectedGroup == .running)
+        require(model.selectedTaskID == "task-sample-running")
+        require(model.searchText == "示例")
+        require(model.sourceFilter == .orca)
+        require(model.unreadOnly)
+        require(task("task-sample-completed", in: model.snapshot).resolution == .resolved)
+
+        model.clearTaskFilters()
+        model.selectGroup(.pending)
+        model.selectTask("task-sample-input")
+        model.openOverlay(.sourceDetail(.codex))
+        model.setScreenLocked(true, now: now.addingTimeInterval(30))
+        require(model.shouldObscureContent)
+        require(model.pendingConfirmation == nil)
+        require(model.activeOverlay == nil, "lock screen must close child overlays")
+        require(model.selectedTaskID == "task-sample-input", "selection survives lock for in-place restore")
+
+        let lockDelta = AgentMonitorDelta(
+            streamID: base.streamID,
+            rangeID: 2,
+            watermark: base.watermark + 2,
+            observedAt: now.addingTimeInterval(31),
+            sources: [],
+            upsertedTasks: [],
+            resolvedTaskIDs: ["task-sample-input"],
+            revokedAuthorizationIDs: [],
+            connection: nil
+        )
+        require(model.apply(delta: lockDelta, now: now.addingTimeInterval(31)))
+        require(model.shouldObscureContent, "monitoring state keeps updating behind privacy shield")
+        require(task("task-sample-input", in: model.snapshot).resolution == .resolved)
+        require(model.unreadCount == 1)
+        require(model.isTaskUnread("task-sample-approval"))
+
+        model.setScreenLocked(false, now: now.addingTimeInterval(40))
+        require(!model.shouldObscureContent)
+        require(model.lastUnlockRevalidationAt == now.addingTimeInterval(40))
+        let staleReference = base.notifications[1]
+        require(
+            model.openNotification(staleReference, now: now.addingTimeInterval(41))
+                == .invalidated(reason: .resolved)
+        )
+        require(model.selectedTaskID != "task-sample-input")
+
+        var disableCallbacks = 0
+        model.onDisableMonitoringRequested = { disableCallbacks += 1 }
+        model.requestDisableMonitoring()
+        require(model.pendingConfirmation == .disableMonitoring)
+        model.cancelPendingAction()
+        require(disableCallbacks == 0)
+        model.requestDisableMonitoring()
+        require(model.confirmPendingAction(now: now.addingTimeInterval(50)))
+        require(disableCallbacks == 1)
+        require(model.pendingConfirmation == nil)
+        require(model.banner == nil)
+        model.prepareForDisable()
+        require(model.activeOverlay == nil && model.pendingConfirmation == nil)
+
+        testPanelLifecycleAndRemoteFocus()
+    }
+
+    static func testPanelLifecycleAndRemoteFocus() {
+        typealias Policy = AgentMonitorPanelLifecyclePolicy
+        let currentPID: Int32 = 4_242
+        let currentBundle = "ren.onekb.openuu"
+
+        require(
+            !Policy.shouldDismissForApplicationActivation(
+                activatedPID: currentPID,
+                currentPID: currentPID,
+                activatedBundleIdentifier: currentBundle,
+                currentBundleIdentifier: currentBundle
+            ),
+            "same OpenUU process activation must not dismiss the monitor panel"
+        )
+        require(
+            !Policy.shouldDismissForApplicationActivation(
+                activatedPID: 5_151,
+                currentPID: currentPID,
+                activatedBundleIdentifier: "ren.onekb.openuu.dockproxy.chat.g1",
+                currentBundleIdentifier: currentBundle
+            ),
+            "OpenUUProxy remote-window activation must not dismiss the monitor panel"
+        )
+        require(
+            Policy.shouldDismissForApplicationActivation(
+                activatedPID: 6_161,
+                currentPID: currentPID,
+                activatedBundleIdentifier: "com.apple.Safari",
+                currentBundleIdentifier: currentBundle
+            ),
+            "unrelated application activation must still dismiss the panel"
+        )
+        require(
+            Policy.shouldDismissForApplicationActivation(
+                activatedPID: 6_162,
+                currentPID: currentPID,
+                activatedBundleIdentifier: nil,
+                currentBundleIdentifier: currentBundle
+            ),
+            "unidentified other process activation must still dismiss the panel"
+        )
+
+        let panelFrame = CGRect(x: 947, y: 300, width: 620, height: 680)
+        let statusButtonRect = CGRect(x: 1600, y: 1030, width: 28, height: 24)
+        require(
+            !Policy.shouldDismissForGlobalOutsideClick(
+                clickLocation: CGPoint(x: 1000, y: 500),
+                panelFrame: panelFrame,
+                statusButtonRect: statusButtonRect
+            ),
+            "clicks inside the panel must not dismiss it"
+        )
+        require(
+            !Policy.shouldDismissForGlobalOutsideClick(
+                clickLocation: CGPoint(x: 1614, y: 1042),
+                panelFrame: panelFrame,
+                statusButtonRect: statusButtonRect
+            ),
+            "clicks on the status item must be left to the status action"
+        )
+        require(
+            Policy.shouldDismissForGlobalOutsideClick(
+                clickLocation: CGPoint(x: 200, y: 200),
+                panelFrame: panelFrame,
+                statusButtonRect: statusButtonRect
+            ),
+            "clicks elsewhere on the desktop or another app must dismiss the panel"
+        )
+        require(
+            Policy.shouldDismissForGlobalOutsideClick(
+                clickLocation: CGPoint(x: 1000, y: 1000),
+                panelFrame: panelFrame,
+                statusButtonRect: nil
+            ),
+            "outside clicks must still dismiss when status geometry is unavailable"
+        )
+
+        let macosAppRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let controllerSource = try? String(
+            contentsOfFile: macosAppRoot
+                .appendingPathComponent("Sources/OpenUUApp/Views/AgentMonitorPanel/AgentMonitorPanelController.swift")
+                .path,
+            encoding: .utf8
+        )
+        require(controllerSource != nil, "must inspect panel controller source")
+        require(
+            controllerSource?.contains("didResignKeyNotification") == false,
+            "programmatic key-window changes must not dismiss the monitor panel"
+        )
+        require(
+            controllerSource?.contains(".resignKey") == false,
+            "legacy resign-key dismissal must stay removed"
+        )
+        require(controllerSource?.contains("panel.level = .floating") == true)
+        require(controllerSource?.contains("panel.hidesOnDeactivate = false") == true)
+        require(controllerSource?.contains("requestDismiss(reason: .outsideClick)") == true)
+        require(controllerSource?.contains("requestDismiss(reason: .outsideApplication)") == true)
+        require(controllerSource?.contains("panel?.orderFrontRegardless()") == true)
+        require(controllerSource?.contains("addGlobalMonitorForEvents") == true)
+        require(controllerSource?.contains("removeGlobalEventMonitor") == true)
+        require(controllerSource?.contains("masksToBounds = true") == true)
+        require(controllerSource?.contains("cornerRadius = AgentMonitorPanelLayout.cornerRadius") == true)
+        require(
+            controllerSource?.contains("hosting.sizingOptions = []") == true,
+            "hosting view sizing must remain owned by the fixed panel frame"
+        )
+        require(
+            controllerSource?.contains("inputModality.recordPointerInteraction()") == true
+                && controllerSource?.contains("inputModality.recordKeyDown(keyCode: event.keyCode)") == true,
+            "pointer and keyboard focus modalities must be tracked separately"
+        )
+
+        let panelViewSource = try? String(
+            contentsOfFile: macosAppRoot
+                .appendingPathComponent("Sources/OpenUUApp/Views/AgentMonitorPanel/AgentMonitorPanelView.swift")
+                .path,
+            encoding: .utf8
+        )
+        require(panelViewSource != nil, "must inspect panel root view source")
+        require(
+            panelViewSource?.contains("RoundedRectangle(") == true
+                && panelViewSource?.contains("cornerRadius: AgentMonitorPanelLayout.cornerRadius") == true,
+            "root panel content must be clipped to the rounded glass boundary"
+        )
+        require(
+            panelViewSource?.contains(".focusEffectDisabled(!inputModality.showsKeyboardFocus)") == true,
+            "pointer clicks must not leave a native focus effect behind"
+        )
+
+        let appSource = try? String(
+            contentsOfFile: macosAppRoot
+                .appendingPathComponent("Sources/OpenUUApp/App/OpenUUApp.swift")
+                .path,
+            encoding: .utf8
+        )
+        require(appSource != nil, "must inspect app coordinator source")
+        require(appSource?.contains("isAgentMonitorPanelVisible") == true)
+        require(appSource?.contains("noteAgentMonitorPanelPresented") == true)
+        require(appSource?.contains("win is AgentMonitorPanel") == true)
+
+        let entrySource = try? String(
+            contentsOfFile: macosAppRoot
+                .appendingPathComponent("Sources/OpenUUApp/App/AgentMonitorEntryController.swift")
+                .path,
+            encoding: .utf8
+        )
+        require(entrySource != nil, "must inspect entry controller source")
+        require(entrySource?.contains("var isPanelVisible: Bool") == true)
+        require(entrySource?.contains("noteAgentMonitorPanelPresented") == true)
+    }
+
+    // MARK: - Empty Runtime, Launch Gate & FFI Integration Model
+
+    static func testWaitingForRuntimeAndLaunchGate() {
+        let empty = AgentMonitorSnapshot.waitingForRuntime(now: now)
+        require(empty.streamID.isEmpty)
+        require(empty.watermark == 0)
+        require(empty.tasks.isEmpty)
+        require(empty.authorizations.isEmpty)
+        require(empty.notifications.isEmpty)
+        require(empty.sources.count == 4)
+        require(empty.sources.allSatisfy { $0.status == .unknown })
+        require(empty.connection.syncStatus == .offline)
+        require(empty.connection.heartbeatAckAt == nil)
+        require(empty.connection.runtimeObservation == nil)
+        require(!empty.connection.isAgentRelayByteCountMeasured)
+        require(empty.connection.unavailableReason?.contains("尚未连接") == true)
+
+        let model = AgentMonitorPanelModel(snapshot: empty, now: now)
+        require(model.actionableCount == 0)
+        require(model.unreadCount == 0)
+        require(model.sourceCoverage.count == 4)
+        require(model.sourceCoverage.allSatisfy { $0.status == .unknown })
+        require(model.sourceCoverageSummary.unknownCount == 4)
+        require(model.sourceCoverageSummary.availableCount == 0)
+        require(model.effectiveSyncStatus == .offline)
+        require(model.effectiveUnavailableReason == "尚未连接 Agent 监控")
+        require(!model.isDirectOnlySelectable)
+        require(model.snapshot.tasks.isEmpty, "production entry must never load sample tasks")
+
+        require(
+            !AgentMonitorEntryPreferences.launchRequestsEnable(
+                arguments: ["OpenUU"],
+                environment: [:]
+            ),
+            "launch flag must stay explicit; fresh-install default is tested in entry preferences"
+        )
+        require(
+            AgentMonitorEntryPreferences.launchRequestsEnable(
+                arguments: ["OpenUU", "--enable-agent-monitor"],
+                environment: [:]
+            )
+        )
+        require(
+            AgentMonitorEntryPreferences.launchRequestsEnable(
+                arguments: ["OpenUU"],
+                environment: ["OPENUU_AGENT_MONITOR": "1"]
+            )
+        )
+        require(
+            AgentMonitorEntryPreferences.launchRequestsEnable(
+                arguments: ["OpenUU"],
+                environment: ["OPENUU_AGENT_MONITOR": "true"]
+            )
+        )
+        require(
+            !AgentMonitorEntryPreferences.launchRequestsEnable(
+                arguments: ["OpenUU"],
+                environment: ["OPENUU_AGENT_MONITOR": "0"]
+            )
+        )
+        require(
+            !AgentMonitorEntryPreferences.launchRequestsOpenPanel(
+                arguments: ["OpenUU"],
+                environment: [:]
+            ),
+            "panel QA entry must stay inert unless explicitly requested"
+        )
+        require(
+            AgentMonitorEntryPreferences.launchRequestsOpenPanel(
+                arguments: ["OpenUU", "--open-agent-monitor-panel"],
+                environment: [:]
+            )
+        )
+        require(
+            AgentMonitorEntryPreferences.launchRequestsOpenPanel(
+                arguments: ["OpenUU"],
+                environment: ["OPENUU_AGENT_MONITOR_OPEN_PANEL": "1"]
+            )
+        )
+        require(
+            !AgentMonitorEntryPreferences.launchRequestsOpenPanel(
+                arguments: ["OpenUU"],
+                environment: ["OPENUU_AGENT_MONITOR_OPEN_PANEL": "0"]
+            )
+        )
+
+        let entrySourcePath = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/OpenUUApp/App/AgentMonitorEntryController.swift")
+            .path
+        let entrySource = try? String(contentsOfFile: entrySourcePath, encoding: .utf8)
+        require(entrySource != nil, "must be able to inspect production entry source")
+        require(
+            entrySource?.contains("AgentMonitorSampleData") == false,
+            "production entry must not reference sample projection"
+        )
+        require(
+            entrySource?.contains("AgentMonitorSnapshot.waitingForRuntime") == true,
+            "production entry must construct empty runtime state"
+        )
+
+        let panelDirectory = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/OpenUUApp/Views/AgentMonitorPanel")
+        let glassSource = try? String(
+            contentsOfFile: panelDirectory.appendingPathComponent("SystemGlassBackground.swift").path,
+            encoding: .utf8
+        )
+        require(glassSource != nil, "must be able to inspect the panel glass source")
+        require(
+            glassSource?.contains(".glassEffect(") == true,
+            "macOS 26+ panel must use real Liquid Glass glassEffect"
+        )
+        require(
+            glassSource?.contains("NSVisualEffectView") == true,
+            "Reduce Transparency and older macOS must keep native NSVisualEffectView fallback"
+        )
+        let panelSource = try? String(
+            contentsOfFile: panelDirectory.appendingPathComponent("AgentMonitorPanelView.swift").path,
+            encoding: .utf8
+        )
+        require(panelSource != nil, "must be able to inspect the panel root view")
+        require(
+            panelSource?.contains("mainTintOpacity") == false,
+            "panel root must not overlay the old opaque main tint"
+        )
+
+        let frameJSON = """
+        {"protocol_version":1,"frame_id":"f-1","sequence":7,"subscription_id":"sub-1","frame_tag":11,"frame_protobuf_b64":"AA=="}
+        """
+        let frame = AgentMonitorRuntimePayloadCodec.decodeFrame(frameJSON)
+        require(frame?.frameTag == 11)
+        require(frame?.subscriptionID == "sub-1")
+        require(frame?.sequence == 7)
+        require(AgentMonitorRuntimePayloadCodec.decodeFrame("{not-json") == nil)
+    }
+
+    static func testRuntimePayloadMappingAndActions() {
+        let nowMS = Int(now.timeIntervalSince1970 * 1_000)
+        let expiresMS = nowMS + 3_600_000
+        let activeGrant = grantJSON(
+            id: "grant-live-1",
+            subject: "observer-device-12345678",
+            issuer: "host-local-device",
+            revision: 1,
+            scopes: ["status.read", "codex"],
+            issuedAtMS: nowMS,
+            expiresAtMS: expiresMS,
+            hostGeneration: 2
+        )
+        let hostPendingStatus = statusJSON(
+            connected: true,
+            logicalOpen: true,
+            authorized: false,
+            grantState: "none",
+            pendingSubscription: true,
+            hostAgentEnabled: true,
+            helloReceived: true,
+            hostGeneration: 2,
+            outboxPending: 2,
+            linkMode: "lan",
+            linkTransport: "quic",
+            rttMS: 7,
+            physicalLAN: true,
+            negotiatedVersion: 1,
+            negotiatedFeatures: 15
+        )
+        let pending = pendingJSON(
+            pending: true,
+            subject: "observer-device-12345678",
+            mask: 15,
+            scopes: ["status.read", "codex", "orca", "claude", "antigravity"],
+            expectedRevision: 0,
+            expiresAtMS: expiresMS
+        )
+
+        let model = AgentMonitorPanelModel(
+            snapshot: AgentMonitorSnapshot.waitingForRuntime(now: now),
+            now: now
+        )
+        require(
+            model.applyHostRuntimeState(
+                statusJSON: hostPendingStatus,
+                grantsJSON: grantsJSON([activeGrant]),
+                pendingJSON: pending,
+                now: now
+            )
+        )
+        require(model.hostRuntimeObservation?.role == .host)
+        require(model.hostRuntimeObservation?.status.hostGeneration == 2)
+        require(model.connection.runtimeObservation?.role == .host)
+        require(model.connection.syncStatus == .unauthorized)
+        require(model.connection.unavailableReason?.contains("批准") == true)
+        require(model.connection.verifiedPath == .lanDirect)
+        require(model.connection.heartbeatAckAt == nil)
+        require(model.connection.queuedProjectionCount == 2)
+        require(!model.connection.isAgentRelayByteCountMeasured)
+        require(model.connection.agentRelayBytes == 0)
+        require(model.snapshot.tasks.isEmpty)
+        require(model.sourceCoverage.count == 4)
+        require(model.sourceCoverage.allSatisfy { $0.status == .unknown })
+        require(model.pendingHostSubscription?.subjectDeviceID == "observer-device-12345678")
+        require(model.pendingHostSubscription?.sourceSummary == "Codex、Orca、Claude Code、Antigravity")
+        require(model.pendingHostSubscription?.expectedRevision == 0)
+        require(model.pendingHostSubscription?.scopeSummary.contains("status.read") == true)
+
+        let mapped = auth("grant-live-1", in: model.snapshot)
+        require(mapped.runtimeRole == .host)
+        require(mapped.deviceAlias == "设备 observer")
+        require(mapped.hostAlias == "本机 OpenUU Host")
+        require(mapped.revision == 1)
+        require(mapped.scopes == ["status.read", "codex"])
+        require(mapped.isValid(at: now))
+
+        var approvedSubject: String?
+        model.approvePendingSubscriptionHandler = { request in
+            approvedSubject = request.subjectDeviceID
+            let applied = model.applyHostRuntimeState(
+                statusJSON: statusJSON(
+                    connected: true,
+                    logicalOpen: true,
+                    authorized: true,
+                    grantState: "active",
+                    pendingSubscription: false,
+                    hostAgentEnabled: true,
+                    helloReceived: true,
+                    hostGeneration: 2,
+                    outboxPending: 0,
+                    linkMode: "wan_direct",
+                    linkTransport: "quic",
+                    rttMS: 11,
+                    physicalLAN: false,
+                    negotiatedVersion: 1,
+                    negotiatedFeatures: 15
+                ),
+                grantsJSON: grantsJSON([activeGrant]),
+                pendingJSON: pendingJSON(pending: false),
+                now: now.addingTimeInterval(1)
+            )
+            return applied ? .success("已批准测试订阅") : .failure("批准后状态刷新失败")
+        }
+        require(model.approvePendingSubscription())
+        require(approvedSubject == "observer-device-12345678")
+        require(model.pendingHostSubscription == nil)
+        require(model.connection.syncStatus == .synced)
+        require(model.connection.verifiedPath == .directPeerToPeer)
+        require(model.banner?.style == .info)
+        require(model.banner?.message == "已批准测试订阅")
+
+        let rejectModel = AgentMonitorPanelModel(
+            snapshot: AgentMonitorSnapshot.waitingForRuntime(now: now),
+            now: now
+        )
+        require(
+            rejectModel.applyHostRuntimeState(
+                statusJSON: statusJSON(
+                    connected: true,
+                    logicalOpen: true,
+                    authorized: false,
+                    grantState: "none",
+                    pendingSubscription: true,
+                    hostAgentEnabled: true,
+                    helloReceived: true
+                ),
+                grantsJSON: grantsJSON([]),
+                pendingJSON: pending,
+                now: now
+            )
+        )
+        require(rejectModel.pendingHostSubscription != nil)
+        rejectModel.rejectPendingSubscriptionHandler = { _ in
+            .failure("拒绝失败测试")
+        }
+        require(!rejectModel.rejectPendingSubscription())
+        require(rejectModel.pendingHostSubscription != nil, "failed reject must keep pending request")
+        require(rejectModel.banner?.style == .error)
+        rejectModel.rejectPendingSubscriptionHandler = { _ in
+            let applied = rejectModel.applyHostRuntimeState(
+                statusJSON: statusJSON(
+                    connected: true,
+                    logicalOpen: true,
+                    authorized: false,
+                    grantState: "none",
+                    pendingSubscription: false,
+                    hostAgentEnabled: true,
+                    helloReceived: true
+                ),
+                grantsJSON: grantsJSON([]),
+                pendingJSON: pendingJSON(pending: false),
+                now: now.addingTimeInterval(2)
+            )
+            return applied ? .success("已拒绝测试订阅") : .failure("拒绝后状态刷新失败")
+        }
+        require(rejectModel.rejectPendingSubscription())
+        require(rejectModel.pendingHostSubscription == nil)
+        require(rejectModel.connection.syncStatus == .unauthorized)
+
+        var refreshCalls = 0
+        rejectModel.refreshRuntimeHandler = {
+            refreshCalls += 1
+            return .failure("运行时状态：离线")
+        }
+        require(rejectModel.retrySync(now: now.addingTimeInterval(5)) == false)
+        require(refreshCalls == 1)
+        require(rejectModel.effectiveSyncStatus == .unauthorized)
+        require(rejectModel.requestConnectionMode(.directOnly, now: now.addingTimeInterval(6)) == false)
+        require(rejectModel.connection.mode == .followOpenUU)
+
+        var revokeFailureSeen = false
+        model.revokeAuthorizationHandler = { _ in
+            revokeFailureSeen = true
+            return .failure("模拟撤销失败")
+        }
+        model.requestRevokeAuthorization("grant-live-1")
+        require(!model.confirmPendingAction(now: now.addingTimeInterval(3)))
+        require(revokeFailureSeen)
+        require(!auth("grant-live-1", in: model.snapshot).isRevoked)
+        require(model.banner?.style == .error)
+
+        let revokeTime = now.addingTimeInterval(4)
+        let revokeMS = Int(revokeTime.timeIntervalSince1970 * 1_000)
+        model.revokeAuthorizationHandler = { authorization in
+            require(authorization.id == "grant-live-1")
+            require(authorization.revision == 1, "revoke must use exact current grant revision")
+            let revokedGrant = grantJSON(
+                id: "grant-live-1",
+                subject: "observer-device-12345678",
+                issuer: "host-local-device",
+                revision: 2,
+                status: "revoked",
+                revokedAtMS: revokeMS,
+                revokeReason: "user_revoked",
+                scopes: ["status.read", "codex"],
+                issuedAtMS: nowMS,
+                expiresAtMS: expiresMS,
+                hostGeneration: 2
+            )
+            let applied = model.applyHostRuntimeState(
+                statusJSON: statusJSON(
+                    connected: false,
+                    logicalOpen: false,
+                    authorized: false,
+                    grantState: "revoked",
+                    hostAgentEnabled: true,
+                    hostGeneration: 2
+                ),
+                grantsJSON: grantsJSON([revokedGrant]),
+                pendingJSON: pendingJSON(pending: false),
+                now: revokeTime
+            )
+            return applied ? .success("已撤销测试授权") : .failure("撤销后状态刷新失败")
+        }
+        model.requestRevokeAuthorization("grant-live-1")
+        require(model.confirmPendingAction(now: revokeTime))
+        let revoked = auth("grant-live-1", in: model.snapshot)
+        require(revoked.isRevoked)
+        require(revoked.revision == 2)
+        require(revoked.revokedReason == "user_revoked")
+        require(model.banner?.style == .info)
+
+        let snapshotBeforeMalformed = model.snapshot
+        require(
+            !model.applyHostRuntimeState(
+                statusJSON: "{malformed",
+                grantsJSON: nil,
+                pendingJSON: nil,
+                now: now.addingTimeInterval(5)
+            )
+        )
+        require(model.snapshot == snapshotBeforeMalformed)
+        require(model.banner?.style == .error)
+
+        let observerModel = AgentMonitorPanelModel(
+            snapshot: AgentMonitorSnapshot.waitingForRuntime(now: now),
+            now: now
+        )
+        observerModel.observerTarget = " 10.0.0.2 "
+        observerModel.observerPortText = "39481"
+        observerModel.observerPIN = "654321"
+        observerModel.observerSubscriptionID = "agent-test-1"
+        var capturedRequest: AgentMonitorObserverConnectionRequest?
+        observerModel.connectObserverHandler = { request in
+            capturedRequest = request
+            return .success("已发起测试连接")
+        }
+        require(observerModel.requestObserverConnection(now: now))
+        require(capturedRequest?.target == "10.0.0.2")
+        require(capturedRequest?.port == 39481)
+        require(capturedRequest?.pin == "654321")
+        require(capturedRequest?.subscriptionID == "agent-test-1")
+        require(observerModel.observerPIN.isEmpty, "PIN must be cleared immediately after submission")
+        require(observerModel.observerConnectionRequestedAt == now)
+        let encodedObserverSnapshot = try! JSONEncoder()
+            .encode(observerModel.snapshot)
+        let encodedObserverJSON = String(decoding: encodedObserverSnapshot, as: UTF8.self)
+        require(!encodedObserverJSON.contains("654321"), "PIN must never enter the snapshot model")
+
+        let observerGrant = grantJSON(
+            id: "observer-grant-1",
+            subject: "local-observer-123",
+            issuer: "remote-host-abc",
+            revision: 1,
+            scopes: ["status.read", "claude"],
+            issuedAtMS: nowMS,
+            expiresAtMS: expiresMS
+        )
+        let observerStatus = statusJSON(
+            connected: true,
+            logicalOpen: true,
+            authorized: true,
+            grantState: "active",
+            pendingSubscription: false,
+            hostAgentEnabled: false,
+            helloReceived: false,
+            helloAckAccepted: true,
+            hostGeneration: 1,
+            outboxPending: 0,
+            subscriptionID: "agent-test-1",
+            linkMode: "wan_direct",
+            linkTransport: "quic",
+            rttMS: 18,
+            physicalLAN: false,
+            negotiatedVersion: 1,
+            negotiatedFeatures: 15
+        )
+        require(
+            observerModel.applyObserverRuntimeState(
+                statusJSON: observerStatus,
+                grantsJSON: grantsJSON([observerGrant]),
+                now: now.addingTimeInterval(1)
+            )
+        )
+        require(observerModel.connection.runtimeObservation?.role == .observer)
+        require(observerModel.connection.syncStatus == .synced)
+        require(observerModel.connection.verifiedPath == .directPeerToPeer)
+        require(observerModel.connection.heartbeatAckAt == nil)
+        require(!observerModel.connection.isAgentRelayByteCountMeasured)
+        let observerAuth = auth("observer-grant-1", in: observerModel.snapshot)
+        require(observerAuth.runtimeRole == .observer)
+        require(observerAuth.deviceAlias == "本机观察端")
+        require(observerAuth.hostAlias == "主机 remote-h")
+        require(observerAuth.scopes == ["status.read", "claude"])
+
+        require(
+            observerModel.applyHostRuntimeState(
+                statusJSON: statusJSON(
+                    connected: true,
+                    logicalOpen: true,
+                    authorized: true,
+                    grantState: "active",
+                    hostAgentEnabled: true,
+                    helloReceived: true
+                ),
+                grantsJSON: grantsJSON([activeGrant]),
+                pendingJSON: pendingJSON(pending: false),
+                now: now.addingTimeInterval(2)
+            )
+        )
+        require(observerModel.authorizations.count == 2)
+        require(auth("grant-live-1", in: observerModel.snapshot).runtimeRole == .host)
+        require(auth("observer-grant-1", in: observerModel.snapshot).runtimeRole == .observer)
+
+        observerModel.tick(now: now.addingTimeInterval(12))
+        require(observerModel.effectiveSyncStatus == .offline)
+        require(observerModel.effectiveUnavailableReason?.contains("超过 10 秒") == true)
+        require(observerModel.connection.heartbeatAckAt == nil, "poll timestamp must not be shown as heartbeat ACK")
+
+        observerModel.disconnectObserverHandler = {
+            let applied = observerModel.applyObserverRuntimeState(
+                statusJSON: statusJSON(
+                    connected: false,
+                    logicalOpen: false,
+                    authorized: false,
+                    grantState: "active",
+                    hostAgentEnabled: false,
+                    subscriptionID: "agent-test-1"
+                ),
+                grantsJSON: grantsJSON([observerGrant]),
+                now: now.addingTimeInterval(13)
+            )
+            return applied ? .success("已断开测试观察端") : .failure("断开后状态刷新失败")
+        }
+        require(observerModel.disconnectObserver(now: now.addingTimeInterval(13)))
+        require(observerModel.observerConnectionRequestedAt == nil)
+        require(observerModel.observerRuntimeObservation?.status.connected == false)
+        require(observerModel.banner?.style == .info)
+    }
+
+    // MARK: - Sample Sanitization & Read-Only Actions
+
+    static func testSampleSanitizationAndReadOnlyActions() throws {
+        let base = AgentMonitorSampleData.snapshot(at: now)
+        let data = try JSONEncoder().encode(base)
+        let json = String(decoding: data, as: UTF8.self).lowercased()
+        let forbidden = [
+            "prompt",
+            "reply",
+            "command",
+            "terminal",
+            "clipboard",
+            "token",
+            "secret",
+            "password",
+            "cookie",
+            "/users/",
+            "/volumes/",
+            "file://",
+            "http://",
+            "https://",
+        ]
+        for token in forbidden {
+            require(!json.contains(token), "sample projection must not contain forbidden token \(token)")
+        }
+        require(base.sources.count == 4)
+        require(base.notifications.count == 2)
+        for reference in base.notifications {
+            if case .invalid(let reason) = reference.validate(
+                tasks: base.tasks,
+                authorizations: base.authorizations,
+                now: now
+            ) {
+                fatalError("Sample notification should be valid, got \(reason)")
+            }
+        }
+        require(Set(AgentMonitorTaskLocalAction.allCases) == [.muteTask, .markRead])
+
+        let model = AgentMonitorPanelModel(snapshot: base, now: now)
+        let approval = task("task-sample-approval", in: base)
+        require(model.supportedLocalActions(for: approval) == [.muteTask, .markRead])
+        require(model.performLocalAction(.muteTask, taskID: approval.id))
+        require(model.isTaskMuted(approval.id))
+        require(model.performLocalAction(.muteTask, taskID: approval.id))
+        require(!model.isTaskMuted(approval.id), "second local mute toggles off")
+        require(model.performLocalAction(.markRead, taskID: approval.id))
+        require(!model.isTaskUnread(approval.id))
+        require(model.unreadCount == 1)
+
+        let completed = task("task-sample-completed", in: base)
+        require(model.supportedLocalActions(for: completed) == [.muteTask])
+        require(model.performLocalAction(.markRead, taskID: completed.id) == false)
+        let resolved = makeTask(base: approval, resolution: .resolved)
+        require(resolved.supportedLocalActions(isUnread: true).isEmpty)
+
+        model.toggleAllMuted()
+        require(model.isAllMuted)
+        require(model.actionableCount == 2, "mute must not drop actionable count")
+        require(model.isTaskMuted("task-sample-running"), "global mute applies to all tasks")
+        model.markAllTasksRead()
+        require(model.unreadCount == 0)
+        model.toggleAllMuted()
+        require(!model.isAllMuted)
+    }
+
+    static func testCodingModePolicy() {
+        let firstID = AgentMonitorCodingMode.makeSubscriptionID()
+        let secondID = AgentMonitorCodingMode.makeSubscriptionID()
+        require(firstID.hasPrefix("coding-mode:"), "generated id must use the coding-mode prefix")
+        require(firstID.count <= AgentMonitorCodingMode.maxSubscriptionIDLength)
+        require(AgentMonitorCodingMode.isCodingSubscriptionID(firstID))
+        require(AgentMonitorCodingMode.isCodingSubscriptionID(secondID))
+        require(firstID != secondID, "each attempt must use a unique subscription id")
+        require(!AgentMonitorCodingMode.isCodingSubscriptionID("sub-manual-1"))
+        require(!AgentMonitorCodingMode.isCodingSubscriptionID("coding-mode:"))
+        require(!AgentMonitorCodingMode.isCodingSubscriptionID("coding-mode:bad id"))
+        require(
+            !AgentMonitorCodingMode.isCodingSubscriptionID(
+                "coding-mode:" + String(repeating: "a", count: 60)
+            ),
+            "subscription ids longer than 64 characters must be rejected"
+        )
+
+        guard case .success(let request) = AgentMonitorCodingMode.makeRequest(
+            deviceID: "remote-device-1",
+            target: " 192.168.1.20 ",
+            port: 39481,
+            pin: " 123456 ",
+            subscriptionID: firstID
+        ) else {
+            fatalError("valid coding request must build")
+        }
+        require(request.target == "192.168.1.20")
+        require(request.port == 39481)
+        require(request.pin == "123456")
+        require(request.subscriptionID == firstID)
+
+        if case .failure(.missingDeviceIdentity) = AgentMonitorCodingMode.makeRequest(
+            deviceID: "  ",
+            target: "192.168.1.20",
+            port: 39481,
+            pin: "123456",
+            subscriptionID: firstID
+        ) {
+        } else {
+            fatalError("empty remote identity must be rejected")
+        }
+        if case .failure(.missingTarget) = AgentMonitorCodingMode.makeRequest(
+            deviceID: "remote-device-1",
+            target: "   ",
+            port: 39481,
+            pin: "123456",
+            subscriptionID: firstID
+        ) {
+        } else {
+            fatalError("empty target must be rejected")
+        }
+        if case .failure(.invalidPort) = AgentMonitorCodingMode.makeRequest(
+            deviceID: "remote-device-1",
+            target: "192.168.1.20",
+            port: 0,
+            pin: "123456",
+            subscriptionID: firstID
+        ) {
+        } else {
+            fatalError("zero port must be rejected")
+        }
+        if case .failure(.missingPIN) = AgentMonitorCodingMode.makeRequest(
+            deviceID: "remote-device-1",
+            target: "192.168.1.20",
+            port: 39481,
+            pin: "  ",
+            subscriptionID: firstID
+        ) {
+        } else {
+            fatalError("empty PIN must be rejected")
+        }
+        if case .failure(.invalidSubscriptionID) = AgentMonitorCodingMode.makeRequest(
+            deviceID: "remote-device-1",
+            target: "192.168.1.20",
+            port: 39481,
+            pin: "123456",
+            subscriptionID: "manual-sub"
+        ) {
+        } else {
+            fatalError("non-coding subscription id must be rejected")
+        }
+        for error in [
+            AgentMonitorCodingModeError.missingDeviceIdentity,
+            .missingTarget,
+            .invalidPort,
+            .missingPIN,
+            .invalidSubscriptionID,
+        ] {
+            require(!error.message.isEmpty, "coding error must explain how to recover")
+        }
+
+        require(AgentMonitorCodingModePhase.connecting.isBusy)
+        require(AgentMonitorCodingModePhase.awaitingApproval.isBusy)
+        require(!AgentMonitorCodingModePhase.idle.isBusy)
+        require(!AgentMonitorCodingModePhase.active.isBusy)
+        require(!AgentMonitorCodingModePhase.failed("x").isBusy)
+        require(AgentMonitorCodingModePhase.active.isActive)
+        require(AgentMonitorCodingModePhase.failed("denied").isFailed)
+        require(AgentMonitorCodingModePhase.failed("denied").failureMessage == "denied")
+        require(AgentMonitorCodingModePhase.failed("denied").isRetryable)
+        require(AgentMonitorCodingModePhase.revoked("revoked").isFailed)
+        require(!AgentMonitorCodingModePhase.revoked("revoked").isRetryable)
+        require(AgentMonitorCodingModePhase.revoked("revoked").failureMessage == "revoked")
+
+        let plain = AgentMonitorRuntimePayloadCodec.decodePending(
+            pendingJSON(pending: true)
+        )
+        require(plain?.codingMode == false, "legacy pending JSON defaults coding_mode to false")
+        let coding = AgentMonitorRuntimePayloadCodec.decodePending(
+            pendingJSON(pending: true, codingMode: true)
+        )
+        require(coding?.codingMode == true)
+        require(coding?.subjectDeviceID == "observer-device-12345678")
+
+        let macosAppRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let entrySource = try? String(
+            contentsOfFile: macosAppRoot
+                .appendingPathComponent("Sources/OpenUUApp/App/AgentMonitorEntryController.swift")
+                .path,
+            encoding: .utf8
+        )
+        require(entrySource?.contains("func startCodingMode(") == true)
+        require(entrySource?.contains("func remoteSessionDidDisconnect(deviceID:") == true)
+        require(entrySource?.contains("codingModePhase(for deviceID:") == true)
+
+        let coordinatorSource = try? String(
+            contentsOfFile: macosAppRoot
+                .appendingPathComponent("Sources/OpenUUApp/App/AgentMonitorRuntimeCoordinator.swift")
+                .path,
+            encoding: .utf8
+        )
+        require(coordinatorSource?.contains("approveAgentCodingGrant()") == true)
+        require(coordinatorSource?.contains("func startCodingObserver(") == true)
+        require(coordinatorSource?.contains("func stopCodingObserverIfNeeded(deviceID:") == true)
+
+        let workspaceSource = try? String(
+            contentsOfFile: macosAppRoot
+                .appendingPathComponent("Sources/OpenUUApp/Views/WorkspaceMainView.swift")
+                .path,
+            encoding: .utf8
+        )
+        require(workspaceSource?.contains("codingModePhase: agentMonitor.codingModePhase(for: dev.id)") == true)
+        require(workspaceSource?.contains("onStartCodingMode:") == true)
+        require(workspaceSource?.contains("if isConnected {") == true)
+        require(workspaceSource?.contains("codingModeRow") == true)
+
+        let bridgeSource = try? String(
+            contentsOfFile: macosAppRoot
+                .appendingPathComponent("Sources/OpenUUApp/Shared/OpenUUBridge.swift")
+                .path,
+            encoding: .utf8
+        )
+        require(bridgeSource?.contains("openuu_agent_approve_coding_grant(runtime)") == true)
+
+        let appSource = try? String(
+            contentsOfFile: macosAppRoot
+                .appendingPathComponent("Sources/OpenUUApp/App/OpenUUApp.swift")
+                .path,
+            encoding: .utf8
+        )
+        require(appSource?.contains("remoteSessionDidDisconnect(deviceID:") == true)
+    }
+
+    static func run(_ name: String, _ body: () -> Void) {
+        body()
+        print("  ok  \(name)")
+    }
+
+    static func testProjectionWireDecodingAndMapping() {
+        let now = Date(timeIntervalSince1970: 1_700_000_010)
+        let authorization = AgentMonitorAuthorization(
+            id: "grant-observer-1",
+            deviceAlias: "本机观察端",
+            hostAlias: "主机 abcdef12",
+            direction: .hostToObserver,
+            purpose: .statusProjection,
+            revision: 3,
+            issuedAt: now.addingTimeInterval(-60),
+            expiresAt: now.addingTimeInterval(3_600),
+            scopes: ["status.read", "codex"],
+            isMuted: false,
+            revokedAt: nil,
+            revokedReason: nil,
+            runtimeRole: .observer
+        )
+        let context = AgentMonitorProjectionMappingContext(
+            preferredAuthorizationID: authorization.id,
+            preferredAuthorizationRevision: authorization.revision,
+            authorizations: [authorization],
+            connection: AgentMonitorSnapshot.waitingForRuntime(now: now).connection,
+            notifications: [],
+            now: now
+        )
+        let snapshotJSON = """
+        {
+          "frame_tag": 15,
+          "snapshot": {
+            "stream_id": "codex-jsonl-local",
+            "watermark": 1700000000200,
+            "earliest_replayable": 0,
+            "generated_at_ms": 1700000000200,
+            "sources": [{
+              "source": "codex",
+              "status": "ok",
+              "host_version": "Codex JSONL",
+              "coverage": "Codex JSONL lifecycle (read-only)",
+              "confidence": "reported",
+              "observed_at_ms": 1700000000200
+            }],
+            "records": [{
+              "task_id": "task:11111111111111111111111111111111",
+              "canonical_session_id": "session:22222222222222222222222222222222",
+              "turn_id": "turn:33333333333333333333333333333333",
+              "source": "codex",
+              "host_alias": "本机 OpenUU Host",
+              "project_alias": "Codex 项目 #44444444",
+              "session_alias": "会话 #55555555",
+              "phase": "running",
+              "wait_reason": "unspecified",
+              "confidence": "reported",
+              "coverage": "Codex JSONL lifecycle (read-only)",
+              "observed_at_ms": 1700000000100,
+              "updated_at_ms": 1700000000100,
+              "last_progress_at_ms": 1700000000100,
+              "actionable": false,
+              "stale": false
+            }]
+          }
+        }
+        """
+        guard let decoded = AgentMonitorProjectionWireCodec.decode(snapshotJSON),
+              case .snapshot(let snapshotPayload) = decoded,
+              decoded.frameTag == 15 else {
+            fatalError("wire snapshot JSON must decode")
+        }
+        guard let mapped = AgentMonitorProjectionWireMapper.mapSnapshot(
+            snapshotPayload,
+            context: context
+        ) else {
+            fatalError("wire snapshot must map with active authorization")
+        }
+        require(mapped.streamID == "codex-jsonl-local")
+        require(mapped.watermark == 1_700_000_000_200)
+        require(mapped.sources.count == 1)
+        require(mapped.sources[0].source == .codex)
+        require(mapped.sources[0].status == .ok)
+        require(mapped.tasks.count == 1)
+        let task = mapped.tasks[0]
+        require(task.id == "task:11111111111111111111111111111111")
+        require(task.phase == .running)
+        require(task.waitReason == nil)
+        require(task.authorizationID == authorization.id)
+        require(task.authorizationRevision == 3)
+        require(!task.actionable)
+        require(task.turns.count == 1)
+        require(task.timeline.count == 1)
+
+        let invalidWaitJSON = snapshotJSON.replacingOccurrences(
+            of: "\"wait_reason\": \"unspecified\"",
+            with: "\"wait_reason\": \"unexpected\""
+        )
+        if let decoded = AgentMonitorProjectionWireCodec.decode(invalidWaitJSON),
+           case .snapshot(let payload) = decoded {
+            require(
+                AgentMonitorProjectionWireMapper.mapSnapshot(payload, context: context) == nil,
+                "unknown wait reason must be rejected instead of guessed"
+            )
+        } else {
+            fatalError("wire envelope should decode before enum validation")
+        }
+
+        let noAuthorization = AgentMonitorProjectionMappingContext(
+            authorizations: [],
+            connection: context.connection,
+            now: now
+        )
+        require(
+            AgentMonitorProjectionWireMapper.mapSnapshot(
+                snapshotPayload,
+                context: noAuthorization
+            ) == nil,
+            "projection without an active authorization must not be applied"
+        )
+
+        let model = AgentMonitorPanelModel(snapshot: AgentMonitorSnapshot.waitingForRuntime(now: now), now: now)
+        require(model.apply(snapshot: mapped, now: now))
+        require(model.snapshot.tasks.count == 1)
+        require(model.snapshot.authorizations.count == 1)
+        require(model.selectedGroup == .running, "first running projection must be visible without manual group switch")
+
+        let deltaJSON = """
+        {
+          "frame_tag": 16,
+          "delta": {
+            "stream_id": "codex-jsonl-local",
+            "range_id": 1,
+            "watermark": 1700000000300,
+            "observed_at_ms": 1700000000300,
+            "sources": [],
+            "upserted": [{
+              "task_id": "task:66666666666666666666666666666666",
+              "canonical_session_id": "session:22222222222222222222222222222222",
+              "turn_id": "turn:77777777777777777777777777777777",
+              "source": "codex",
+              "host_alias": "本机 OpenUU Host",
+              "project_alias": "Codex 项目 #44444444",
+              "session_alias": "会话 #55555555",
+              "phase": "completed",
+              "wait_reason": "unspecified",
+              "confidence": "reported",
+              "coverage": "Codex JSONL lifecycle (read-only)",
+              "observed_at_ms": 1700000000200,
+              "updated_at_ms": 1700000000200,
+              "last_progress_at_ms": 1700000000200,
+              "actionable": false,
+              "stale": false
+            }],
+            "resolved_task_ids": ["task:missing"],
+            "notifications": []
+          }
+        }
+        """
+        guard let decodedDelta = AgentMonitorProjectionWireCodec.decode(deltaJSON),
+              case .delta(let deltaPayload) = decodedDelta,
+              let mappedDelta = AgentMonitorProjectionWireMapper.mapDelta(
+                deltaPayload,
+                context: context
+              ) else {
+            fatalError("wire delta must decode and map")
+        }
+        require(mappedDelta.streamID == "codex-jsonl-local")
+        require(mappedDelta.watermark == 1_700_000_000_300)
+        require(mappedDelta.upsertedTasks.count == 1)
+        require(mappedDelta.upsertedTasks[0].phase == .completed)
+        require(model.apply(delta: mappedDelta, now: now))
+        require(model.snapshot.tasks.count == 2)
+
+        let completedSnapshotJSON = snapshotJSON
+            .replacingOccurrences(of: "\"phase\": \"running\"", with: "\"phase\": \"completed\"")
+            .replacingOccurrences(of: "1700000000200", with: "1700000000400")
+        guard let decodedCompleted = AgentMonitorProjectionWireCodec.decode(completedSnapshotJSON),
+              case .snapshot(let completedPayload) = decodedCompleted,
+              let completedSnapshot = AgentMonitorProjectionWireMapper.mapSnapshot(
+                completedPayload,
+                context: context
+              ) else {
+            fatalError("completed snapshot must decode and map")
+        }
+        require(model.apply(snapshot: completedSnapshot, now: now))
+        require(model.selectedGroup == .ended, "completed snapshot must remain visible after running group empties")
+        require(model.snapshot.tasks.count == 1)
+    }
+
+    static func testProjectionAuthorizationAndNotifications() {
+        let now = Date(timeIntervalSince1970: 1_700_000_010)
+        let baseAuthorization = AgentMonitorAuthorization(
+            id: "grant-observer-notify",
+            deviceAlias: "本机观察端",
+            hostAlias: "主机 abcdef12",
+            direction: .hostToObserver,
+            purpose: .statusProjection,
+            revision: 3,
+            issuedAt: now.addingTimeInterval(-60),
+            expiresAt: now.addingTimeInterval(3_600),
+            scopes: ["status.read", "codex"],
+            isMuted: false,
+            revokedAt: nil,
+            revokedReason: nil,
+            runtimeRole: .observer
+        )
+        func authorization(
+            id: String = "grant-observer-notify",
+            direction: AgentMonitorDirection = .hostToObserver,
+            purpose: AgentMonitorPurpose = .statusProjection,
+            revision: Int = 3,
+            expiresAt: Date? = nil,
+            revokedAt: Date? = nil,
+            runtimeRole: AgentMonitorRuntimeRole? = .observer
+        ) -> AgentMonitorAuthorization {
+            AgentMonitorAuthorization(
+                id: id,
+                deviceAlias: "本机观察端",
+                hostAlias: "主机 abcdef12",
+                direction: direction,
+                purpose: purpose,
+                revision: revision,
+                issuedAt: now.addingTimeInterval(-60),
+                expiresAt: expiresAt ?? now.addingTimeInterval(3_600),
+                scopes: ["status.read", "codex"],
+                isMuted: false,
+                revokedAt: revokedAt,
+                revokedReason: revokedAt == nil ? nil : "user_revoked",
+                runtimeRole: runtimeRole
+            )
+        }
+
+        let sourcePayload = AgentMonitorProjectionSourceHealthPayload(
+            source: "codex",
+            status: "ok",
+            hostVersion: "Codex JSONL",
+            coverage: "Codex JSONL lifecycle (read-only)",
+            confidence: "reported",
+            observedAtMs: 1_700_000_000_100
+        )
+        let waitingTaskID = "task:66666666666666666666666666666666"
+        let waitingTask = AgentMonitorProjectionTaskPayload(
+            taskId: waitingTaskID,
+            canonicalSessionId: "session:22222222222222222222222222222222",
+            turnId: "turn:77777777777777777777777777777777",
+            source: "codex",
+            hostAlias: "本机 OpenUU Host",
+            projectAlias: "Codex 项目 #44444444",
+            sessionAlias: "会话 #55555555",
+            phase: "waiting_approval",
+            waitReason: "approval",
+            confidence: "reported",
+            coverage: "Codex JSONL lifecycle (read-only)",
+            observedAtMs: 1_700_000_000_000,
+            updatedAtMs: 1_700_000_000_050,
+            lastProgressAtMs: 1_700_000_000_010,
+            actionable: true,
+            stale: false
+        )
+        let snapshotPayload = AgentMonitorProjectionSnapshotPayload(
+            streamId: "codex-jsonl-notify",
+            watermark: 1_700_000_000_100,
+            earliestReplayable: 0,
+            generatedAtMs: 1_700_000_000_100,
+            sources: [sourcePayload],
+            records: [waitingTask]
+        )
+        let connection = AgentMonitorSnapshot.waitingForRuntime(now: now).connection
+        func context(
+            authorizations: [AgentMonitorAuthorization],
+            preferredID: String? = baseAuthorization.id,
+            preferredRevision: Int? = baseAuthorization.revision,
+            notifications: [AgentMonitorNotificationReference] = []
+        ) -> AgentMonitorProjectionMappingContext {
+            AgentMonitorProjectionMappingContext(
+                preferredAuthorizationID: preferredID,
+                preferredAuthorizationRevision: preferredRevision,
+                authorizations: authorizations,
+                connection: connection,
+                notifications: notifications,
+                now: now
+            )
+        }
+
+        let validContext = context(authorizations: [baseAuthorization])
+        guard let mappedSnapshot = AgentMonitorProjectionWireMapper.mapSnapshot(
+            snapshotPayload,
+            context: validContext
+        ) else {
+            fatalError("valid observer authorization must map snapshot")
+        }
+        require(mappedSnapshot.tasks.count == 1)
+        require(mappedSnapshot.tasks[0].actionable)
+        require(mappedSnapshot.tasks[0].authorizationID == baseAuthorization.id)
+        require(mappedSnapshot.tasks[0].authorizationRevision == 3)
+
+        let unmappedDelta = AgentMonitorProjectionDeltaPayload(
+            streamId: "codex-jsonl-notify",
+            rangeId: 1,
+            watermark: 1_700_000_000_200,
+            observedAtMs: 1_700_000_000_200,
+            sources: [],
+            upserted: [],
+            resolvedTaskIds: [],
+            notifications: []
+        )
+        require(
+            AgentMonitorProjectionWireMapper.mapDelta(
+                unmappedDelta,
+                context: context(
+                    authorizations: [authorization(runtimeRole: .host)],
+                    preferredID: nil,
+                    preferredRevision: nil
+                )
+            ) == nil,
+            "host-only authorization must never map observer projections"
+        )
+        require(
+            AgentMonitorProjectionWireMapper.mapDelta(
+                unmappedDelta,
+                context: context(
+                    authorizations: [
+                        authorization(id: "grant-other-valid"),
+                        baseAuthorization,
+                    ],
+                    preferredID: "grant-missing",
+                    preferredRevision: 3
+                )
+            ) == nil,
+            "invalid preferred authorization must fail closed even when another grant is valid"
+        )
+
+        let authCases: [(String, [AgentMonitorAuthorization], String?, Int?)] = [
+            ("expired", [authorization(expiresAt: now.addingTimeInterval(-1))], baseAuthorization.id, 3),
+            ("revoked", [authorization(revokedAt: now.addingTimeInterval(-1))], baseAuthorization.id, 3),
+            (
+                "wrong direction",
+                [authorization(direction: .observerToHost)],
+                baseAuthorization.id,
+                3
+            ),
+            (
+                "wrong purpose",
+                [authorization(purpose: .nativeAction)],
+                baseAuthorization.id,
+                3
+            ),
+            (
+                "wrong role",
+                [authorization(runtimeRole: .host)],
+                baseAuthorization.id,
+                3
+            ),
+            ("missing preferred", [baseAuthorization], "grant-missing", 3),
+            ("revision mismatch", [baseAuthorization], baseAuthorization.id, 4),
+            ("missing preferred revision", [baseAuthorization], baseAuthorization.id, nil),
+            ("missing preferred id", [baseAuthorization], nil, 3),
+        ]
+        for (name, authorizations, preferredID, preferredRevision) in authCases {
+            let invalidContext = context(
+                authorizations: authorizations,
+                preferredID: preferredID,
+                preferredRevision: preferredRevision
+            )
+            require(
+                AgentMonitorProjectionWireMapper.mapSnapshot(
+                    snapshotPayload,
+                    context: invalidContext
+                ) == nil,
+                "\(name) authorization must not map snapshot"
+            )
+            require(
+                AgentMonitorProjectionWireMapper.mapDelta(
+                    unmappedDelta,
+                    context: invalidContext
+                ) == nil,
+                "\(name) authorization must not map delta"
+            )
+        }
+        require(
+            AgentMonitorProjectionWireMapper.mapSnapshot(
+                snapshotPayload,
+                context: context(
+                    authorizations: [baseAuthorization],
+                    preferredID: nil,
+                    preferredRevision: nil
+                )
+            ) != nil,
+            "valid observer grant may be selected when no preferred grant is provided"
+        )
+        require(
+            AgentMonitorProjectionWireMapper.mapSnapshot(
+                snapshotPayload,
+                context: context(
+                    authorizations: [baseAuthorization],
+                    preferredID: nil,
+                    preferredRevision: nil
+                )
+            )?.tasks.first?.actionable == true
+        )
+
+        let deltaJSON = """
+        {
+          "frame_tag": 16,
+          "delta": {
+            "stream_id": "codex-jsonl-notify",
+            "range_id": 1,
+            "watermark": 1700000000200,
+            "observed_at_ms": 1700000000200,
+            "sources": [],
+            "upserted": [{
+              "task_id": "task:66666666666666666666666666666666",
+              "canonical_session_id": "session:22222222222222222222222222222222",
+              "turn_id": "turn:77777777777777777777777777777777",
+              "source": "codex",
+              "host_alias": "本机 OpenUU Host",
+              "project_alias": "Codex 项目 #44444444",
+              "session_alias": "会话 #55555555",
+              "phase": "waiting_approval",
+              "wait_reason": "approval",
+              "confidence": "reported",
+              "coverage": "Codex JSONL lifecycle (read-only)",
+              "observed_at_ms": 1700000000000,
+              "updated_at_ms": 1700000000150,
+              "last_progress_at_ms": 1700000000010,
+              "actionable": true,
+              "stale": false
+            }],
+            "resolved_task_ids": [],
+            "notifications": [{
+              "dedupe_key": "notify-waiting-1",
+              "kind": "needs_review",
+              "task_id": "task:66666666666666666666666666666666",
+              "created_at_ms": 1700000000160,
+              "actionable": true
+            }, {
+              "dedupe_key": "notify-missing-1",
+              "kind": "completed",
+              "task_id": "task:missing",
+              "created_at_ms": 1700000000170,
+              "actionable": false
+            }]
+          }
+        }
+        """
+        guard let decodedDelta = AgentMonitorProjectionWireCodec.decode(deltaJSON),
+              case .delta(let decodedPayload) = decodedDelta,
+              decodedPayload.notifications.count == 2,
+              let mappedDelta = AgentMonitorProjectionWireMapper.mapDelta(
+                  decodedPayload,
+                  context: validContext
+              ) else {
+            fatalError("non-empty delta notifications must decode and map")
+        }
+        require(mappedDelta.notifications.count == 2)
+        let validReference = mappedDelta.notifications[0]
+        require(validReference.dedupeKey == "notify-waiting-1")
+        require(validReference.kind == .needsReview)
+        require(validReference.taskID == waitingTaskID)
+        require(validReference.actionable)
+        require(validReference.authorizationID == baseAuthorization.id)
+        require(validReference.authorizationRevision == 3)
+        require(
+            validReference.createdAt
+                == Date(timeIntervalSince1970: 1_700_000_000.16)
+        )
+
+        let model = AgentMonitorPanelModel(snapshot: mappedSnapshot, now: now)
+        require(model.apply(delta: mappedDelta, now: now))
+        require(model.snapshot.notifications.count == 1)
+        require(model.snapshot.notifications[0].dedupeKey == "notify-waiting-1")
+        require(
+            model.openNotification(model.snapshot.notifications[0], now: now)
+                == .opened(taskID: waitingTaskID)
+        )
+
+        var snapshotWithNotifications = mappedSnapshot
+        snapshotWithNotifications.notifications = [
+            validReference,
+            AgentMonitorNotificationReference(
+                dedupeKey: "snapshot-missing",
+                taskID: "task:missing",
+                kind: .waiting,
+                createdAt: now,
+                actionable: true,
+                authorizationID: baseAuthorization.id,
+                authorizationRevision: 3
+            ),
+        ]
+        let freshModel = AgentMonitorPanelModel(
+            snapshot: AgentMonitorSnapshot.waitingForRuntime(now: now),
+            now: now
+        )
+        require(freshModel.apply(snapshot: snapshotWithNotifications, now: now))
+        require(freshModel.snapshot.notifications.count == 1)
+        require(freshModel.snapshot.notifications[0].dedupeKey == "notify-waiting-1")
+
+        func delta(
+            rangeID: UInt64,
+            upserted: [AgentMonitorTask],
+            revokedAuthorizationIDs: [String] = [],
+            notifications: [AgentMonitorNotificationReference]
+        ) -> AgentMonitorDelta {
+            AgentMonitorDelta(
+                streamID: mappedSnapshot.streamID,
+                rangeID: rangeID,
+                watermark: mappedSnapshot.watermark + rangeID,
+                observedAt: now,
+                sources: [],
+                upsertedTasks: upserted,
+                resolvedTaskIDs: [],
+                revokedAuthorizationIDs: revokedAuthorizationIDs,
+                connection: nil,
+                notifications: notifications
+            )
+        }
+
+        func notificationDeltaModel(
+            _ authorizations: [AgentMonitorAuthorization]
+        ) -> AgentMonitorPanelModel {
+            var snapshot = mappedSnapshot
+            snapshot.authorizations = authorizations
+            return AgentMonitorPanelModel(snapshot: snapshot, now: now)
+        }
+
+        let expiredModel = notificationDeltaModel([
+            authorization(expiresAt: now.addingTimeInterval(-1))
+        ])
+        require(
+            expiredModel.apply(
+                delta: delta(
+                    rangeID: 1,
+                    upserted: mappedDelta.upsertedTasks,
+                    notifications: [validReference]
+                ),
+                now: now
+            )
+        )
+        require(expiredModel.snapshot.notifications.isEmpty)
+
+        let revokedModel = notificationDeltaModel([
+            authorization(revokedAt: now.addingTimeInterval(-1))
+        ])
+        require(
+            revokedModel.apply(
+                delta: delta(
+                    rangeID: 1,
+                    upserted: mappedDelta.upsertedTasks,
+                    notifications: [validReference]
+                ),
+                now: now
+            )
+        )
+        require(revokedModel.snapshot.notifications.isEmpty)
+
+        let revisionModel = notificationDeltaModel([authorization(revision: 4)])
+        require(
+            revisionModel.apply(
+                delta: delta(
+                    rangeID: 1,
+                    upserted: mappedDelta.upsertedTasks,
+                    notifications: [validReference]
+                ),
+                now: now
+            )
+        )
+        require(revisionModel.snapshot.notifications.isEmpty)
+
+        let missingModel = AgentMonitorPanelModel(snapshot: mappedSnapshot, now: now)
+        require(
+            missingModel.apply(
+                delta: delta(
+                    rangeID: 1,
+                    upserted: [],
+                    notifications: [mappedDelta.notifications[1]]
+                ),
+                now: now
+            )
+        )
+        require(missingModel.snapshot.notifications.isEmpty)
+
+        let runningPayload = AgentMonitorProjectionTaskPayload(
+            taskId: "task:88888888888888888888888888888888",
+            canonicalSessionId: waitingTask.canonicalSessionId,
+            turnId: "turn:99999999999999999999999999999999",
+            source: "codex",
+            hostAlias: waitingTask.hostAlias,
+            projectAlias: waitingTask.projectAlias,
+            sessionAlias: waitingTask.sessionAlias,
+            phase: "running",
+            waitReason: "unspecified",
+            confidence: "reported",
+            coverage: waitingTask.coverage,
+            observedAtMs: waitingTask.observedAtMs,
+            updatedAtMs: waitingTask.updatedAtMs,
+            lastProgressAtMs: waitingTask.lastProgressAtMs,
+            actionable: false,
+            stale: false
+        )
+        let runningSnapshotPayload = AgentMonitorProjectionSnapshotPayload(
+            streamId: snapshotPayload.streamId,
+            watermark: snapshotPayload.watermark,
+            earliestReplayable: snapshotPayload.earliestReplayable,
+            generatedAtMs: snapshotPayload.generatedAtMs,
+            sources: snapshotPayload.sources,
+            records: [runningPayload]
+        )
+        guard let runningSnapshot = AgentMonitorProjectionWireMapper.mapSnapshot(
+            runningSnapshotPayload,
+            context: validContext
+        ) else {
+            fatalError("running snapshot must map")
+        }
+        let actionableMismatchModel = AgentMonitorPanelModel(
+            snapshot: runningSnapshot,
+            now: now
+        )
+        let actionableMismatchReference = AgentMonitorNotificationReference(
+            dedupeKey: "notify-actionable-mismatch",
+            taskID: runningPayload.taskId,
+            kind: .waiting,
+            createdAt: now,
+            actionable: true,
+            authorizationID: baseAuthorization.id,
+            authorizationRevision: baseAuthorization.revision
+        )
+        require(
+            actionableMismatchModel.apply(
+                delta: delta(
+                    rangeID: 1,
+                    upserted: [],
+                    notifications: [actionableMismatchReference]
+                ),
+                now: now
+            )
+        )
+        require(actionableMismatchModel.snapshot.notifications.isEmpty)
+
+        let sequenceModel = AgentMonitorPanelModel(snapshot: mappedSnapshot, now: now)
+        require(
+            sequenceModel.apply(
+                delta: delta(
+                    rangeID: 1,
+                    upserted: mappedDelta.upsertedTasks,
+                    notifications: [validReference]
+                ),
+                now: now
+            )
+        )
+        require(sequenceModel.snapshot.notifications.count == 1)
+        require(
+            sequenceModel.apply(
+                delta: delta(
+                    rangeID: 2,
+                    upserted: mappedDelta.upsertedTasks,
+                    notifications: [validReference]
+                ),
+                now: now
+            )
+        )
+        require(sequenceModel.snapshot.notifications.count == 1)
+        require(
+            sequenceModel.apply(
+                delta: delta(
+                    rangeID: 3,
+                    upserted: [],
+                    revokedAuthorizationIDs: [baseAuthorization.id],
+                    notifications: []
+                ),
+                now: now
+            )
+        )
+        require(sequenceModel.snapshot.notifications.isEmpty)
+
+        let invalidNotificationDelta = AgentMonitorProjectionDeltaPayload(
+            streamId: mappedSnapshot.streamID,
+            rangeId: 1,
+            watermark: mappedSnapshot.watermark + 1,
+            observedAtMs: 1_700_000_000_200,
+            sources: [],
+            upserted: [],
+            resolvedTaskIds: [],
+            notifications: [
+                AgentMonitorProjectionNotificationPayload(
+                    dedupeKey: "notify-invalid-kind",
+                    kind: "unexpected",
+                    taskId: waitingTaskID,
+                    createdAtMs: 1_700_000_000_160,
+                    actionable: true
+                )
+            ]
+        )
+        require(
+            AgentMonitorProjectionWireMapper.mapDelta(
+                invalidNotificationDelta,
+                context: validContext
+            ) == nil,
+            "unknown notification kind must fail closed"
+        )
+    }
+
+    static func testCodingModePolicyTransitions() {
+        require(AgentMonitorCodingModePolicy.phaseAfterSubscriptionSent() == .awaitingApproval)
+        require(AgentMonitorCodingModePolicy.phaseAfterHostGrant(authorized: true) == .active)
+        require(AgentMonitorCodingModePolicy.phaseAfterHostGrant(authorized: false).isFailed)
+        require(AgentMonitorCodingModePolicy.phaseAfterHostGrant(authorized: false).isRetryable)
+        let hostRevokedGrant = AgentMonitorCodingModePolicy.phaseAfterHostGrant(
+            authorized: false,
+            revoked: true
+        )
+        require(hostRevokedGrant.isFailed)
+        require(!hostRevokedGrant.isRetryable)
+        let hostRevoked = AgentMonitorCodingModePolicy.phaseAfterHostRevoked()
+        require(hostRevoked.isFailed)
+        require(!hostRevoked.isRetryable)
+        require(hostRevoked.failureMessage?.contains("不会自动恢复") == true)
+        require(hostRevoked.failureMessage?.contains("可重新") == false)
+        require(AgentMonitorCodingModePolicy.phaseAfterTimeout().isFailed)
+        require(AgentMonitorCodingModePolicy.phaseAfterRemoteDisconnected() == .idle)
+        let authorizationRevoked = AgentMonitorCodingModePolicy.phaseAfterAuthorizationRevoked()
+        require(authorizationRevoked.isFailed)
+        require(!authorizationRevoked.isRetryable)
+        require(authorizationRevoked.failureMessage?.contains("不会自动恢复") == true)
+        require(authorizationRevoked.failureMessage?.contains("不能直接重新发起") == true)
+
+        let activeStatus = AgentMonitorRuntimePayloadCodec.decodeStatus(
+            statusJSON(
+                connected: true,
+                logicalOpen: true,
+                authorized: true,
+                grantState: "active"
+            )
+        )
+        require(
+            AgentMonitorCodingModePolicy.reconciledPhase(
+                current: .active,
+                observerStatus: activeStatus
+            ) == .active
+        )
+        let revokedStatus = AgentMonitorRuntimePayloadCodec.decodeStatus(
+            statusJSON(
+                connected: true,
+                logicalOpen: true,
+                authorized: false,
+                grantState: "revoked"
+            )
+        )
+        let reconciledRevoked = AgentMonitorCodingModePolicy.reconciledPhase(
+            current: .active,
+            observerStatus: revokedStatus
+        )
+        require(reconciledRevoked.isFailed)
+        require(!reconciledRevoked.isRetryable)
+        let disconnectedStatus = AgentMonitorRuntimePayloadCodec.decodeStatus(
+            statusJSON(
+                connected: false,
+                logicalOpen: false,
+                authorized: true,
+                grantState: "active"
+            )
+        )
+        require(
+            AgentMonitorCodingModePolicy.reconciledPhase(
+                current: .active,
+                observerStatus: disconnectedStatus
+            ).isFailed
+        )
+        require(
+            AgentMonitorCodingModePolicy.reconciledPhase(
+                current: .awaitingApproval,
+                observerStatus: disconnectedStatus
+            ) == .awaitingApproval
+        )
+    }
+
+    static func main() {
+        run("entry preferences", testEntryPreferences)
+        run("menu bar routing", testMenuBarRouting)
+        run("actionable badge policy", testActionableBadgePolicy)
+        run("panel layout math", testPanelLayoutMath)
+        run("grouping, search & source coverage", testGroupingSearchAndSourceCoverage)
+        run("connection & cost policy", testConnectionAndCostPolicy)
+        run("notification revalidation & revocation", testNotificationRevalidationAndRevocation)
+        run("delta & staleness guards", testDeltaAndStalenessGuards)
+        run("state preservation, overlays & lock", testStatePreservationOverlaysAndLock)
+        run("waiting runtime & launch gate", testWaitingForRuntimeAndLaunchGate)
+        run("runtime payload mapping & actions", testRuntimePayloadMappingAndActions)
+        run("coding mode policy", testCodingModePolicy)
+        run("coding mode policy transitions", testCodingModePolicyTransitions)
+        run("projection wire decoding & mapping", testProjectionWireDecodingAndMapping)
+        run(
+            "projection authorization & notifications",
+            testProjectionAuthorizationAndNotifications
+        )
+        do {
+            try testSampleSanitizationAndReadOnlyActions()
+            print("  ok  sample sanitization & read-only actions")
+        } catch {
+            fputs("FAIL: unexpected error \(error)\n", stderr)
+            fatalError("unexpected error \(error)")
+        }
+        print("AgentMonitorEntryTests: all assertions passed!")
+    }
+}

@@ -1,0 +1,17 @@
+=== DMG 2026-12-24T01:38:37Z ===
+sha256: 142cfe7f5d19716e2575fae00a9b1b5c31d5a18e62af187c0160f45aabb00773
+=== DMG contents ===
+total 0
+drwxr-xr-x    4 gjxsc  staff   128 Dec 24 01:38 .
+drwxrwxrwt  276 root   wheel  8832 Dec 24 01:38 ..
+lrwxr-xr-x    1 gjxsc  staff    13 Dec 24 01:38 Applications -> /Applications
+drwxr-xr-x    3 gjxsc  staff    96 Dec 24 01:26 OpenUU.app
+=== DMG app binary ===
+72e7eaaa431dcc35547ab49fbcdbd52a43104a0c3fc4620ea94db8751b599525  /private/tmp/openuu-r4-dmg-mount/OpenUU.app/Contents/MacOS/OpenUU
+/private/tmp/openuu-r4-dmg-mount/OpenUU.app: valid on disk
+/private/tmp/openuu-r4-dmg-mount/OpenUU.app: satisfies its Designated Requirement
+=== DMG image verify ===
+正在检查“GPT Header（Backup GPT Header：7）”的校验和…
+     GPT Header（Backup GPT Header：7）：已验证CRC32 $985AB9EB
+已验证CRC32 $06D1F8A8
+hdiutil: verify: checksum of "/Volumes/wjyp/yc/OpenUU/build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r4.dmg" is VALID

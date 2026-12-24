@@ -5,7 +5,7 @@ use std::os::raw::{c_char, c_void};
 use std::path::PathBuf;
 use std::slice;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -13,20 +13,38 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use bytes::Bytes;
 use iroh::{EndpointAddr, PublicKey, TransportAddr, Watcher};
+use prost::Message;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
 
+use agent_monitor::auth::{
+    Direction, GrantStatus, Purpose, MAX_GRANT_TTL_MS, STATUS_READ_SCOPE,
+};
+use agent_monitor::model::SourceKind;
+
+use crate::agent_auth::{pb_grant_from_record, pb_rejected_grant};
+use crate::agent_auth::{
+    auth_error_code, grant_request_from_wire, validate_reason_code, AgentAuthError,
+    AgentGrantStore, QueuedFrameAuth,
+};
 use crate::discovery::DiscoveryService;
+use crate::agent_transport::{AgentLogicalSession, AgentRole};
+use crate::agent_wire::{
+    subscription_id_is_valid, validate_delta, validate_snapshot, wrap_agent_envelope,
+    LocalAgentCapabilities, AGENT_FEATURE_MONITOR_ONLY_SESSION, MAX_AGENT_FRAME_LEN,
+    MAX_AGENT_RECORDS, MAX_AGENT_SOURCES,
+};
 use crate::identity::{
     generate_pairing_pin, generate_strong_access_code, normalize_device_code, now_epoch_ms,
     DeviceIdentity, TrustedPeer, WanConfig,
 };
 use crate::protocol::{pb, AudioCodec, AudioFrame, VideoCodec, VideoFrame, MAX_AUDIO_FRAME_LEN};
 use crate::transport::{
-    accept_iroh_incoming_handshake, accept_quinn_incoming_handshake, bind_host_endpoint,
+    accept_iroh_incoming_handshake_with_agent, accept_quinn_incoming_handshake_with_agent,
+    bind_host_endpoint, connect_to_host_pinned_with_agent_options,
     connect_to_host_pinned_with_options, connect_to_host_pinned_with_trust_options,
-    connect_via_iroh_with_progress, dial_host_pinned, dial_iroh_with_progress,
+    connect_via_iroh_with_agent_progress, dial_host_pinned, dial_iroh_with_progress,
     format_iroh_tunnel_ready_step, resolve_host_socket_addr, HostDiagSnapshot, IncomingChannels,
     LinkDiagReport, PeerSession, PendingClientTransport,
 };
@@ -43,6 +61,7 @@ use crate::wan::{
 };
 
 pub type OpenUUControlCallback = extern "C" fn(*mut c_void, *const c_char);
+pub type OpenUUAgentFrameCallback = extern "C" fn(*mut c_void, *const c_char);
 pub type OpenUUVideoCallback = extern "C" fn(
     *mut c_void,
     u8,
@@ -488,6 +507,17 @@ fn shared_identity_and_discovery(
     Some((id_arc, disc_arc, iroh_arc))
 }
 
+fn agent_grant_db_path(identity: &Arc<Mutex<DeviceIdentity>>) -> Option<PathBuf> {
+    let identity = identity.lock().ok()?;
+    if identity.config_path.as_os_str().is_empty() {
+        return None;
+    }
+    identity
+        .config_path
+        .parent()
+        .map(|dir| dir.join("agent-monitor.sqlite3"))
+}
+
 // A force-stopped controller can reopen before its previous relay route
 // times out. Reserve part of the normal dial budget for one fresh binding.
 fn recent_relay_peer(peer: &TrustedPeer, endpoint_id: &str, now_ms: u64) -> bool {
@@ -497,11 +527,18 @@ fn recent_relay_peer(peer: &TrustedPeer, endpoint_id: &str, now_ms: u64) -> bool
         && now_ms.checked_sub(peer.last_connected_ms).is_some_and(|age| age < 300_000)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionOrigin {
+    HostInbound,
+    ClientOutbound,
+}
+
 /// Serialize replacement and passive disconnect notifications per runtime.
 /// Callback code can send via the slot without acquiring the lifecycle lock.
 #[derive(Default)]
 struct SessionSlot {
     current: Mutex<Option<Arc<PeerSession>>>,
+    origin: Mutex<Option<SessionOrigin>>,
     // Always access while holding current, including during replacement.
     iroh: Mutex<Option<ActiveIroh>>,
     lifecycle: Mutex<()>,
@@ -514,11 +551,21 @@ impl SessionSlot {
         let Ok(mut current) = self.current.lock() else {
             return false;
         };
+        self.disconnect_with_guard(&mut current, expected, expected.is_none())
+            .is_some()
+    }
+
+    fn disconnect_with_guard(
+        &self,
+        current: &mut Option<Arc<PeerSession>>,
+        expected: Option<&Arc<PeerSession>>,
+        close: bool,
+    ) -> Option<Arc<PeerSession>> {
         let Some(session) = current.as_ref() else {
-            return false;
+            return None;
         };
         if expected.is_some_and(|old| !Arc::ptr_eq(old, session)) {
-            return false;
+            return None;
         }
         let binding = self.iroh.lock().ok().and_then(|mut g| g.take());
         if let Some(route) = binding.as_ref().and_then(|b| b.relay_only.as_ref()) {
@@ -533,12 +580,487 @@ impl SessionSlot {
                 route.disconnected();
             }
         }
-        if expected.is_none() {
-            session.close();
+        let removed = current.take();
+        if removed.is_some() {
+            if let Ok(mut origin) = self.origin.lock() {
+                *origin = None;
+            }
         }
-        current.take();
-        true
+        if close {
+            if let Some(session) = removed.as_ref() {
+                session.close();
+            }
+        }
+        removed
     }
+}
+
+#[derive(Default)]
+struct HostCallbackSlot {
+    callback: Option<(OpenUUAgentFrameCallback, SendPtr)>,
+    in_flight: usize,
+}
+
+#[derive(Default)]
+struct AgentTransition {
+    status_dispatching: usize,
+}
+
+struct AgentCallbackGate {
+    accepting: bool,
+    in_flight: usize,
+}
+
+struct AgentOutbox {
+    session: Arc<PeerSession>,
+    sender: tokio::sync::mpsc::UnboundedSender<AgentOutboxItem>,
+    pending: Arc<AtomicUsize>,
+}
+
+struct AgentOutboxItem {
+    control: pb::ControlEnvelope,
+    auth_frame: Option<pb::agent_monitor_envelope::Frame>,
+    grant_expires_at_ms: Option<u64>,
+}
+
+const MAX_AGENT_OUTBOX_PENDING: usize = 1024;
+
+fn release_agent_outbox_slot(pending: &AtomicUsize) {
+    let _ = pending.fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+        Some(queued.saturating_sub(1))
+    });
+}
+
+struct AgentState {
+    logical: Mutex<Option<AgentLogicalSession>>,
+    host_callback: Mutex<HostCallbackSlot>,
+    callback_drained: std::sync::Condvar,
+    transition: Mutex<AgentTransition>,
+    transition_changed: std::sync::Condvar,
+    callback_gate: Mutex<AgentCallbackGate>,
+    callbacks_drained: std::sync::Condvar,
+    reader_abort: Mutex<Option<tokio::task::AbortHandle>>,
+    writer_abort: Mutex<Option<tokio::task::AbortHandle>>,
+    outbox: Mutex<Option<AgentOutbox>>,
+    grants: Mutex<AgentGrantStore>,
+    host_generation: AtomicU32,
+}
+
+impl Default for AgentState {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl AgentState {
+    fn new(agent_db_path: Option<PathBuf>) -> Self {
+        Self {
+            logical: Mutex::new(None),
+            host_callback: Mutex::new(HostCallbackSlot::default()),
+            callback_drained: std::sync::Condvar::new(),
+            transition: Mutex::new(AgentTransition::default()),
+            transition_changed: std::sync::Condvar::new(),
+            callback_gate: Mutex::new(AgentCallbackGate {
+                accepting: true,
+                in_flight: 0,
+            }),
+            callbacks_drained: std::sync::Condvar::new(),
+            reader_abort: Mutex::new(None),
+            writer_abort: Mutex::new(None),
+            outbox: Mutex::new(None),
+            grants: Mutex::new(AgentGrantStore::new(agent_db_path)),
+            host_generation: AtomicU32::new(1),
+        }
+    }
+
+    fn host_generation(&self) -> u32 {
+        self.host_generation.load(Ordering::SeqCst)
+    }
+}
+
+thread_local! {
+    static IN_HOST_AGENT_FRAME_CALLBACK: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    static IN_AGENT_FRAME_CALLBACK: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    static IN_AGENT_STATUS_CALLBACK: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AgentCallbackKind {
+    Status,
+    HostFrame,
+    FixedFrame,
+}
+
+struct AgentCallbackFlags {
+    previous_frame: bool,
+    previous_host_frame: bool,
+    previous_status: bool,
+}
+
+impl AgentCallbackFlags {
+    fn enter(kind: AgentCallbackKind) -> Self {
+        let previous_frame = IN_AGENT_FRAME_CALLBACK.with(|flag| flag.get());
+        let previous_host_frame = IN_HOST_AGENT_FRAME_CALLBACK.with(|flag| flag.get());
+        let previous_status = IN_AGENT_STATUS_CALLBACK.with(|flag| flag.get());
+        if matches!(kind, AgentCallbackKind::HostFrame | AgentCallbackKind::FixedFrame) {
+            IN_AGENT_FRAME_CALLBACK.with(|flag| flag.set(true));
+        }
+        if kind == AgentCallbackKind::HostFrame {
+            IN_HOST_AGENT_FRAME_CALLBACK.with(|flag| flag.set(true));
+        }
+        if kind == AgentCallbackKind::Status {
+            IN_AGENT_STATUS_CALLBACK.with(|flag| flag.set(true));
+        }
+        Self {
+            previous_frame,
+            previous_host_frame,
+            previous_status,
+        }
+    }
+}
+
+impl Drop for AgentCallbackFlags {
+    fn drop(&mut self) {
+        IN_AGENT_FRAME_CALLBACK.with(|flag| flag.set(self.previous_frame));
+        IN_HOST_AGENT_FRAME_CALLBACK.with(|flag| flag.set(self.previous_host_frame));
+        IN_AGENT_STATUS_CALLBACK.with(|flag| flag.set(self.previous_status));
+    }
+}
+
+struct AgentCallbackPermit<'a> {
+    state: &'a AgentState,
+}
+
+impl Drop for AgentCallbackPermit<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut gate) = self.state.callback_gate.lock() {
+            gate.in_flight = gate.in_flight.saturating_sub(1);
+            self.state.callbacks_drained.notify_all();
+        }
+    }
+}
+
+struct AgentCallbackScope<'a> {
+    _permit: AgentCallbackPermit<'a>,
+    _flags: AgentCallbackFlags,
+}
+
+fn enter_agent_callback_scope(
+    state: &AgentState,
+    kind: AgentCallbackKind,
+) -> Option<AgentCallbackScope<'_>> {
+    let mut gate = state.callback_gate.lock().ok()?;
+    if !gate.accepting {
+        return None;
+    }
+    gate.in_flight += 1;
+    drop(gate);
+    let flags = AgentCallbackFlags::enter(kind);
+    Some(AgentCallbackScope {
+        _permit: AgentCallbackPermit { state },
+        _flags: flags,
+    })
+}
+
+struct AgentStatusDispatch<'a> {
+    state: &'a AgentState,
+}
+
+impl Drop for AgentStatusDispatch<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut transition) = self.state.transition.lock() {
+            transition.status_dispatching = transition.status_dispatching.saturating_sub(1);
+            if transition.status_dispatching == 0 {
+                self.state.transition_changed.notify_all();
+            }
+        }
+    }
+}
+
+impl AgentState {
+    fn begin_shutdown(&self) {
+        if let Ok(mut gate) = self.callback_gate.lock() {
+            gate.accepting = false;
+        }
+    }
+
+    fn wait_for_callbacks(&self) {
+        if IN_AGENT_FRAME_CALLBACK.with(|flag| flag.get())
+            || IN_HOST_AGENT_FRAME_CALLBACK.with(|flag| flag.get())
+            || IN_AGENT_STATUS_CALLBACK.with(|flag| flag.get())
+        {
+            return;
+        }
+        let Ok(mut gate) = self.callback_gate.lock() else {
+            return;
+        };
+        while gate.in_flight > 0 {
+            let Ok(next) = self.callbacks_drained.wait(gate) else {
+                return;
+            };
+            gate = next;
+        }
+    }
+
+    fn disable_host_callbacks(&self) {
+        if let Ok(mut callback) = self.host_callback.lock() {
+            callback.callback = None;
+            if !IN_HOST_AGENT_FRAME_CALLBACK.with(|flag| flag.get()) {
+                while callback.in_flight > 0 {
+                    let Ok(next) = self.callback_drained.wait(callback) else {
+                        break;
+                    };
+                    callback = next;
+                }
+            }
+        }
+    }
+}
+
+fn clear_agent_outbox(state: &AgentState) {
+    if let Ok(mut abort) = state.writer_abort.lock() {
+        if let Some(handle) = abort.take() {
+            handle.abort();
+        }
+    }
+    if let Ok(mut outbox) = state.outbox.lock() {
+        if let Some(outbox) = outbox.take() {
+            outbox.pending.store(0, Ordering::Release);
+        }
+    }
+}
+
+fn reserve_agent_outbox(
+    state: &AgentState,
+    session: &Arc<PeerSession>,
+) -> std::result::Result<
+    (
+        tokio::sync::mpsc::UnboundedSender<AgentOutboxItem>,
+        Arc<AtomicUsize>,
+    ),
+    i32,
+> {
+    let outbox = state.outbox.lock().map_err(|_| -3)?;
+    let Some(outbox) = outbox.as_ref() else {
+        return Err(-3);
+    };
+    if !Arc::ptr_eq(&outbox.session, session) {
+        return Err(-3);
+    }
+    if outbox
+        .pending
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+            (queued < MAX_AGENT_OUTBOX_PENDING).then_some(queued + 1)
+        })
+        .is_err()
+    {
+        return Err(-5);
+    }
+    Ok((outbox.sender.clone(), Arc::clone(&outbox.pending)))
+}
+
+fn queue_agent_frame(
+    sender: &tokio::sync::mpsc::UnboundedSender<AgentOutboxItem>,
+    pending: &AtomicUsize,
+    logical: &mut AgentLogicalSession,
+    frame: pb::agent_monitor_envelope::Frame,
+    grant_expires_at_ms: Option<u64>,
+) -> std::result::Result<(), i32> {
+    let auth_frame = AgentLogicalSession::requires_grant(&frame).then(|| frame.clone());
+    let envelope = match logical.prepare_envelope(frame) {
+        Ok(envelope) => envelope,
+        Err(_) => {
+            release_agent_outbox_slot(pending);
+            return Err(-4);
+        }
+    };
+    let control = match wrap_agent_envelope(&envelope) {
+        Ok(control) => control,
+        Err(_) => {
+            release_agent_outbox_slot(pending);
+            return Err(-4);
+        }
+    };
+    if sender
+        .send(AgentOutboxItem {
+            control,
+            auth_frame,
+            grant_expires_at_ms,
+        })
+        .is_ok()
+    {
+        logical.commit_outbound_envelope(&envelope);
+        Ok(())
+    } else {
+        release_agent_outbox_slot(pending);
+        Err(-3)
+    }
+}
+
+fn queue_replayed_revokes(
+    state: &AgentState,
+    session: &Arc<PeerSession>,
+    logical: &mut AgentLogicalSession,
+) -> i32 {
+    let revokes = {
+        let Ok(mut grants) = state.grants.lock() else {
+            return -3;
+        };
+        match grants.revoked_revocations(logical) {
+            Ok(revokes) => revokes,
+            Err(error) => return agent_auth_error_rc(&error),
+        }
+    };
+    for revoke in revokes {
+        let (sender, pending) = match reserve_agent_outbox(state, session) {
+            Ok(parts) => parts,
+            Err(code) => return code,
+        };
+        if let Err(code) = queue_agent_frame(
+            &sender,
+            &pending,
+            logical,
+            pb::agent_monitor_envelope::Frame::SubscriptionRevoke(revoke),
+            None,
+        ) {
+            return code;
+        }
+    }
+    0
+}
+
+fn agent_auth_message(error: &AgentAuthError) -> String {
+    match error.auth_error() {
+        Some(auth_error) => format!("{} ({})", auth_error, auth_error_code(auth_error)),
+        None => error.to_string(),
+    }
+}
+
+fn agent_auth_error_rc(error: &AgentAuthError) -> i32 {
+    if error.auth_error().is_some() {
+        -6
+    } else {
+        -7
+    }
+}
+
+fn agent_supported_sources_from_mask(mask: u32) -> Vec<pb::AgentSourceKind> {
+    let mut sources = Vec::new();
+    if mask & (1 << 0) != 0 {
+        sources.push(pb::AgentSourceKind::AgentSourceCodex);
+    }
+    if mask & (1 << 1) != 0 {
+        sources.push(pb::AgentSourceKind::AgentSourceOrca);
+    }
+    if mask & (1 << 2) != 0 {
+        sources.push(pb::AgentSourceKind::AgentSourceClaude);
+    }
+    if mask & (1 << 3) != 0 {
+        sources.push(pb::AgentSourceKind::AgentSourceAntigravity);
+    }
+    sources
+}
+
+fn agent_scopes_from_mask(mask: u32) -> Vec<String> {
+    let mut scopes = vec![STATUS_READ_SCOPE.to_string()];
+    for (bit, kind) in [
+        (1u32 << 0, SourceKind::Codex),
+        (1u32 << 1, SourceKind::Orca),
+        (1u32 << 2, SourceKind::Claude),
+        (1u32 << 3, SourceKind::Antigravity),
+    ] {
+        if mask & bit != 0 {
+            scopes.push(kind.scope().to_string());
+        }
+    }
+    scopes.sort();
+    scopes.dedup();
+    scopes
+}
+
+fn agent_mask_from_scopes(scopes: &[String]) -> u32 {
+    let mut mask = 0u32;
+    for (bit, kind) in [
+        (1u32 << 0, SourceKind::Codex),
+        (1u32 << 1, SourceKind::Orca),
+        (1u32 << 2, SourceKind::Claude),
+        (1u32 << 3, SourceKind::Antigravity),
+    ] {
+        if scopes.iter().any(|scope| scope == kind.scope()) {
+            mask |= bit;
+        }
+    }
+    mask
+}
+
+fn agent_direction_label(raw: i32) -> &'static str {
+    match pb::AgentDirection::try_from(raw) {
+        Ok(pb::AgentDirection::HostToObserver) => "host_to_observer",
+        Ok(pb::AgentDirection::ObserverToHost) => "observer_to_host",
+        Ok(pb::AgentDirection::Unspecified) => "",
+        Err(_) => "",
+    }
+}
+
+fn agent_purpose_label(raw: i32) -> &'static str {
+    match pb::AgentPurpose::try_from(raw) {
+        Ok(pb::AgentPurpose::StatusProjection) => "status_projection",
+        Ok(pb::AgentPurpose::NativeAction) => "native_action",
+        Ok(pb::AgentPurpose::Unspecified) => "",
+        Err(_) => "",
+    }
+}
+
+fn lock_agent_transition(state: &AgentState) -> std::sync::MutexGuard<'_, AgentTransition> {
+    let mut guard = match state.transition.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if !IN_AGENT_STATUS_CALLBACK.with(|flag| flag.get()) {
+        while guard.status_dispatching > 0 {
+            guard = match state.transition_changed.wait(guard) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+    }
+    guard
+}
+
+fn begin_agent_status_dispatch<'a>(
+    state: &'a AgentState,
+    transition: &mut AgentTransition,
+) -> AgentStatusDispatch<'a> {
+    transition.status_dispatching += 1;
+    AgentStatusDispatch { state }
+}
+
+#[derive(Clone, Copy)]
+enum AgentCallbackSource {
+    HostSlot,
+    Fixed(Option<(OpenUUAgentFrameCallback, SendPtr)>),
+}
+
+#[derive(Clone)]
+struct AgentConnectMode {
+    subscription_id: String,
+    host_generation: u32,
+    supported_sources: Vec<pb::AgentSourceKind>,
+}
+
+#[derive(Clone)]
+struct AgentConnectAttachment {
+    session_slot: Arc<SessionSlot>,
+    state: Arc<AgentState>,
+    local_device_id: String,
+    subscription_id: String,
+    host_generation: u32,
+    supported_sources: Vec<pb::AgentSourceKind>,
+    attempt_id: u64,
+    attempt_seq: Arc<AtomicU64>,
 }
 
 pub struct OpenUURuntime {
@@ -550,8 +1072,13 @@ pub struct OpenUURuntime {
     host_iroh_lease: Mutex<Option<SharedIrohHostLease>>,
     host_stop_tx: Mutex<Option<watch::Sender<bool>>>,
     active_session: Arc<SessionSlot>,
+    agent_session: Arc<SessionSlot>,
+    agent_state: Arc<AgentState>,
+    agent_host_enabled: Arc<AtomicBool>,
     connect_attempt_seq: Arc<AtomicU64>,
     pending_connect_abort: Mutex<Option<tokio::task::AbortHandle>>,
+    agent_connect_attempt_seq: Arc<AtomicU64>,
+    pending_agent_connect_abort: Mutex<Option<tokio::task::AbortHandle>>,
     diag_attempt_seq: Arc<AtomicU64>,
     pending_diag_abort: Mutex<Option<tokio::task::AbortHandle>>,
     host_diag_state: Arc<std::sync::RwLock<HostDiagSnapshot>>,
@@ -878,6 +1405,62 @@ impl OpenUURuntime {
                 prev.abort();
             }
         }
+    }
+
+    fn begin_agent_connect_attempt(&self) -> (u64, Arc<AtomicU64>) {
+        let _current = self.agent_session.current.lock();
+        let attempt_id = self.agent_connect_attempt_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut guard) = self.pending_agent_connect_abort.lock() {
+            if let Some(prev) = guard.take() {
+                prev.abort();
+            }
+        }
+        (attempt_id, Arc::clone(&self.agent_connect_attempt_seq))
+    }
+
+    fn register_agent_connect_abort(&self, handle: tokio::task::AbortHandle) {
+        if let Ok(mut guard) = self.pending_agent_connect_abort.lock() {
+            *guard = Some(handle);
+        }
+    }
+
+    fn cancel_in_flight_agent_connect(&self) {
+        self.agent_connect_attempt_seq.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.pending_agent_connect_abort.lock() {
+            if let Some(prev) = guard.take() {
+                prev.abort();
+            }
+        }
+    }
+
+    fn teardown_agent_session(&self, bump_attempt: bool) {
+        let _transition = lock_agent_transition(&self.agent_state);
+        let Ok(mut current) = self.agent_session.current.lock() else {
+            return;
+        };
+        if bump_attempt {
+            self.agent_connect_attempt_seq.fetch_add(1, Ordering::SeqCst);
+        }
+        if let Ok(mut logical) = self.agent_state.logical.lock() {
+            if let Some(session) = logical.as_mut() {
+                session.close();
+            }
+            logical.take();
+        }
+        if let Ok(mut abort) = self.agent_state.reader_abort.lock() {
+            if let Some(handle) = abort.take() {
+                handle.abort();
+            }
+        }
+        clear_agent_outbox(&self.agent_state);
+        let _ = self
+            .agent_session
+            .disconnect_with_guard(&mut current, None, true);
+    }
+
+    fn disconnect_agent_session(&self) {
+        self.cancel_in_flight_agent_connect();
+        self.teardown_agent_session(true);
     }
 
     fn begin_diag_attempt(&self) -> (u64, Arc<AtomicU64>) {
@@ -1383,6 +1966,34 @@ fn emit_status(cb: Option<OpenUUStatusCallback>, ctx: SendPtr, msg: &str) {
     }
 }
 
+fn emit_agent_status(
+    state: &AgentState,
+    cb: Option<OpenUUStatusCallback>,
+    ctx: SendPtr,
+    msg: &str,
+) {
+    let Some(cb) = cb else {
+        return;
+    };
+    if let Ok(cstr) = CString::new(msg) {
+        if let Some(_scope) = enter_agent_callback_scope(state, AgentCallbackKind::Status) {
+            cb(ctx.as_ptr(), cstr.as_ptr());
+        }
+    }
+}
+
+fn emit_connect_status(
+    state: Option<&AgentState>,
+    cb: Option<OpenUUStatusCallback>,
+    ctx: SendPtr,
+    msg: &str,
+) {
+    match state {
+        Some(state) => emit_agent_status(state, cb, ctx, msg),
+        None => emit_status(cb, ctx, msg),
+    }
+}
+
 fn emit_control_json(cb: Option<OpenUUControlCallback>, ctx: SendPtr, evt: &ControlEventJson) {
     if let Some(cb) = cb {
         if let Ok(json) = serde_json::to_string(evt) {
@@ -1401,6 +2012,689 @@ fn is_current_session<T>(slot: &Mutex<Option<Arc<T>>>, expected: &std::sync::Wea
     })
 }
 
+#[derive(Serialize)]
+struct AgentFrameJson {
+    protocol_version: u32,
+    frame_id: String,
+    sequence: u64,
+    subscription_id: String,
+    frame_tag: u32,
+    frame_protobuf_b64: String,
+}
+
+fn agent_frame_tag_and_bytes(
+    frame: &pb::agent_monitor_envelope::Frame,
+) -> (u32, Vec<u8>) {
+    match frame {
+        pb::agent_monitor_envelope::Frame::Hello(value) => (10, value.encode_to_vec()),
+        pb::agent_monitor_envelope::Frame::HelloAck(value) => (11, value.encode_to_vec()),
+        pb::agent_monitor_envelope::Frame::SubscribeRequest(value) => {
+            (12, value.encode_to_vec())
+        }
+        pb::agent_monitor_envelope::Frame::SubscriptionGrant(value) => {
+            (13, value.encode_to_vec())
+        }
+        pb::agent_monitor_envelope::Frame::SubscriptionRevoke(value) => {
+            (14, value.encode_to_vec())
+        }
+        pb::agent_monitor_envelope::Frame::Snapshot(value) => (15, value.encode_to_vec()),
+        pb::agent_monitor_envelope::Frame::Delta(value) => (16, value.encode_to_vec()),
+        pb::agent_monitor_envelope::Frame::Ack(value) => (17, value.encode_to_vec()),
+        pb::agent_monitor_envelope::Frame::Heartbeat(value) => (18, value.encode_to_vec()),
+        pb::agent_monitor_envelope::Frame::HeartbeatAck(value) => {
+            (19, value.encode_to_vec())
+        }
+        pb::agent_monitor_envelope::Frame::Control(value) => (20, value.encode_to_vec()),
+    }
+}
+
+fn agent_envelope_to_json(envelope: &pb::AgentMonitorEnvelope) -> String {
+    let (frame_tag, frame_bytes) = envelope
+        .frame
+        .as_ref()
+        .map(agent_frame_tag_and_bytes)
+        .unwrap_or((0, Vec::new()));
+    let payload = AgentFrameJson {
+        protocol_version: envelope.protocol_version,
+        frame_id: envelope.frame_id.clone(),
+        sequence: envelope.sequence,
+        subscription_id: envelope.subscription_id.clone(),
+        frame_tag,
+        frame_protobuf_b64: BASE64_STD.encode(frame_bytes),
+    };
+    serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string())
+}
+
+fn decode_agent_frame(
+    frame_tag: u32,
+    frame_bytes: &[u8],
+) -> crate::error::Result<pb::agent_monitor_envelope::Frame> {
+    if frame_bytes.len() > MAX_AGENT_FRAME_LEN {
+        return Err(crate::error::OpenUUError::Protocol(
+            "Agent Monitor frame exceeds 64 KiB".into(),
+        ));
+    }
+    let decode_error = |kind: &str, error: prost::DecodeError| {
+        crate::error::OpenUUError::Protocol(format!(
+            "invalid Agent Monitor {kind} frame: {error}"
+        ))
+    };
+    let frame = match frame_tag {
+        10 => pb::agent_monitor_envelope::Frame::Hello(
+            pb::AgentMonitorHello::decode(frame_bytes)
+                .map_err(|error| decode_error("hello", error))?,
+        ),
+        11 => pb::agent_monitor_envelope::Frame::HelloAck(
+            pb::AgentMonitorHelloAck::decode(frame_bytes)
+                .map_err(|error| decode_error("hello_ack", error))?,
+        ),
+        12 => pb::agent_monitor_envelope::Frame::SubscribeRequest(
+            pb::AgentSubscriptionRequest::decode(frame_bytes)
+                .map_err(|error| decode_error("subscribe_request", error))?,
+        ),
+        13 => pb::agent_monitor_envelope::Frame::SubscriptionGrant(
+            pb::AgentSubscriptionGrant::decode(frame_bytes)
+                .map_err(|error| decode_error("subscription_grant", error))?,
+        ),
+        14 => pb::agent_monitor_envelope::Frame::SubscriptionRevoke(
+            pb::AgentSubscriptionRevoke::decode(frame_bytes)
+                .map_err(|error| decode_error("subscription_revoke", error))?,
+        ),
+        15 => pb::agent_monitor_envelope::Frame::Snapshot(
+            pb::AgentSnapshot::decode(frame_bytes)
+                .map_err(|error| decode_error("snapshot", error))?,
+        ),
+        16 => pb::agent_monitor_envelope::Frame::Delta(
+            pb::AgentDelta::decode(frame_bytes)
+                .map_err(|error| decode_error("delta", error))?,
+        ),
+        17 => pb::agent_monitor_envelope::Frame::Ack(
+            pb::AgentAck::decode(frame_bytes)
+                .map_err(|error| decode_error("ack", error))?,
+        ),
+        18 => pb::agent_monitor_envelope::Frame::Heartbeat(
+            pb::AgentHeartbeat::decode(frame_bytes)
+                .map_err(|error| decode_error("heartbeat", error))?,
+        ),
+        19 => pb::agent_monitor_envelope::Frame::HeartbeatAck(
+            pb::AgentHeartbeatAck::decode(frame_bytes)
+                .map_err(|error| decode_error("heartbeat_ack", error))?,
+        ),
+        20 => pb::agent_monitor_envelope::Frame::Control(
+            pb::AgentControl::decode(frame_bytes)
+                .map_err(|error| decode_error("control", error))?,
+        ),
+        _ => {
+            return Err(crate::error::OpenUUError::Protocol(
+                "unknown Agent Monitor frame tag".into(),
+            ))
+        }
+    };
+    Ok(frame)
+}
+
+fn is_agent_only_hello(hello: &pb::Hello) -> bool {
+    hello.agent_monitor_capabilities.as_ref().is_some_and(|caps| {
+        caps.enabled && (caps.features & AGENT_FEATURE_MONITOR_ONLY_SESSION) != 0
+    })
+}
+
+enum AgentInboundOutcome {
+    Forward(String),
+    ForwardAndClose(String),
+    Status(String),
+}
+
+fn process_agent_inbound(
+    state: &AgentState,
+    logical: &mut AgentLogicalSession,
+    session: &PeerSession,
+    agent: &pb::AgentMonitorEnvelope,
+) -> AgentInboundOutcome {
+    if let Err(error) = logical.validate_inbound_precheck(session, agent) {
+        return AgentInboundOutcome::Status(format!(
+            "Agent Monitor frame rejected: {error}"
+        ));
+    }
+    let Some(frame) = agent.frame.as_ref() else {
+        return AgentInboundOutcome::Status(
+            "Agent Monitor frame rejected: frame is absent".into(),
+        );
+    };
+    let result = (|| -> std::result::Result<bool, String> {
+        let mut grants = state
+            .grants
+            .lock()
+            .map_err(|_| "Agent Monitor grant store lock poisoned".to_string())?;
+        let now_ms = now_epoch_ms();
+        let close_after = match frame {
+            pb::agent_monitor_envelope::Frame::SubscriptionGrant(grant) if grant.accepted => {
+                let record = grants
+                    .accept_peer_grant(grant, logical, now_ms)
+                    .map_err(|error| agent_auth_message(&error))?;
+                logical.install_grant(&record).map_err(|error| error.to_string())?;
+                false
+            }
+            pb::agent_monitor_envelope::Frame::SubscriptionRevoke(revoke) => {
+                grants
+                    .apply_peer_revoke(revoke, logical, now_ms)
+                    .map_err(|error| agent_auth_message(&error))?;
+                true
+            }
+            _ if AgentLogicalSession::requires_grant(frame) => {
+                grants
+                    .authorize_frame(logical, frame, now_ms)
+                    .map_err(|error| agent_auth_message(&error))?;
+                false
+            }
+            _ => false,
+        };
+        Ok(close_after)
+    })();
+    match result {
+        Ok(close_after) => match logical.commit_validated_inbound(agent) {
+            Ok(()) if close_after => {
+                AgentInboundOutcome::ForwardAndClose(agent_envelope_to_json(agent))
+            }
+            Ok(()) => AgentInboundOutcome::Forward(agent_envelope_to_json(agent)),
+            Err(error) => AgentInboundOutcome::Status(format!(
+                "Agent Monitor frame rejected: {error}"
+            )),
+        },
+        Err(error) => AgentInboundOutcome::Status(format!(
+            "Agent Monitor frame rejected: {error}"
+        )),
+    }
+}
+
+fn attach_agent_session_callbacks(
+    session: Arc<PeerSession>,
+    channels: IncomingChannels,
+    agent_slot: Arc<SessionSlot>,
+    state: Arc<AgentState>,
+    role: AgentRole,
+    local_device_id: String,
+    subscription_id: String,
+    host_generation: u32,
+    expected_attempt: Option<(u64, Arc<AtomicU64>)>,
+    host_enabled: Option<Arc<AtomicBool>>,
+    callback_source: AgentCallbackSource,
+    on_status: Option<OpenUUStatusCallback>,
+    ctx: SendPtr,
+    initial_hello_sources: Option<Vec<pb::AgentSourceKind>>,
+    connected_msg: &str,
+    disconnect_msg: &'static str,
+    iroh: Option<IrohSession>,
+) -> crate::error::Result<()> {
+    let mut logical = match AgentLogicalSession::attach(
+        &session,
+        role,
+        local_device_id,
+        subscription_id,
+        host_generation,
+    ) {
+        Ok(logical) => logical,
+        Err(error) => {
+            session.close();
+            return Err(error);
+        }
+    };
+    let hello_envelope = match initial_hello_sources {
+        Some(sources) => match logical.build_hello_envelope(sources) {
+            Ok(envelope) => Some(envelope),
+            Err(error) => {
+                session.close();
+                return Err(error);
+            }
+        },
+        None => None,
+    };
+    let hello_control = match hello_envelope {
+        Some(envelope) => Some(wrap_agent_envelope(&envelope)?),
+        None => None,
+    };
+
+    session.switching_capture.store(true, Ordering::Release);
+    let initial_link = session.link_telemetry();
+    let relay_only = session
+        .iroh_connection()
+        .filter(|conn| conn.paths().iter().any(|path| path.is_selected() && path.is_relay()))
+        .and(iroh.as_ref())
+        .and_then(|lease| {
+            RelayOnlySession::track(lease.relay_reprobe_signal().clone(), initial_link.mode)
+        })
+        .map(Arc::new);
+    let mut transition = lock_agent_transition(&state);
+    {
+        let Ok(mut current) = agent_slot.current.lock() else {
+            session.close();
+            return Err(crate::error::OpenUUError::Protocol(
+                "Agent Monitor session slot is poisoned".into(),
+            ));
+        };
+        if let Some((attempt_id, attempt_seq)) = expected_attempt.as_ref() {
+            if attempt_seq.load(Ordering::SeqCst) != *attempt_id {
+                drop(current);
+                session.close();
+                return Err(crate::error::OpenUUError::Protocol(
+                    "Agent Monitor connect attempt was superseded".into(),
+                ));
+            }
+        }
+        if let Some(enabled) = host_enabled.as_ref() {
+            if !enabled.load(Ordering::SeqCst) {
+                drop(current);
+                session.close();
+                return Err(crate::error::OpenUUError::Protocol(
+                    "Agent Monitor host is disabled".into(),
+                ));
+            }
+        }
+        if let Some(control) = hello_control.as_ref() {
+            if let Err(error) = session.try_send_control(control) {
+                drop(current);
+                session.close();
+                return Err(error);
+            }
+        }
+        {
+            let mut logical_guard = state.logical.lock().unwrap();
+            if let Some(previous) = logical_guard.as_mut() {
+                previous.close();
+            }
+            *logical_guard = Some(logical);
+        }
+        if let Ok(mut abort) = state.reader_abort.lock() {
+            if let Some(handle) = abort.take() {
+                handle.abort();
+            }
+        }
+        clear_agent_outbox(&state);
+        if let Some(previous) = current.replace(Arc::clone(&session)) {
+            previous.close();
+        }
+        let (outbox_tx, mut outbox_rx) =
+            tokio::sync::mpsc::unbounded_channel::<AgentOutboxItem>();
+        let outbox_pending = Arc::new(AtomicUsize::new(0));
+        let writer_pending = Arc::clone(&outbox_pending);
+        let writer_session = Arc::clone(&session);
+        let writer_state = Arc::clone(&state);
+        let writer = tokio::spawn(async move {
+            while let Some(item) = outbox_rx.recv().await {
+                release_agent_outbox_slot(&writer_pending);
+                if let Some(frame) = item.auth_frame.as_ref() {
+                    let now_ms = now_epoch_ms();
+                    if item
+                        .grant_expires_at_ms
+                        .is_some_and(|expires_at_ms| now_ms >= expires_at_ms)
+                    {
+                        continue;
+                    }
+                    let decision = match (
+                        writer_state.logical.lock(),
+                        writer_state.grants.lock(),
+                    ) {
+                        (Ok(logical), Ok(mut grants)) => match logical
+                            .as_ref()
+                            .filter(|logical| logical.is_open())
+                        {
+                            Some(logical) => grants.queued_frame_auth(logical, frame, now_ms),
+                            None => Ok(QueuedFrameAuth::StopSession),
+                        },
+                        _ => Ok(QueuedFrameAuth::StopSession),
+                    };
+                    match decision {
+                        Ok(QueuedFrameAuth::Send) => {}
+                        Ok(QueuedFrameAuth::Skip) => {
+                            tracing::warn!(
+                                "Agent Monitor outbound writer skipped a frame not covered by the renewed grant"
+                            );
+                            continue;
+                        }
+                        Ok(QueuedFrameAuth::StopSession) | Err(_) => {
+                            outbox_rx.close();
+                            while outbox_rx.try_recv().is_ok() {}
+                            writer_pending.store(0, Ordering::Release);
+                            if let Ok(mut outbox) = writer_state.outbox.lock() {
+                                if outbox.as_ref().is_some_and(|outbox| {
+                                    Arc::ptr_eq(&outbox.pending, &writer_pending)
+                                }) {
+                                    *outbox = None;
+                                }
+                            }
+                            tracing::warn!(
+                                "Agent Monitor outbound writer stopped after authorization failure"
+                            );
+                            break;
+                        }
+                    }
+                }
+                if let Err(error) = writer_session.send_control(&item.control).await {
+                    outbox_rx.close();
+                    while outbox_rx.try_recv().is_ok() {}
+                    writer_pending.store(0, Ordering::Release);
+                    if let Ok(mut outbox) = writer_state.outbox.lock() {
+                        if outbox.as_ref().is_some_and(|outbox| {
+                            Arc::ptr_eq(&outbox.pending, &writer_pending)
+                        }) {
+                            *outbox = None;
+                        }
+                    }
+                    tracing::warn!("Agent Monitor outbound writer stopped: {error}");
+                    break;
+                }
+            }
+        });
+        *state.outbox.lock().unwrap() = Some(AgentOutbox {
+            session: Arc::clone(&session),
+            sender: outbox_tx,
+            pending: outbox_pending,
+        });
+        *state.writer_abort.lock().unwrap() = Some(writer.abort_handle());
+        *agent_slot.iroh.lock().unwrap() = iroh.map(|lease| ActiveIroh {
+            _lease: lease,
+            relay_only: relay_only.clone(),
+        });
+    }
+    let status_dispatch = if on_status.is_some() && !connected_msg.is_empty() {
+        Some(begin_agent_status_dispatch(&state, &mut transition))
+    } else {
+        None
+    };
+    drop(transition);
+    let still_current = agent_slot
+        .current
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .as_ref()
+                .map(|current| Arc::ptr_eq(current, &session))
+        })
+        .unwrap_or(false);
+    if !still_current {
+        session.switching_capture.store(false, Ordering::Release);
+        session.close();
+        return Ok(());
+    }
+    if status_dispatch.is_some() {
+        emit_agent_status(&state, on_status, ctx, connected_msg);
+    }
+    drop(status_dispatch);
+    session.switching_capture.store(false, Ordering::Release);
+
+    let IncomingChannels {
+        control_rx,
+        agent_rx,
+        video_rx,
+        audio_rx,
+    } = channels;
+    drop(video_rx);
+    drop(audio_rx);
+    tokio::spawn(async move {
+        let mut control_rx = control_rx;
+        while control_rx.recv().await.is_some() {}
+    });
+
+    let state_for_reader = Arc::clone(&state);
+    let slot_for_reader = Arc::clone(&agent_slot);
+    let session_for_reader = Arc::clone(&session);
+    let fixed_callback = match callback_source {
+        AgentCallbackSource::HostSlot => None,
+        AgentCallbackSource::Fixed(callback) => callback,
+    };
+    let host_callback_source = matches!(callback_source, AgentCallbackSource::HostSlot);
+    let reader = tokio::spawn(async move {
+        let mut agent_rx = agent_rx;
+        while let Some(envelope) = agent_rx.recv().await {
+            let is_current = slot_for_reader
+                .current
+                .lock()
+                .ok()
+                .and_then(|guard| {
+                    guard
+                        .as_ref()
+                        .map(|current| Arc::ptr_eq(current, &session_for_reader))
+                })
+                .unwrap_or(false);
+            if !is_current {
+                break;
+            }
+            let Some(payload) = envelope.payload else {
+                continue;
+            };
+            let pb::control_envelope::Payload::AgentMonitor(agent) = payload else {
+                continue;
+            };
+            let accepted_hello_ack = matches!(
+                agent.frame.as_ref(),
+                Some(pb::agent_monitor_envelope::Frame::HelloAck(ack)) if ack.accepted
+            );
+            let outcome = {
+                let mut logical_guard = state_for_reader.logical.lock().unwrap();
+                let Some(logical) = logical_guard.as_mut() else {
+                    continue;
+                };
+                let outcome = if logical.subscription_id().is_empty() {
+                    if let Err(error) =
+                        logical.bind_subscription_id(agent.subscription_id.clone())
+                    {
+                        AgentInboundOutcome::Status(format!(
+                            "Agent Monitor subscription rejected: {error}"
+                        ))
+                    } else {
+                        process_agent_inbound(
+                            &state_for_reader,
+                            logical,
+                            &session_for_reader,
+                            &agent,
+                        )
+                    }
+                } else {
+                    process_agent_inbound(
+                        &state_for_reader,
+                        logical,
+                        &session_for_reader,
+                        &agent,
+                    )
+                };
+                if accepted_hello_ack
+                    && logical.role() == AgentRole::Observer
+                    && matches!(outcome, AgentInboundOutcome::Forward(_))
+                {
+                    let rc = queue_replayed_revokes(
+                        &state_for_reader,
+                        &session_for_reader,
+                        logical,
+                    );
+                    if rc != 0 {
+                        tracing::warn!(
+                            "Agent Monitor local revoke replay failed with code {rc}"
+                        );
+                    }
+                }
+                outcome
+            };
+            let (rendered, close_after_frame) = match outcome {
+                AgentInboundOutcome::Status(message) => {
+                    if on_status.is_some() && !message.is_empty() {
+                        let mut transition = lock_agent_transition(&state_for_reader);
+                        let is_current = slot_for_reader
+                            .current
+                            .lock()
+                            .ok()
+                            .and_then(|guard| {
+                                guard.as_ref().map(|current| {
+                                    Arc::ptr_eq(current, &session_for_reader)
+                                })
+                            })
+                            .unwrap_or(false);
+                        if is_current {
+                            let dispatch = begin_agent_status_dispatch(
+                                &state_for_reader,
+                                &mut transition,
+                            );
+                            drop(transition);
+                            emit_agent_status(&state_for_reader, on_status, ctx, &message);
+                            drop(dispatch);
+                        }
+                    }
+                    (None, false)
+                }
+                AgentInboundOutcome::Forward(rendered) => (Some(rendered), false),
+                AgentInboundOutcome::ForwardAndClose(rendered) => (Some(rendered), true),
+            };
+            if let Some(rendered) = rendered {
+                if host_callback_source {
+                    let mut callback_slot = match state_for_reader.host_callback.lock() {
+                        Ok(guard) => guard,
+                        Err(_) => continue,
+                    };
+                    if let Some((callback, callback_ctx)) = callback_slot.callback {
+                        let Some(scope) = enter_agent_callback_scope(
+                            &state_for_reader,
+                            AgentCallbackKind::HostFrame,
+                        ) else {
+                            continue;
+                        };
+                        callback_slot.in_flight += 1;
+                        drop(callback_slot);
+                        if let Ok(cstr) = CString::new(rendered) {
+                            callback(callback_ctx.as_ptr(), cstr.as_ptr());
+                        }
+                        drop(scope);
+                        if let Ok(mut callback_slot) =
+                            state_for_reader.host_callback.lock()
+                        {
+                            callback_slot.in_flight =
+                                callback_slot.in_flight.saturating_sub(1);
+                            state_for_reader.callback_drained.notify_all();
+                        }
+                    }
+                } else if let Some((callback, callback_ctx)) = fixed_callback {
+                    if let Ok(cstr) = CString::new(rendered) {
+                        if let Some(_scope) = enter_agent_callback_scope(
+                            &state_for_reader,
+                            AgentCallbackKind::FixedFrame,
+                        ) {
+                            callback(callback_ctx.as_ptr(), cstr.as_ptr());
+                        }
+                    }
+                }
+            }
+            if close_after_frame {
+                session_for_reader.close();
+                break;
+            }
+        }
+        let (retired, dispatch) = {
+            let mut transition = lock_agent_transition(&state_for_reader);
+            let Ok(mut current) = slot_for_reader.current.lock() else {
+                return;
+            };
+            if slot_for_reader
+                .disconnect_with_guard(&mut current, Some(&session_for_reader), false)
+                .is_some()
+            {
+                if let Ok(mut logical) = state_for_reader.logical.lock() {
+                    if let Some(session) = logical.as_mut() {
+                        session.close();
+                    }
+                    logical.take();
+                }
+                clear_agent_outbox(&state_for_reader);
+                let dispatch = if on_status.is_some() && !disconnect_msg.is_empty() {
+                    Some(begin_agent_status_dispatch(
+                        &state_for_reader,
+                        &mut transition,
+                    ))
+                } else {
+                    None
+                };
+                (true, dispatch)
+            } else {
+                (false, None)
+            }
+        };
+        if retired {
+            if let Some(dispatch) = dispatch {
+                emit_agent_status(&state_for_reader, on_status, ctx, disconnect_msg);
+                drop(dispatch);
+            }
+        }
+    });
+    if let Ok(current) = agent_slot.current.lock() {
+        if current
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &session))
+        {
+            if let Ok(mut abort) = state.reader_abort.lock() {
+                *abort = Some(reader.abort_handle());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn attach_connection_callbacks(
+    agent: Option<&AgentConnectAttachment>,
+    session: Arc<PeerSession>,
+    channels: IncomingChannels,
+    active_session: Arc<SessionSlot>,
+    audio_cb_slot: AudioCbSlot,
+    on_control: Option<OpenUUControlCallback>,
+    on_video: Option<OpenUUVideoCallback>,
+    on_status: Option<OpenUUStatusCallback>,
+    ctx: SendPtr,
+    connected_msg: &str,
+    disconnect_msg: &'static str,
+    iroh: Option<IrohSession>,
+) {
+    if let Some(agent) = agent {
+        if let Err(error) = attach_agent_session_callbacks(
+            session,
+            channels,
+            Arc::clone(&agent.session_slot),
+            Arc::clone(&agent.state),
+            AgentRole::Observer,
+            agent.local_device_id.clone(),
+            agent.subscription_id.clone(),
+            agent.host_generation,
+            Some((agent.attempt_id, Arc::clone(&agent.attempt_seq))),
+            None,
+            AgentCallbackSource::Fixed(on_control.map(|callback| (callback, ctx))),
+            on_status,
+            ctx,
+            Some(agent.supported_sources.clone()),
+            connected_msg,
+            disconnect_msg,
+            iroh,
+        ) {
+            emit_agent_status(
+                &agent.state,
+                on_status,
+                ctx,
+                &format!("connect failed: {error}"),
+            );
+        }
+        return;
+    }
+    attach_session_callbacks(
+        session,
+        channels,
+        active_session,
+        SessionOrigin::ClientOutbound,
+        audio_cb_slot,
+        on_control,
+        on_video,
+        on_status,
+        ctx,
+        connected_msg,
+        disconnect_msg,
+        iroh,
+    );
+}
+
 /// Installs `session` into `active_session` BEFORE emitting `connected_msg`, ensuring any immediate
 /// `openuu_send_app_list_json` / `openuu_request_app_list` triggered from `on_status` finds the live session,
 /// then spawns control/video/audio forwarders and periodic link-quality observers.
@@ -1408,6 +2702,7 @@ fn attach_session_callbacks(
     session: Arc<PeerSession>,
     mut channels: IncomingChannels,
     active_session: Arc<SessionSlot>,
+    origin: SessionOrigin,
     audio_cb_slot: AudioCbSlot,
     on_control: Option<OpenUUControlCallback>,
     on_video: Option<OpenUUVideoCallback>,
@@ -1434,6 +2729,9 @@ fn attach_session_callbacks(
     if let Ok(mut guard) = active_session.current.lock() {
         if let Some(prev) = guard.replace(Arc::clone(&session)) {
             prev.close();
+        }
+        if let Ok(mut origin_guard) = active_session.origin.lock() {
+            *origin_guard = Some(origin);
         }
         *active_session.iroh.lock().unwrap() = iroh.map(|lease| ActiveIroh {
             _lease: lease,
@@ -1737,6 +3035,7 @@ pub unsafe extern "C" fn openuu_runtime_create(device_name: *const c_char) -> *m
         else {
             return std::ptr::null_mut();
         };
+        let agent_db_path = agent_grant_db_path(&identity);
         let rt = Box::new(OpenUURuntime {
             tokio_rt,
             identity,
@@ -1746,8 +3045,13 @@ pub unsafe extern "C" fn openuu_runtime_create(device_name: *const c_char) -> *m
             host_iroh_lease: Mutex::new(None),
             host_stop_tx: Mutex::new(None),
             active_session: Arc::new(SessionSlot::default()),
+            agent_session: Arc::new(SessionSlot::default()),
+            agent_state: Arc::new(AgentState::new(agent_db_path)),
+            agent_host_enabled: Arc::new(AtomicBool::new(false)),
             connect_attempt_seq: Arc::new(AtomicU64::new(0)),
             pending_connect_abort: Mutex::new(None),
+            agent_connect_attempt_seq: Arc::new(AtomicU64::new(0)),
+            pending_agent_connect_abort: Mutex::new(None),
             diag_attempt_seq: Arc::new(AtomicU64::new(0)),
             pending_diag_abort: Mutex::new(None),
             host_diag_state: Arc::new(std::sync::RwLock::new(HostDiagSnapshot::default())),
@@ -1797,6 +3101,7 @@ pub unsafe extern "C" fn openuu_runtime_create_with_dir(
         else {
             return std::ptr::null_mut();
         };
+        let agent_db_path = agent_grant_db_path(&identity);
         let rt = Box::new(OpenUURuntime {
             tokio_rt,
             identity,
@@ -1806,8 +3111,13 @@ pub unsafe extern "C" fn openuu_runtime_create_with_dir(
             host_iroh_lease: Mutex::new(None),
             host_stop_tx: Mutex::new(None),
             active_session: Arc::new(SessionSlot::default()),
+            agent_session: Arc::new(SessionSlot::default()),
+            agent_state: Arc::new(AgentState::new(agent_db_path)),
+            agent_host_enabled: Arc::new(AtomicBool::new(false)),
             connect_attempt_seq: Arc::new(AtomicU64::new(0)),
             pending_connect_abort: Mutex::new(None),
+            agent_connect_attempt_seq: Arc::new(AtomicU64::new(0)),
+            pending_agent_connect_abort: Mutex::new(None),
             diag_attempt_seq: Arc::new(AtomicU64::new(0)),
             pending_diag_abort: Mutex::new(None),
             host_diag_state: Arc::new(std::sync::RwLock::new(HostDiagSnapshot::default())),
@@ -1828,10 +3138,16 @@ pub unsafe extern "C" fn openuu_runtime_create_with_dir(
 pub unsafe extern "C" fn openuu_runtime_destroy(rt: *mut OpenUURuntime) {
     if !rt.is_null() {
         let boxed = Box::from_raw(rt);
+        boxed.agent_state.begin_shutdown();
+        boxed.agent_host_enabled.store(false, Ordering::SeqCst);
+        boxed.agent_state.disable_host_callbacks();
         boxed.cancel_in_flight_connect();
+        boxed.cancel_in_flight_agent_connect();
         boxed.cancel_in_flight_diag();
         boxed.host_running.store(false, Ordering::SeqCst);
         boxed.active_session.disconnect(None);
+        boxed.disconnect_agent_session();
+        boxed.agent_state.wait_for_callbacks();
         boxed.stop_host_wan_signal_and_release_lease();
         let prev_refs = boxed.shared_iroh.runtime_refs.fetch_sub(1, Ordering::SeqCst);
         if prev_refs <= 1 {
@@ -2299,6 +3615,9 @@ pub unsafe extern "C" fn openuu_start_host(
     //    so stalled or race-abandoned peers never block accepting subsequent connections).
     let identity_arc_lan = Arc::clone(&rt.identity);
     let active_session_lan = Arc::clone(&rt.active_session);
+    let agent_session_lan = Arc::clone(&rt.agent_session);
+    let agent_state_lan = Arc::clone(&rt.agent_state);
+    let agent_host_enabled_lan = Arc::clone(&rt.agent_host_enabled);
     let audio_cb_lan = Arc::clone(&rt.audio_cb);
     let host_running_lan = Arc::clone(&rt.host_running);
     let limiter_lan = rt.pin_limiter.clone();
@@ -2355,6 +3674,9 @@ pub unsafe extern "C" fn openuu_start_host(
             };
             let identity_arc = Arc::clone(&identity_arc_lan);
             let active_session = Arc::clone(&active_session_lan);
+            let agent_session = Arc::clone(&agent_session_lan);
+            let agent_state = Arc::clone(&agent_state_lan);
+            let agent_host_enabled = Arc::clone(&agent_host_enabled_lan);
             let audio_cb = Arc::clone(&audio_cb_lan);
             let host_running = Arc::clone(&host_running_lan);
             let host_diag_slot = Arc::clone(&host_diag_lan);
@@ -2365,12 +3687,27 @@ pub unsafe extern "C" fn openuu_start_host(
                 let cur_id = identity_arc.lock().unwrap().clone();
                 match tokio::time::timeout(
                     HOST_HANDSHAKE_TIMEOUT,
-                    accept_quinn_incoming_handshake(incoming, &cur_id, Some(&pin), &limiter),
+                    accept_quinn_incoming_handshake_with_agent(
+                        incoming,
+                        &cur_id,
+                        Some(&pin),
+                        &limiter,
+                        LocalAgentCapabilities::read_only(
+                            agent_host_enabled.load(Ordering::SeqCst),
+                        ),
+                    ),
                 )
                 .await
                 {
                     Ok(Ok((session, mut channels, hello, verified_pk))) => {
                         if !host_running.load(Ordering::SeqCst) {
+                            session.close();
+                            return;
+                        }
+                        let agent_only = is_agent_only_hello(&hello);
+                        if agent_only
+                            && !agent_host_enabled.load(Ordering::SeqCst)
+                        {
                             session.close();
                             return;
                         }
@@ -2380,7 +3717,7 @@ pub unsafe extern "C" fn openuu_start_host(
                             snap.host_os = std::env::consts::OS.to_string();
                             session.set_host_diag_snapshot(snap);
                         }
-                        if !hello.diagnostic_only && !hello.no_trust {
+                        if !hello.diagnostic_only && !hello.no_trust && !agent_only {
                             if let Some(pk) = verified_pk {
                                 if let Ok(mut guard) = identity_arc.lock() {
                                     if !guard.require_pin_always {
@@ -2407,11 +3744,44 @@ pub unsafe extern "C" fn openuu_start_host(
                             session.close();
                             return;
                         }
+                        if agent_only {
+                            let conn_msg =
+                                format!("Agent Monitor connected: {}", hello.device_name);
+                            let host_generation = agent_state.host_generation();
+                            if let Err(error) = attach_agent_session_callbacks(
+                                session,
+                                channels,
+                                agent_session,
+                                Arc::clone(&agent_state),
+                                AgentRole::Host,
+                                cur_id.device_id.clone(),
+                                String::new(),
+                                host_generation,
+                                None,
+                                Some(Arc::clone(&agent_host_enabled)),
+                                AgentCallbackSource::HostSlot,
+                                on_status,
+                                ctx,
+                                None,
+                                &conn_msg,
+                                "Agent Monitor client disconnected",
+                                None,
+                            ) {
+                                emit_agent_status(
+                                    &agent_state,
+                                    on_status,
+                                    ctx,
+                                    &format!("Agent Monitor accept error: {error}"),
+                                );
+                            }
+                            return;
+                        }
                         let conn_msg = format!("client connected: {} (LAN/IP)", hello.device_name);
                         attach_session_callbacks(
                             session,
                             channels,
                             active_session,
+                            SessionOrigin::HostInbound,
                             audio_cb,
                             on_control,
                             on_video,
@@ -2458,6 +3828,9 @@ pub unsafe extern "C" fn openuu_start_host(
         let ticket_slot = Arc::clone(&rt.host_ticket);
         let coord_status_slot = Arc::clone(&rt.coord_status);
         let active_session_wan = Arc::clone(&rt.active_session);
+        let agent_session_wan = Arc::clone(&rt.agent_session);
+        let agent_state_wan = Arc::clone(&rt.agent_state);
+        let agent_host_enabled_wan = Arc::clone(&rt.agent_host_enabled);
         let audio_cb_wan = Arc::clone(&rt.audio_cb);
         let host_diag_wan = Arc::clone(&rt.host_diag_state);
         let host_running = Arc::clone(&rt.host_running);
@@ -2760,6 +4133,9 @@ pub unsafe extern "C" fn openuu_start_host(
                 };
                 let identity_arc = Arc::clone(&identity_arc_wan);
                 let active_session = Arc::clone(&active_session_wan);
+                let agent_session = Arc::clone(&agent_session_wan);
+                let agent_state = Arc::clone(&agent_state_wan);
+                let agent_host_enabled = Arc::clone(&agent_host_enabled_wan);
                 let audio_cb = Arc::clone(&audio_cb_wan);
                 let host_diag_slot = Arc::clone(&host_diag_wan);
                 let host_running_task = Arc::clone(&host_running);
@@ -2772,12 +4148,27 @@ pub unsafe extern "C" fn openuu_start_host(
                     let cur_id = identity_arc.lock().unwrap().clone();
                     match tokio::time::timeout(
                         HOST_HANDSHAKE_TIMEOUT,
-                        accept_iroh_incoming_handshake(incoming, &cur_id, Some(&pin), &limiter),
+                        accept_iroh_incoming_handshake_with_agent(
+                            incoming,
+                            &cur_id,
+                            Some(&pin),
+                            &limiter,
+                            LocalAgentCapabilities::read_only(
+                                agent_host_enabled.load(Ordering::SeqCst),
+                            ),
+                        ),
                     )
                     .await
                     {
                         Ok(Ok((session, mut channels, hello, verified_pk))) => {
                             if *stop_rx_task.borrow() || !host_running_task.load(Ordering::SeqCst) {
+                                session.close();
+                                return;
+                            }
+                            let agent_only = is_agent_only_hello(&hello);
+                            if agent_only
+                                && !agent_host_enabled.load(Ordering::SeqCst)
+                            {
                                 session.close();
                                 return;
                             }
@@ -2787,7 +4178,7 @@ pub unsafe extern "C" fn openuu_start_host(
                                 snap.host_os = std::env::consts::OS.to_string();
                                 session.set_host_diag_snapshot(snap);
                             }
-                            if !hello.diagnostic_only && !hello.no_trust {
+                            if !hello.diagnostic_only && !hello.no_trust && !agent_only {
                                 if let Some(pk) = verified_pk {
                                     if let Ok(mut guard) = identity_arc.lock() {
                                         if !guard.require_pin_always {
@@ -2814,6 +4205,40 @@ pub unsafe extern "C" fn openuu_start_host(
                                 session.close();
                                 return;
                             }
+                            if agent_only {
+                                let conn_msg = format!(
+                                    "Agent Monitor connected: {} (WAN)",
+                                    hello.device_name
+                                );
+                                let host_generation = agent_state.host_generation();
+                                if let Err(error) = attach_agent_session_callbacks(
+                                    session,
+                                    channels,
+                                    agent_session,
+                                    Arc::clone(&agent_state),
+                                    AgentRole::Host,
+                                    cur_id.device_id.clone(),
+                                    String::new(),
+                                    host_generation,
+                                    None,
+                                    Some(Arc::clone(&agent_host_enabled)),
+                                    AgentCallbackSource::HostSlot,
+                                    on_status,
+                                    ctx,
+                                    None,
+                                    &conn_msg,
+                                    "Agent Monitor client disconnected",
+                                    Some(IrohSession::Host(session_reprobe)),
+                                ) {
+                                    emit_agent_status(
+                                        &agent_state,
+                                        on_status,
+                                        ctx,
+                                        &format!("Agent Monitor accept error: {error}"),
+                                    );
+                                }
+                                return;
+                            }
                             let link = session.link_telemetry();
                             let conn_msg = format!(
                                 "client connected: {} ({}, {}ms)",
@@ -2825,6 +4250,7 @@ pub unsafe extern "C" fn openuu_start_host(
                                 session,
                                 channels,
                                 active_session,
+                                SessionOrigin::HostInbound,
                                 audio_cb,
                                 on_control,
                                 on_video,
@@ -3035,6 +4461,7 @@ unsafe fn openuu_connect_client_inner(
                     session,
                     channels,
                     active_session,
+                    SessionOrigin::ClientOutbound,
                     audio_cb,
                     on_control,
                     on_video,
@@ -3080,6 +4507,7 @@ pub unsafe extern "C" fn openuu_connect_smart(
             on_video,
             on_status,
             user_ctx,
+            None,
         )
     }))
     .unwrap_or(-99)
@@ -3222,6 +4650,7 @@ unsafe fn openuu_connect_smart_inner(
     on_video: Option<OpenUUVideoCallback>,
     on_status: Option<OpenUUStatusCallback>,
     user_ctx: *mut c_void,
+    agent_mode: Option<AgentConnectMode>,
 ) -> i32 {
     if rt.is_null() || target.is_null() || pin.is_null() {
         return -1;
@@ -3238,22 +4667,49 @@ unsafe fn openuu_connect_smart_inner(
         return -4;
     }
     let pin_owned = pin_str.trim().to_string();
-    let no_trust = rt_ref.client_no_trust.load(Ordering::SeqCst);
+    let is_agent = agent_mode.is_some();
+    let no_trust = is_agent || rt_ref.client_no_trust.load(Ordering::SeqCst);
+    let local_agent = if is_agent {
+        LocalAgentCapabilities::agent_only_session()
+    } else {
+        LocalAgentCapabilities::read_only(false)
+    };
     let fallback_port = if default_port == 0 { 39481 } else { default_port };
 
     let identity_arc = Arc::clone(&rt_ref.identity);
     let discovery_arc = Arc::clone(&rt_ref.discovery);
     let shared_iroh = Arc::clone(&rt_ref.shared_iroh);
-    let active_session = Arc::clone(&rt_ref.active_session);
+    let active_session = if is_agent {
+        Arc::clone(&rt_ref.agent_session)
+    } else {
+        Arc::clone(&rt_ref.active_session)
+    };
     let audio_cb = Arc::clone(&rt_ref.audio_cb);
     let ctx = SendPtr::new(user_ctx);
-    let (attempt_id, attempt_seq) = rt_ref.begin_connect_attempt();
+    let (attempt_id, attempt_seq) = if is_agent {
+        rt_ref.begin_agent_connect_attempt()
+    } else {
+        rt_ref.begin_connect_attempt()
+    };
+    let agent_attachment = agent_mode.map(|mode| AgentConnectAttachment {
+        session_slot: Arc::clone(&active_session),
+        state: Arc::clone(&rt_ref.agent_state),
+        local_device_id: rt_ref.snapshot_identity().device_id,
+        subscription_id: mode.subscription_id,
+        host_generation: mode.host_generation,
+        supported_sources: mode.supported_sources,
+        attempt_id,
+        attempt_seq: Arc::clone(&attempt_seq),
+    });
+    let connect_callback_state = agent_attachment
+        .as_ref()
+        .map(|agent| Arc::clone(&agent.state));
 
     let join = rt_ref.tokio_rt.spawn(async move {
         let is_current = || attempt_seq.load(Ordering::SeqCst) == attempt_id;
         let emit_step = |msg: &str| {
             if is_current() {
-                emit_status(on_status, ctx, msg);
+                emit_connect_status(connect_callback_state.as_deref(), on_status, ctx, msg);
             }
         };
 
@@ -3381,7 +4837,15 @@ unsafe fn openuu_connect_smart_inner(
                 ));
                 if let Ok(Ok((session, channels, ack, cert_fp, verified_pk))) = tokio::time::timeout(
                     Duration::from_millis(1800),
-                    connect_to_host_pinned_with_trust_options(&cur_id, lan_addr, &pin_owned, expected_fp, false, no_trust),
+                    connect_to_host_pinned_with_agent_options(
+                        &cur_id,
+                        lan_addr,
+                        &pin_owned,
+                        expected_fp,
+                        false,
+                        no_trust,
+                        local_agent,
+                    ),
                 )
                 .await
                 {
@@ -3405,7 +4869,8 @@ unsafe fn openuu_connect_smart_inner(
                         }
                     }
                     let conn_msg = format!("connected to host: {} (局域网直连)", ack.device_name);
-                    attach_session_callbacks(
+                    attach_connection_callbacks(
+                        agent_attachment.as_ref(),
                         session,
                         channels,
                         active_session,
@@ -3593,14 +5058,25 @@ unsafe fn openuu_connect_smart_inner(
                         if crate::wan::is_lan_only_allowed_ip(sa.ip()) {
                             emit_step(&format!("正在向 {sa} 发起 QUIC 加密握手与身份验证..."));
                             let fp = Some(tp.cert_fingerprint.clone()).filter(|s| !s.is_empty());
-                            match connect_to_host_pinned_with_trust_options(&cur_id, sa, &pin_owned, fp, false, no_trust).await {
+                            match connect_to_host_pinned_with_agent_options(
+                                &cur_id,
+                                sa,
+                                &pin_owned,
+                                fp,
+                                false,
+                                no_trust,
+                                local_agent,
+                            )
+                            .await
+                            {
                                 Ok((session, channels, ack, _, _)) => {
                                     if !is_current() {
                                         session.close();
                                         return;
                                     }
                                     let conn_msg = format!("connected to host: {}", ack.device_name);
-                                    attach_session_callbacks(
+                                    attach_connection_callbacks(
+                                        agent_attachment.as_ref(),
                                         session,
                                         channels,
                                         active_session,
@@ -3684,14 +5160,25 @@ unsafe fn openuu_connect_smart_inner(
                 if let Ok(sa) = resolve_host_socket_addr(&h, p).await {
                     emit_step(&format!("正在向 {sa} 发起 QUIC 加密握手与身份验证..."));
                     let fp = Some(tp.cert_fingerprint.clone()).filter(|s| !s.is_empty());
-                    match connect_to_host_pinned_with_trust_options(&cur_id, sa, &pin_owned, fp, false, no_trust).await {
+                    match connect_to_host_pinned_with_agent_options(
+                        &cur_id,
+                        sa,
+                        &pin_owned,
+                        fp,
+                        false,
+                        no_trust,
+                        local_agent,
+                    )
+                    .await
+                    {
                         Ok((session, channels, ack, _, _)) => {
                             if !is_current() {
                                 session.close();
                                 return;
                             }
                             let conn_msg = format!("connected to host: {}", ack.device_name);
-                            attach_session_callbacks(
+                            attach_connection_callbacks(
+                                agent_attachment.as_ref(),
                                 session,
                                 channels,
                                 active_session,
@@ -3740,9 +5227,23 @@ unsafe fn openuu_connect_smart_inner(
                         if let Some(route) = tail_route {
                             let endpoint = route.endpoint(addr.ip()).await?;
                             return crate::transport::dial_quinn(addr, tail_pin, Some(&cur_id), Some(endpoint))
-                                .await?.handshake_with_trust_options(&cur_id, &pin_owned, false, no_trust).await;
+                                .await?.handshake_with_agent_options(
+                                    &cur_id,
+                                    &pin_owned,
+                                    false,
+                                    no_trust,
+                                    local_agent,
+                                ).await;
                         }
-                        connect_to_host_pinned_with_trust_options(&cur_id, addr, &pin_owned, tail_pin, false, no_trust).await
+                        connect_to_host_pinned_with_agent_options(
+                            &cur_id,
+                            addr,
+                            &pin_owned,
+                            tail_pin,
+                            false,
+                            no_trust,
+                            local_agent,
+                        ).await
                     };
                     match connect.await {
                         Ok((session, channels, ack, cert_fp, verified_pk)) => {
@@ -3784,7 +5285,8 @@ unsafe fn openuu_connect_smart_inner(
                                 }
                             }
                             let conn_msg = format!("connected to host: {}{}", ack.device_name, if tail_only { " (Tailscale)" } else { "" });
-                            attach_session_callbacks(
+                            attach_connection_callbacks(
+                                agent_attachment.as_ref(),
                                 session,
                                 channels,
                                 active_session,
@@ -4008,13 +5510,19 @@ unsafe fn openuu_connect_smart_inner(
             let shared_iroh_dial = Arc::clone(&shared_iroh);
             let ep_addr_iroh = ep_addr.clone();
             let attempt_seq_iroh = Arc::clone(&attempt_seq);
+            let callback_state_iroh = connect_callback_state.clone();
             race_set.spawn(async move {
                 if has_lan_headstart {
                     tokio::time::sleep(Duration::from_millis(60)).await;
                 }
                 let emit_iroh = |msg: &str| {
                     if attempt_seq_iroh.load(Ordering::SeqCst) == attempt_id {
-                        emit_status(on_status, ctx, msg);
+                        emit_connect_status(
+                            callback_state_iroh.as_deref(),
+                            on_status,
+                            ctx,
+                            msg,
+                        );
                     }
                 };
                 if !has_warm_ep && !shared_iroh_dial.has_live_endpoint() {
@@ -4109,7 +5617,13 @@ unsafe fn openuu_connect_smart_inner(
             Some(DialWinner::Direct { is_lan, transport }) => {
                 match tokio::time::timeout(
                     CLIENT_HANDSHAKE_TIMEOUT,
-                    transport.handshake_with_trust_options(&cur_id, &pin_owned, false, no_trust),
+                    transport.handshake_with_agent_options(
+                        &cur_id,
+                        &pin_owned,
+                        false,
+                        no_trust,
+                        local_agent,
+                    ),
                 )
                 .await
                 {
@@ -4162,7 +5676,8 @@ unsafe fn openuu_connect_smart_inner(
                                 ack.device_name, link.rtt_ms
                             )
                         };
-                        attach_session_callbacks(
+                        attach_connection_callbacks(
+                            agent_attachment.as_ref(),
                             session,
                             channels,
                             active_session,
@@ -4200,7 +5715,13 @@ unsafe fn openuu_connect_smart_inner(
                 }
                 match tokio::time::timeout(
                     CLIENT_HANDSHAKE_TIMEOUT,
-                    transport.handshake_with_trust_options(&cur_id, &pin_owned, false, no_trust),
+                    transport.handshake_with_agent_options(
+                        &cur_id,
+                        &pin_owned,
+                        false,
+                        no_trust,
+                        local_agent,
+                    ),
                 )
                 .await
                 {
@@ -4313,11 +5834,17 @@ unsafe fn openuu_connect_smart_inner(
                         };
                         connect_res = match tokio::time::timeout(
                             retry_timeout,
-                            connect_via_iroh_with_progress(
+                            connect_via_iroh_with_agent_progress(
                                 &fresh_ep,
                                 &cur_id,
                                 retry_target,
                                 &pin_owned,
+                                local_agent,
+                                false,
+                                // Baseline `PendingClientTransport::handshake`
+                                // always used no_trust=false for viewer retries;
+                                // only the Agent-only session opts into no_trust.
+                                is_agent,
                                 |step| emit_step(step),
                             ),
                         )
@@ -4381,7 +5908,8 @@ unsafe fn openuu_connect_smart_inner(
                     "connected to host: {} ({} {}ms)",
                     ack.device_name, mode_zh, link.rtt_ms
                 );
-                attach_session_callbacks(
+                attach_connection_callbacks(
+                    agent_attachment.as_ref(),
                     session,
                     channels,
                     active_session,
@@ -4419,7 +5947,11 @@ unsafe fn openuu_connect_smart_inner(
             }
         }
     });
-    rt_ref.register_connect_abort(join.abort_handle());
+    if is_agent {
+        rt_ref.register_agent_connect_abort(join.abort_handle());
+    } else {
+        rt_ref.register_connect_abort(join.abort_handle());
+    }
 
     0
 }
@@ -4457,6 +5989,1360 @@ pub unsafe extern "C" fn openuu_disconnect(rt: *mut OpenUURuntime) {
     let rt = &*rt;
     rt.cancel_in_flight_connect();
     rt.active_session.disconnect(None);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_configure_host(
+    rt: *mut OpenUURuntime,
+    enabled: bool,
+    on_frame: Option<OpenUUAgentFrameCallback>,
+    user_ctx: *mut c_void,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if rt.is_null() {
+            return -1;
+        }
+        let rt_ref = &*rt;
+        if enabled {
+            rt_ref.agent_state.disable_host_callbacks();
+            if let Ok(mut callback) = rt_ref.agent_state.host_callback.lock() {
+                callback.callback =
+                    on_frame.map(|callback| (callback, SendPtr::new(user_ctx)));
+            }
+            rt_ref.agent_host_enabled.store(true, Ordering::SeqCst);
+        } else {
+            rt_ref.agent_host_enabled.store(false, Ordering::SeqCst);
+            rt_ref.agent_state.disable_host_callbacks();
+            rt_ref.disconnect_agent_session();
+        }
+        0
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_connect_client(
+    rt: *mut OpenUURuntime,
+    target: *const c_char,
+    default_port: u16,
+    pin: *const c_char,
+    subscription_id: *const c_char,
+    host_generation: u32,
+    supported_sources_mask: u32,
+    on_frame: Option<OpenUUAgentFrameCallback>,
+    on_status: Option<OpenUUStatusCallback>,
+    user_ctx: *mut c_void,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if rt.is_null()
+            || target.is_null()
+            || pin.is_null()
+            || subscription_id.is_null()
+            || host_generation == 0
+        {
+            return -1;
+        }
+        let Ok(subscription_id) = CStr::from_ptr(subscription_id).to_str() else {
+            return -2;
+        };
+        let subscription_id = subscription_id.trim().to_string();
+        if !subscription_id_is_valid(&subscription_id) {
+            return -3;
+        }
+        let mut supported_sources = Vec::new();
+        if supported_sources_mask & (1 << 0) != 0 {
+            supported_sources.push(pb::AgentSourceKind::AgentSourceCodex);
+        }
+        if supported_sources_mask & (1 << 1) != 0 {
+            supported_sources.push(pb::AgentSourceKind::AgentSourceOrca);
+        }
+        if supported_sources_mask & (1 << 2) != 0 {
+            supported_sources.push(pb::AgentSourceKind::AgentSourceClaude);
+        }
+        if supported_sources_mask & (1 << 3) != 0 {
+            supported_sources.push(pb::AgentSourceKind::AgentSourceAntigravity);
+        }
+        let Ok(target_str) = CStr::from_ptr(target).to_str() else {
+            return -2;
+        };
+        if target_str.trim().is_empty() {
+            return -4;
+        }
+        if CStr::from_ptr(pin).to_str().is_err() {
+            return -3;
+        }
+        let rt_ref = &*rt;
+        rt_ref.disconnect_agent_session();
+        openuu_connect_smart_inner(
+            rt,
+            target,
+            default_port,
+            pin,
+            on_frame,
+            None,
+            on_status,
+            user_ctx,
+            Some(AgentConnectMode {
+                subscription_id,
+                host_generation,
+                supported_sources,
+            }),
+        )
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_accept_hello(
+    rt: *mut OpenUURuntime,
+    accepted: bool,
+    supported_sources_mask: u32,
+    reason_code: *const c_char,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if rt.is_null() {
+            return -1;
+        }
+        let reason = if accepted {
+            String::new()
+        } else if reason_code.is_null() {
+            "user_denied".to_string()
+        } else {
+            let Ok(raw) = CStr::from_ptr(reason_code).to_str() else {
+                return -2;
+            };
+            match validate_reason_code(raw, "user_denied") {
+                Ok(reason) => reason,
+                Err(_) => return -4,
+            }
+        };
+        let rt_ref = &*rt;
+        let Ok(current) = rt_ref.agent_session.current.lock() else {
+            return -3;
+        };
+        let Some(session) = current.as_ref() else {
+            return -3;
+        };
+        let Ok(mut logical_guard) = rt_ref.agent_state.logical.lock() else {
+            return -3;
+        };
+        let Some(logical) = logical_guard.as_mut() else {
+            return -3;
+        };
+        if logical.role() != AgentRole::Host {
+            return -6;
+        }
+        if !logical.is_open() || !logical.hello_received() {
+            return -6;
+        }
+        let ack = pb::AgentMonitorHelloAck {
+            accepted,
+            reason_code: reason,
+            device_id: logical.local_device_id().to_string(),
+            host_generation: logical.host_generation(),
+            supported_sources: agent_supported_sources_from_mask(supported_sources_mask)
+                .into_iter()
+                .map(|source| source as i32)
+                .collect(),
+        };
+        if logical.hello_ack_sent() {
+            if !logical.hello_ack_payload_matches(&ack) {
+                return -4;
+            }
+            return if accepted {
+                queue_replayed_revokes(&rt_ref.agent_state, session, logical)
+            } else {
+                0
+            };
+        }
+        let (sender, pending) = match reserve_agent_outbox(&rt_ref.agent_state, session) {
+            Ok(parts) => parts,
+            Err(code) => return code,
+        };
+        let rc = match queue_agent_frame(
+            &sender,
+            &pending,
+            logical,
+            pb::agent_monitor_envelope::Frame::HelloAck(ack),
+            None,
+        ) {
+            Ok(()) => 0,
+            Err(code) => code,
+        };
+        if rc == 0 && accepted {
+            let replay_rc = queue_replayed_revokes(&rt_ref.agent_state, session, logical);
+            if replay_rc != 0 {
+                return replay_rc;
+            }
+        }
+        rc
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_request_subscription(
+    rt: *mut OpenUURuntime,
+    supported_sources_mask: u32,
+    ttl_ms: u64,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if rt.is_null() {
+            return -1;
+        }
+        if ttl_ms == 0 || ttl_ms > MAX_GRANT_TTL_MS {
+            return -4;
+        }
+        let rt_ref = &*rt;
+        let Ok(current) = rt_ref.agent_session.current.lock() else {
+            return -3;
+        };
+        let Some(session) = current.as_ref() else {
+            return -3;
+        };
+        let Ok(mut logical_guard) = rt_ref.agent_state.logical.lock() else {
+            return -3;
+        };
+        let Some(logical) = logical_guard.as_mut() else {
+            return -3;
+        };
+        if logical.role() != AgentRole::Observer {
+            return -6;
+        }
+        if !logical.is_open() || !logical.hello_ack_accepted() {
+            return -6;
+        }
+        let expected_revision = {
+            let Ok(mut grants) = rt_ref.agent_state.grants.lock() else {
+                return -7;
+            };
+            let records = match grants.records() {
+                Ok(records) => records,
+                Err(error) => return agent_auth_error_rc(&error),
+            };
+            let existing = records.into_iter().find(|record| {
+                record.direction == Direction::HostToObserver
+                    && record.purpose == Purpose::StatusProjection
+                    && record.issuer_device_id == logical.peer_device_id()
+                    && record.subject_device_id == logical.local_device_id()
+            });
+            match existing {
+                Some(record) if record.status == GrantStatus::Revoked => return -6,
+                Some(record) if record.host_generation != logical.host_generation() => {
+                    return -6
+                }
+                Some(record) => record.revision,
+                None => 0,
+            }
+        };
+        use rand::RngCore;
+        let mut nonce = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let now_ms = now_epoch_ms();
+        let request = pb::AgentSubscriptionRequest {
+            device_id: logical.local_device_id().to_string(),
+            direction: pb::AgentDirection::HostToObserver as i32,
+            purpose: pb::AgentPurpose::StatusProjection as i32,
+            expected_revision,
+            expires_at_ms: now_ms.saturating_add(ttl_ms),
+            scopes: agent_scopes_from_mask(supported_sources_mask),
+            nonce: nonce.to_vec(),
+        };
+        let (sender, pending) = match reserve_agent_outbox(&rt_ref.agent_state, session) {
+            Ok(parts) => parts,
+            Err(code) => return code,
+        };
+        match queue_agent_frame(
+            &sender,
+            &pending,
+            logical,
+            pb::agent_monitor_envelope::Frame::SubscribeRequest(request),
+            None,
+        ) {
+            Ok(()) => 0,
+            Err(code) => code,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+const AGENT_CODING_SUBSCRIPTION_PREFIX: &str = "coding-mode:";
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_pending_subscription_json(
+    rt: *mut OpenUURuntime,
+) -> *mut c_char {
+    if rt.is_null() {
+        return std::ptr::null_mut();
+    }
+    let rt = &*rt;
+    let pending = rt
+        .agent_state
+        .logical
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|logical| logical.role() == AgentRole::Host)
+                .and_then(|logical| {
+                    logical.pending_subscription().cloned().map(|request| {
+                        (
+                            request,
+                            logical
+                                .subscription_id()
+                                .starts_with(AGENT_CODING_SUBSCRIPTION_PREFIX),
+                        )
+                    })
+                })
+        });
+    let json = match pending {
+        Some((request, coding_mode)) => serde_json::json!({
+            "pending": true,
+            "subject_device_id": request.device_id,
+            "supported_sources_mask": agent_mask_from_scopes(&request.scopes),
+            "scopes": request.scopes,
+            "expected_revision": request.expected_revision,
+            "expires_at_ms": request.expires_at_ms,
+            "direction": agent_direction_label(request.direction),
+            "purpose": agent_purpose_label(request.purpose),
+            "coding_mode": coding_mode,
+        }),
+        None => serde_json::json!({
+            "pending": false,
+            "subject_device_id": "",
+            "supported_sources_mask": 0,
+            "scopes": [],
+            "expected_revision": 0,
+            "expires_at_ms": null,
+            "direction": "",
+            "purpose": "",
+            "coding_mode": false,
+        }),
+    };
+    CString::new(json.to_string())
+        .map(|value| value.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+fn approve_host_pending_grant(rt_ref: &OpenUURuntime, require_coding: bool) -> i32 {
+    let Ok(current) = rt_ref.agent_session.current.lock() else {
+        return -3;
+    };
+    let Some(session) = current.as_ref() else {
+        return -3;
+    };
+    let Ok(mut logical_guard) = rt_ref.agent_state.logical.lock() else {
+        return -3;
+    };
+    let Some(logical) = logical_guard.as_mut() else {
+        return -3;
+    };
+    if logical.role() != AgentRole::Host {
+        return -6;
+    }
+    let Some(request) = logical.pending_subscription().cloned() else {
+        return -3;
+    };
+    let (_viewer_guard, _origin_guard) = if require_coding {
+        // Hold the agent, logical, and active-viewer guards through
+        // persistence and queueing so a concurrent reconnect or viewer
+        // replacement cannot slip between authorization and approval.
+        if !logical
+            .subscription_id()
+            .starts_with(AGENT_CODING_SUBSCRIPTION_PREFIX)
+        {
+            return -6;
+        }
+        if request.device_id != logical.peer_device_id() {
+            return -6;
+        }
+        let Ok(viewer) = rt_ref.active_session.current.lock() else {
+            return -6;
+        };
+        let Ok(origin) = rt_ref.active_session.origin.lock() else {
+            return -6;
+        };
+        if *origin != Some(SessionOrigin::HostInbound)
+            || !viewer
+                .as_ref()
+                .is_some_and(|viewer| viewer.peer_device_id == request.device_id)
+        {
+            return -6;
+        }
+        (Some(viewer), Some(origin))
+    } else {
+        (None, None)
+    };
+    let grant_request = match grant_request_from_wire(&request) {
+        Ok(request) => request,
+        Err(_) => return -6,
+    };
+    let context = logical.auth_context();
+    let now_ms = now_epoch_ms();
+    let (sender, pending) = match reserve_agent_outbox(&rt_ref.agent_state, session) {
+        Ok(parts) => parts,
+        Err(code) => return code,
+    };
+    let Ok(mut grants) = rt_ref.agent_state.grants.lock() else {
+        release_agent_outbox_slot(&pending);
+        return -7;
+    };
+    let record = match grants.approve(&context, &grant_request, now_ms) {
+        Ok(record) => record,
+        Err(error) => {
+            release_agent_outbox_slot(&pending);
+            return agent_auth_error_rc(&error);
+        }
+    };
+    drop(grants);
+    if let Err(error) = logical.install_grant(&record) {
+        release_agent_outbox_slot(&pending);
+        tracing::warn!("Agent Monitor grant install failed: {error}");
+        return -4;
+    }
+    let grant = pb_grant_from_record(&record);
+    let rc = match queue_agent_frame(
+        &sender,
+        &pending,
+        logical,
+        pb::agent_monitor_envelope::Frame::SubscriptionGrant(grant),
+        None,
+    ) {
+        Ok(()) => 0,
+        Err(code) => code,
+    };
+    if rc == 0 {
+        logical.clear_pending_subscription();
+    }
+    rc
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_approve_grant(rt: *mut OpenUURuntime) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if rt.is_null() {
+            return -1;
+        }
+        approve_host_pending_grant(&*rt, false)
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_approve_coding_grant(rt: *mut OpenUURuntime) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if rt.is_null() {
+            return -1;
+        }
+        approve_host_pending_grant(&*rt, true)
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_reject_grant(
+    rt: *mut OpenUURuntime,
+    reason_code: *const c_char,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if rt.is_null() {
+            return -1;
+        }
+        let reason = if reason_code.is_null() {
+            "user_denied".to_string()
+        } else {
+            let Ok(reason) = CStr::from_ptr(reason_code).to_str() else {
+                return -2;
+            };
+            match validate_reason_code(reason, "user_denied") {
+                Ok(reason) => reason,
+                Err(_) => return -4,
+            }
+        };
+        let rt_ref = &*rt;
+        let Ok(current) = rt_ref.agent_session.current.lock() else {
+            return -3;
+        };
+        let Some(session) = current.as_ref() else {
+            return -3;
+        };
+        let Ok(mut logical_guard) = rt_ref.agent_state.logical.lock() else {
+            return -3;
+        };
+        let Some(logical) = logical_guard.as_mut() else {
+            return -3;
+        };
+        if logical.role() != AgentRole::Host {
+            return -6;
+        }
+        if logical.pending_subscription().is_none() {
+            return -3;
+        }
+        let (sender, pending) = match reserve_agent_outbox(&rt_ref.agent_state, session) {
+            Ok(parts) => parts,
+            Err(code) => return code,
+        };
+        let rc = match queue_agent_frame(
+            &sender,
+            &pending,
+            logical,
+            pb::agent_monitor_envelope::Frame::SubscriptionGrant(pb_rejected_grant(&reason)),
+            None,
+        ) {
+            Ok(()) => 0,
+            Err(code) => code,
+        };
+        if rc == 0 {
+            logical.clear_pending_subscription();
+        }
+        rc
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_revoke_grant(
+    rt: *mut OpenUURuntime,
+    grant_id: *const c_char,
+    expected_revision: u32,
+    reason_code: *const c_char,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if rt.is_null() || grant_id.is_null() || expected_revision == 0 {
+            return -1;
+        }
+        let Ok(grant_id) = CStr::from_ptr(grant_id).to_str() else {
+            return -2;
+        };
+        if grant_id.trim().is_empty() || grant_id.trim() != grant_id {
+            return -4;
+        }
+        let reason = if reason_code.is_null() {
+            "user_revoked".to_string()
+        } else {
+            let Ok(reason) = CStr::from_ptr(reason_code).to_str() else {
+                return -2;
+            };
+            match validate_reason_code(reason, "user_revoked") {
+                Ok(reason) => reason,
+                Err(_) => return -4,
+            }
+        };
+        let rt_ref = &*rt;
+        let _transition = lock_agent_transition(&rt_ref.agent_state);
+        let record = {
+            let Ok(mut grants) = rt_ref.agent_state.grants.lock() else {
+                return -7;
+            };
+            match grants.revoke(grant_id, expected_revision, now_epoch_ms(), &reason) {
+                Ok(record) => record,
+                Err(error) => return agent_auth_error_rc(&error),
+            }
+        };
+        let Ok(mut current) = rt_ref.agent_session.current.lock() else {
+            return -3;
+        };
+        let Some(session) = current.as_ref().cloned() else {
+            return 0;
+        };
+        let closed = {
+            let Ok(mut logical_guard) = rt_ref.agent_state.logical.lock() else {
+                return -3;
+            };
+            let matches_active = logical_guard.as_ref().is_some_and(|logical| {
+                logical.active_grant().is_some_and(|active| {
+                    active.grant_id == record.grant_id
+                })
+            });
+            if !matches_active {
+                false
+            } else {
+                clear_agent_outbox(&rt_ref.agent_state);
+                if let Some(logical) = logical_guard.as_mut() {
+                    let revoke = pb::AgentSubscriptionRevoke {
+                        grant_id: record.grant_id.clone(),
+                        revision: record.revision,
+                        reason_code: reason.clone(),
+                    };
+                    if let Ok(envelope) = logical.build_envelope(
+                        pb::agent_monitor_envelope::Frame::SubscriptionRevoke(revoke),
+                    ) {
+                        if let Ok(control) = wrap_agent_envelope(&envelope) {
+                            let _ = session.try_send_control(&control);
+                        }
+                    }
+                    logical.close();
+                }
+                logical_guard.take();
+                true
+            }
+        };
+        if closed {
+            if let Ok(mut abort) = rt_ref.agent_state.reader_abort.lock() {
+                if let Some(handle) = abort.take() {
+                    handle.abort();
+                }
+            }
+            let _ = rt_ref
+                .agent_session
+                .disconnect_with_guard(&mut current, Some(&session), true);
+        }
+        0
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_grants_json(rt: *mut OpenUURuntime) -> *mut c_char {
+    if rt.is_null() {
+        return std::ptr::null_mut();
+    }
+    let rt = &*rt;
+    let Ok(mut grants) = rt.agent_state.grants.lock() else {
+        return std::ptr::null_mut();
+    };
+    let Ok(records) = grants.records() else {
+        return std::ptr::null_mut();
+    };
+    let json = serde_json::json!({
+        "host_generation": rt.agent_state.host_generation(),
+        "grants": records,
+    });
+    CString::new(json.to_string())
+        .map(|value| value.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_send_frame(
+    rt: *mut OpenUURuntime,
+    frame_tag: u32,
+    frame_bytes: *const u8,
+    frame_bytes_len: usize,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if rt.is_null() {
+            return -1;
+        }
+        if frame_bytes_len > MAX_AGENT_FRAME_LEN
+            || (frame_bytes_len > 0 && frame_bytes.is_null())
+        {
+            return -2;
+        }
+        let bytes = if frame_bytes_len == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(frame_bytes, frame_bytes_len)
+        };
+        let frame = match decode_agent_frame(frame_tag, bytes) {
+            Ok(frame) => frame,
+            Err(_) => return -4,
+        };
+        if matches!(
+            &frame,
+            pb::agent_monitor_envelope::Frame::SubscriptionRevoke(_)
+        ) || matches!(
+            &frame,
+            pb::agent_monitor_envelope::Frame::SubscriptionGrant(grant) if grant.accepted
+        ) {
+            return -6;
+        }
+        let rt_ref = &*rt;
+        let Ok(current) = rt_ref.agent_session.current.lock() else {
+            return -3;
+        };
+        let Some(session) = current.as_ref() else {
+            return -3;
+        };
+        let mut logical = match rt_ref.agent_state.logical.lock() {
+            Ok(guard) => guard,
+            Err(_) => return -3,
+        };
+        let Some(logical) = logical.as_mut() else {
+            return -3;
+        };
+        if let pb::agent_monitor_envelope::Frame::HelloAck(ack) = &frame {
+            if logical.hello_ack_sent() {
+                if !logical.hello_ack_payload_matches(ack) {
+                    return -4;
+                }
+                return if ack.accepted {
+                    queue_replayed_revokes(&rt_ref.agent_state, session, logical)
+                } else {
+                    0
+                };
+            }
+        }
+        let replay_host_revokes = matches!(
+            &frame,
+            pb::agent_monitor_envelope::Frame::HelloAck(ack) if ack.accepted
+        ) && logical.role() == AgentRole::Host;
+        let grant_expires_at_ms = if AgentLogicalSession::requires_grant(&frame) {
+            let Ok(mut grants) = rt_ref.agent_state.grants.lock() else {
+                return -7;
+            };
+            match grants.authorize_frame(logical, &frame, now_epoch_ms()) {
+                Ok(record) => Some(record.expires_at_ms),
+                Err(error) => return if error.auth_error().is_some() { -6 } else { -7 },
+            }
+        } else {
+            None
+        };
+        let (sender, pending) =
+            match reserve_agent_outbox(&rt_ref.agent_state, session) {
+                Ok(parts) => parts,
+                Err(code) => return code,
+            };
+        let rc = match queue_agent_frame(
+            &sender,
+            &pending,
+            logical,
+            frame,
+            grant_expires_at_ms,
+        ) {
+            Ok(()) => 0,
+            Err(code) => code,
+        };
+        if rc == 0 && replay_host_revokes {
+            let replay_rc = queue_replayed_revokes(&rt_ref.agent_state, session, logical);
+            if replay_rc != 0 {
+                return replay_rc;
+            }
+        }
+        rc
+    }))
+    .unwrap_or(-99)
+}
+
+fn agent_source_from_json(value: &str) -> Option<pb::AgentSourceKind> {
+    Some(match value {
+        "codex" => pb::AgentSourceKind::AgentSourceCodex,
+        "orca" => pb::AgentSourceKind::AgentSourceOrca,
+        "claude" => pb::AgentSourceKind::AgentSourceClaude,
+        "antigravity" => pb::AgentSourceKind::AgentSourceAntigravity,
+        _ => return None,
+    })
+}
+
+fn agent_source_label(value: i32) -> Option<&'static str> {
+    match pb::AgentSourceKind::try_from(value).ok()? {
+        pb::AgentSourceKind::AgentSourceCodex => Some("codex"),
+        pb::AgentSourceKind::AgentSourceOrca => Some("orca"),
+        pb::AgentSourceKind::AgentSourceClaude => Some("claude"),
+        pb::AgentSourceKind::AgentSourceAntigravity => Some("antigravity"),
+        pb::AgentSourceKind::AgentSourceUnspecified => None,
+    }
+}
+
+fn agent_source_health_from_json(value: &str) -> Option<pb::AgentSourceHealthStatus> {
+    Some(match value {
+        "ok" => pb::AgentSourceHealthStatus::AgentSourceHealthOk,
+        "degraded" => pb::AgentSourceHealthStatus::AgentSourceHealthDegraded,
+        "offline" => pb::AgentSourceHealthStatus::AgentSourceHealthOffline,
+        "unsupported" => pb::AgentSourceHealthStatus::AgentSourceHealthUnsupported,
+        "unknown" => pb::AgentSourceHealthStatus::AgentSourceHealthUnknown,
+        _ => return None,
+    })
+}
+
+fn agent_source_health_label(value: i32) -> Option<&'static str> {
+    match pb::AgentSourceHealthStatus::try_from(value).ok()? {
+        pb::AgentSourceHealthStatus::AgentSourceHealthOk => Some("ok"),
+        pb::AgentSourceHealthStatus::AgentSourceHealthDegraded => Some("degraded"),
+        pb::AgentSourceHealthStatus::AgentSourceHealthOffline => Some("offline"),
+        pb::AgentSourceHealthStatus::AgentSourceHealthUnsupported => Some("unsupported"),
+        pb::AgentSourceHealthStatus::AgentSourceHealthUnknown => Some("unknown"),
+        pb::AgentSourceHealthStatus::AgentSourceHealthUnspecified => None,
+    }
+}
+
+fn agent_confidence_from_json(value: &str) -> Option<pb::AgentConfidence> {
+    Some(match value {
+        "confirmed" => pb::AgentConfidence::Confirmed,
+        "reported" => pb::AgentConfidence::Reported,
+        "inferred" => pb::AgentConfidence::Inferred,
+        "unknown" => pb::AgentConfidence::Unknown,
+        _ => return None,
+    })
+}
+
+fn agent_confidence_label(value: i32) -> Option<&'static str> {
+    match pb::AgentConfidence::try_from(value).ok()? {
+        pb::AgentConfidence::Confirmed => Some("confirmed"),
+        pb::AgentConfidence::Reported => Some("reported"),
+        pb::AgentConfidence::Inferred => Some("inferred"),
+        pb::AgentConfidence::Unknown => Some("unknown"),
+        pb::AgentConfidence::Unspecified => None,
+    }
+}
+
+fn agent_phase_from_json(value: &str) -> Option<pb::AgentPhase> {
+    Some(match value {
+        "loaded" => pb::AgentPhase::Loaded,
+        "running" => pb::AgentPhase::Running,
+        "waiting_approval" => pb::AgentPhase::WaitingApproval,
+        "waiting_input" => pb::AgentPhase::WaitingInput,
+        "background" => pb::AgentPhase::Background,
+        "completed" => pb::AgentPhase::Completed,
+        "failed" => pb::AgentPhase::Failed,
+        "cancelled" => pb::AgentPhase::Cancelled,
+        "limited" => pb::AgentPhase::Limited,
+        "stopped_unconfirmed" => pb::AgentPhase::StoppedUnconfirmed,
+        "unknown" => pb::AgentPhase::Unknown,
+        _ => return None,
+    })
+}
+
+fn agent_phase_label(value: i32) -> Option<&'static str> {
+    match pb::AgentPhase::try_from(value).ok()? {
+        pb::AgentPhase::Loaded => Some("loaded"),
+        pb::AgentPhase::Running => Some("running"),
+        pb::AgentPhase::WaitingApproval => Some("waiting_approval"),
+        pb::AgentPhase::WaitingInput => Some("waiting_input"),
+        pb::AgentPhase::Background => Some("background"),
+        pb::AgentPhase::Completed => Some("completed"),
+        pb::AgentPhase::Failed => Some("failed"),
+        pb::AgentPhase::Cancelled => Some("cancelled"),
+        pb::AgentPhase::Limited => Some("limited"),
+        pb::AgentPhase::StoppedUnconfirmed => Some("stopped_unconfirmed"),
+        pb::AgentPhase::Unknown => Some("unknown"),
+        pb::AgentPhase::Unspecified => None,
+    }
+}
+
+fn agent_wait_reason_from_json(value: &str) -> Option<pb::AgentWaitReason> {
+    Some(match value {
+        "unspecified" => pb::AgentWaitReason::AgentWaitUnspecified,
+        "approval" => pb::AgentWaitReason::AgentWaitApproval,
+        "user_input" => pb::AgentWaitReason::AgentWaitUserInput,
+        "network" => pb::AgentWaitReason::AgentWaitNetwork,
+        "host_limitation" => pb::AgentWaitReason::AgentWaitHostLimitation,
+        "unknown" => pb::AgentWaitReason::AgentWaitUnknown,
+        _ => return None,
+    })
+}
+
+fn agent_wait_reason_label(value: i32) -> Option<&'static str> {
+    match pb::AgentWaitReason::try_from(value).ok()? {
+        pb::AgentWaitReason::AgentWaitUnspecified => Some("unspecified"),
+        pb::AgentWaitReason::AgentWaitApproval => Some("approval"),
+        pb::AgentWaitReason::AgentWaitUserInput => Some("user_input"),
+        pb::AgentWaitReason::AgentWaitNetwork => Some("network"),
+        pb::AgentWaitReason::AgentWaitHostLimitation => Some("host_limitation"),
+        pb::AgentWaitReason::AgentWaitUnknown => Some("unknown"),
+    }
+}
+
+fn agent_notification_kind_label(value: i32) -> Option<&'static str> {
+    match pb::AgentNotificationKind::try_from(value).ok()? {
+        pb::AgentNotificationKind::AgentNotificationWaiting => Some("waiting"),
+        pb::AgentNotificationKind::AgentNotificationCompleted => Some("completed"),
+        pb::AgentNotificationKind::AgentNotificationFailed => Some("failed"),
+        pb::AgentNotificationKind::AgentNotificationLimited => Some("limited"),
+        pb::AgentNotificationKind::AgentNotificationNeedsReview => Some("needs_review"),
+        pb::AgentNotificationKind::AgentNotificationUnspecified => None,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentSourceHealthInputJson {
+    source: String,
+    status: String,
+    host_version: String,
+    coverage: String,
+    confidence: String,
+    observed_at_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentTaskProjectionInputJson {
+    task_id: String,
+    canonical_session_id: String,
+    turn_id: String,
+    source: String,
+    host_alias: String,
+    project_alias: String,
+    session_alias: String,
+    phase: String,
+    wait_reason: String,
+    confidence: String,
+    coverage: String,
+    observed_at_ms: u64,
+    updated_at_ms: u64,
+    last_progress_at_ms: u64,
+    actionable: bool,
+    stale: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentSnapshotInputJson {
+    stream_id: String,
+    watermark: u64,
+    earliest_replayable: u64,
+    generated_at_ms: u64,
+    sources: Vec<AgentSourceHealthInputJson>,
+    records: Vec<AgentTaskProjectionInputJson>,
+}
+
+fn agent_source_health_from_input(
+    input: AgentSourceHealthInputJson,
+) -> Option<pb::AgentSourceHealth> {
+    let source = agent_source_from_json(&input.source)?;
+    let health = agent_source_health_from_json(&input.status)?;
+    let confidence = agent_confidence_from_json(&input.confidence)?;
+    Some(pb::AgentSourceHealth {
+        source: source as i32,
+        health: health as i32,
+        host_version: input.host_version,
+        coverage: input.coverage,
+        confidence: confidence as i32,
+        observed_at_ms: input.observed_at_ms,
+    })
+}
+
+fn agent_task_projection_from_input(
+    input: AgentTaskProjectionInputJson,
+) -> Option<pb::AgentTaskProjection> {
+    let source = agent_source_from_json(&input.source)?;
+    let phase = agent_phase_from_json(&input.phase)?;
+    let wait_reason = agent_wait_reason_from_json(&input.wait_reason)?;
+    let confidence = agent_confidence_from_json(&input.confidence)?;
+    Some(pb::AgentTaskProjection {
+        task_id: input.task_id,
+        canonical_session_id: input.canonical_session_id,
+        turn_id: input.turn_id,
+        source: source as i32,
+        host_alias: input.host_alias,
+        project_alias: input.project_alias,
+        session_alias: input.session_alias,
+        phase: phase as i32,
+        wait_reason: wait_reason as i32,
+        confidence: confidence as i32,
+        coverage: input.coverage,
+        observed_at_ms: input.observed_at_ms,
+        updated_at_ms: input.updated_at_ms,
+        last_progress_at_ms: input.last_progress_at_ms,
+        actionable: input.actionable,
+        stale: input.stale,
+    })
+}
+
+#[derive(Serialize)]
+struct AgentSourceHealthOutputJson {
+    source: &'static str,
+    status: &'static str,
+    host_version: String,
+    coverage: String,
+    confidence: &'static str,
+    observed_at_ms: u64,
+}
+
+#[derive(Serialize)]
+struct AgentTaskProjectionOutputJson {
+    task_id: String,
+    canonical_session_id: String,
+    turn_id: String,
+    source: &'static str,
+    host_alias: String,
+    project_alias: String,
+    session_alias: String,
+    phase: &'static str,
+    wait_reason: &'static str,
+    confidence: &'static str,
+    coverage: String,
+    observed_at_ms: u64,
+    updated_at_ms: u64,
+    last_progress_at_ms: u64,
+    actionable: bool,
+    stale: bool,
+}
+
+#[derive(Serialize)]
+struct AgentNotificationOutputJson {
+    dedupe_key: String,
+    kind: &'static str,
+    task_id: String,
+    created_at_ms: u64,
+    actionable: bool,
+}
+
+#[derive(Serialize)]
+struct AgentSnapshotOutputJson {
+    stream_id: String,
+    watermark: u64,
+    earliest_replayable: u64,
+    generated_at_ms: u64,
+    sources: Vec<AgentSourceHealthOutputJson>,
+    records: Vec<AgentTaskProjectionOutputJson>,
+}
+
+#[derive(Serialize)]
+struct AgentDeltaOutputJson {
+    stream_id: String,
+    range_id: u64,
+    watermark: u64,
+    observed_at_ms: u64,
+    sources: Vec<AgentSourceHealthOutputJson>,
+    upserted: Vec<AgentTaskProjectionOutputJson>,
+    resolved_task_ids: Vec<String>,
+    notifications: Vec<AgentNotificationOutputJson>,
+}
+
+#[derive(Serialize)]
+struct AgentSnapshotFrameOutputJson {
+    frame_tag: u32,
+    snapshot: AgentSnapshotOutputJson,
+}
+
+#[derive(Serialize)]
+struct AgentDeltaFrameOutputJson {
+    frame_tag: u32,
+    delta: AgentDeltaOutputJson,
+}
+
+fn agent_source_health_to_output(
+    value: &pb::AgentSourceHealth,
+) -> Option<AgentSourceHealthOutputJson> {
+    Some(AgentSourceHealthOutputJson {
+        source: agent_source_label(value.source)?,
+        status: agent_source_health_label(value.health)?,
+        host_version: value.host_version.clone(),
+        coverage: value.coverage.clone(),
+        confidence: agent_confidence_label(value.confidence)?,
+        observed_at_ms: value.observed_at_ms,
+    })
+}
+
+fn agent_task_projection_to_output(
+    value: &pb::AgentTaskProjection,
+) -> Option<AgentTaskProjectionOutputJson> {
+    Some(AgentTaskProjectionOutputJson {
+        task_id: value.task_id.clone(),
+        canonical_session_id: value.canonical_session_id.clone(),
+        turn_id: value.turn_id.clone(),
+        source: agent_source_label(value.source)?,
+        host_alias: value.host_alias.clone(),
+        project_alias: value.project_alias.clone(),
+        session_alias: value.session_alias.clone(),
+        phase: agent_phase_label(value.phase)?,
+        wait_reason: agent_wait_reason_label(value.wait_reason)?,
+        confidence: agent_confidence_label(value.confidence)?,
+        coverage: value.coverage.clone(),
+        observed_at_ms: value.observed_at_ms,
+        updated_at_ms: value.updated_at_ms,
+        last_progress_at_ms: value.last_progress_at_ms,
+        actionable: value.actionable,
+        stale: value.stale,
+    })
+}
+
+fn agent_notification_to_output(
+    value: &pb::AgentNotification,
+) -> Option<AgentNotificationOutputJson> {
+    Some(AgentNotificationOutputJson {
+        dedupe_key: value.dedupe_key.clone(),
+        kind: agent_notification_kind_label(value.kind)?,
+        task_id: value.task_id.clone(),
+        created_at_ms: value.created_at_ms,
+        actionable: value.actionable,
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_send_projection_snapshot_json(
+    rt: *mut OpenUURuntime,
+    snapshot_json: *const c_char,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if rt.is_null() || snapshot_json.is_null() {
+            return -1;
+        }
+        let Ok(text) = CStr::from_ptr(snapshot_json).to_str() else {
+            return -4;
+        };
+        let Ok(input) = serde_json::from_str::<AgentSnapshotInputJson>(text) else {
+            return -4;
+        };
+        if input.sources.len() > MAX_AGENT_SOURCES || input.records.len() > MAX_AGENT_RECORDS {
+            return -4;
+        }
+        let Some(sources) = input
+            .sources
+            .into_iter()
+            .map(agent_source_health_from_input)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return -4;
+        };
+        let Some(records) = input
+            .records
+            .into_iter()
+            .map(agent_task_projection_from_input)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return -4;
+        };
+        let snapshot = pb::AgentSnapshot {
+            stream_id: input.stream_id,
+            watermark: input.watermark,
+            earliest_replayable: input.earliest_replayable,
+            generated_at_ms: input.generated_at_ms,
+            sources,
+            records,
+        };
+        if validate_snapshot(&snapshot).is_err() {
+            return -4;
+        }
+        if snapshot.encoded_len() > MAX_AGENT_FRAME_LEN {
+            return -4;
+        }
+        let bytes = snapshot.encode_to_vec();
+        openuu_agent_send_frame(rt, 15, bytes.as_ptr(), bytes.len())
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_decode_projection_frame_json(
+    frame_tag: u32,
+    frame_bytes: *const u8,
+    frame_bytes_len: usize,
+) -> *mut c_char {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> *mut c_char {
+        if !matches!(frame_tag, 15 | 16) {
+            return std::ptr::null_mut();
+        }
+        if frame_bytes_len > MAX_AGENT_FRAME_LEN
+            || (frame_bytes_len > 0 && frame_bytes.is_null())
+        {
+            return std::ptr::null_mut();
+        }
+        let bytes = if frame_bytes_len == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(frame_bytes, frame_bytes_len)
+        };
+        let frame = match decode_agent_frame(frame_tag, bytes) {
+            Ok(frame) => frame,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        let json = match frame {
+            pb::agent_monitor_envelope::Frame::Snapshot(snapshot) => {
+                if validate_snapshot(&snapshot).is_err() {
+                    return std::ptr::null_mut();
+                }
+                let Some(sources) = snapshot
+                    .sources
+                    .iter()
+                    .map(agent_source_health_to_output)
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return std::ptr::null_mut();
+                };
+                let Some(records) = snapshot
+                    .records
+                    .iter()
+                    .map(agent_task_projection_to_output)
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return std::ptr::null_mut();
+                };
+                let output = AgentSnapshotFrameOutputJson {
+                    frame_tag: 15,
+                    snapshot: AgentSnapshotOutputJson {
+                        stream_id: snapshot.stream_id,
+                        watermark: snapshot.watermark,
+                        earliest_replayable: snapshot.earliest_replayable,
+                        generated_at_ms: snapshot.generated_at_ms,
+                        sources,
+                        records,
+                    },
+                };
+                serde_json::to_string(&output).ok()
+            }
+            pb::agent_monitor_envelope::Frame::Delta(delta) => {
+                if validate_delta(&delta).is_err() {
+                    return std::ptr::null_mut();
+                }
+                let Some(sources) = delta
+                    .sources
+                    .iter()
+                    .map(agent_source_health_to_output)
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return std::ptr::null_mut();
+                };
+                let Some(upserted) = delta
+                    .upserted
+                    .iter()
+                    .map(agent_task_projection_to_output)
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return std::ptr::null_mut();
+                };
+                let Some(notifications) = delta
+                    .notifications
+                    .iter()
+                    .map(agent_notification_to_output)
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return std::ptr::null_mut();
+                };
+                let output = AgentDeltaFrameOutputJson {
+                    frame_tag: 16,
+                    delta: AgentDeltaOutputJson {
+                        stream_id: delta.stream_id,
+                        range_id: delta.range_id,
+                        watermark: delta.watermark,
+                        observed_at_ms: delta.observed_at_ms,
+                        sources,
+                        upserted,
+                        resolved_task_ids: delta.resolved_task_ids,
+                        notifications,
+                    },
+                };
+                serde_json::to_string(&output).ok()
+            }
+            _ => None,
+        };
+        match json.and_then(|text| CString::new(text).ok()) {
+            Some(value) => value.into_raw(),
+            None => std::ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_disconnect(rt: *mut OpenUURuntime) {
+    if rt.is_null() {
+        return;
+    }
+    let rt = &*rt;
+    rt.disconnect_agent_session();
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_status_json(rt: *mut OpenUURuntime) -> *mut c_char {
+    if rt.is_null() {
+        return std::ptr::null_mut();
+    }
+    let rt = &*rt;
+    let current = rt.agent_session.current.lock().ok();
+    let logical = rt.agent_state.logical.lock().ok();
+    let mut grants = rt.agent_state.grants.lock().ok();
+    let session = current.as_ref().and_then(|guard| guard.as_ref());
+    let logical_session = logical.as_ref().and_then(|guard| guard.as_ref());
+    let (
+        subscription_id,
+        logical_open,
+        hello_received,
+        hello_ack_accepted,
+        pending_subscription,
+        host_generation,
+    ) = logical_session
+        .map(|logical| {
+            (
+                logical.subscription_id().to_string(),
+                logical.is_open(),
+                logical.hello_received(),
+                logical.hello_ack_accepted(),
+                logical.pending_subscription().is_some(),
+                logical.host_generation(),
+            )
+        })
+        .unwrap_or_else(|| {
+            (
+                String::new(),
+                false,
+                false,
+                false,
+                false,
+                rt.agent_state.host_generation(),
+            )
+        });
+    let now_ms = now_epoch_ms();
+    let (authorized, grant_record) = match (logical_session, grants.as_mut()) {
+        (Some(logical), Some(grants)) => grants
+            .active_grant_status(logical, now_ms)
+            .unwrap_or((false, None)),
+        _ => (false, None),
+    };
+    let grant_state = match grant_record.as_ref() {
+        None => "none",
+        Some(record) if record.revoked_at_ms.is_some() => "revoked",
+        Some(record) if record.is_expired(now_ms) => "expired",
+        Some(_) if authorized => "active",
+        Some(_) => "invalid",
+    };
+    let grant_id = grant_record
+        .as_ref()
+        .map(|record| record.grant_id.clone());
+    let grant_revision = grant_record.as_ref().map(|record| record.revision);
+    let grant_expires_at_ms = grant_record.as_ref().map(|record| record.expires_at_ms);
+    let grant_revoked_at_ms = grant_record
+        .as_ref()
+        .and_then(|record| record.revoked_at_ms);
+    let (connected, link_mode, link_transport, rtt_ms, physical_lan, negotiated_version, negotiated_features) =
+        if let Some(session) = session {
+            let link = session.link_telemetry();
+            let negotiated = session.agent_monitor_capabilities();
+            (
+                true,
+                Some(link.mode.as_str().to_string()),
+                Some(link.link_transport),
+                Some(link.rtt_ms),
+                Some(link.physical_lan),
+                negotiated.map(|caps| caps.version),
+                negotiated.map(|caps| caps.features),
+            )
+        } else {
+            (false, None, None, None, None, None, None)
+        };
+    let outbox_pending = rt
+        .agent_state
+        .outbox
+        .lock()
+        .ok()
+        .and_then(|outbox| {
+            outbox
+                .as_ref()
+                .map(|outbox| outbox.pending.load(Ordering::Acquire))
+        })
+        .unwrap_or(0);
+    drop(grants);
+    drop(logical);
+    drop(current);
+    let json = serde_json::json!({
+        "connected": connected,
+        "subscription_id": subscription_id,
+        "logical_open": logical_open,
+        "authorized": authorized,
+        "grant_state": grant_state,
+        "grant_id": grant_id,
+        "grant_revision": grant_revision,
+        "grant_expires_at_ms": grant_expires_at_ms,
+        "grant_revoked_at_ms": grant_revoked_at_ms,
+        "hello_received": hello_received,
+        "hello_ack_accepted": hello_ack_accepted,
+        "pending_subscription": pending_subscription,
+        "host_generation": host_generation,
+        "outbox_pending": outbox_pending,
+        "negotiated_version": negotiated_version,
+        "negotiated_features": negotiated_features,
+        "link_mode": link_mode,
+        "link_transport": link_transport,
+        "rtt_ms": rtt_ms,
+        "physical_lan": physical_lan,
+        "host_agent_enabled": rt.agent_host_enabled.load(Ordering::SeqCst),
+    });
+    CString::new(json.to_string())
+        .map(|value| value.into_raw())
+        .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
@@ -5311,6 +8197,7 @@ pub unsafe extern "C" fn openuu_stop_host(rt: *mut OpenUURuntime) {
     let rt = &*rt;
     rt.host_running.store(false, Ordering::SeqCst);
     rt.active_session.disconnect(None);
+    rt.disconnect_agent_session();
     rt.stop_host_wan_signal_and_release_lease();
     if let Ok(mut ep_guard) = rt.host_endpoint.lock() {
         if let Some(ep) = ep_guard.take() {
@@ -6361,6 +9248,33 @@ mod tests {
     use std::any::Any;
     use std::sync::{mpsc as std_mpsc, LazyLock};
     use std::time::Duration;
+
+    #[test]
+    fn failed_agent_enqueue_does_not_commit_hello_ack_or_sequence() {
+        let mut logical = AgentLogicalSession::test_host_session();
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        drop(receiver);
+        let pending = AtomicUsize::new(1);
+        let ack = pb::AgentMonitorHelloAck {
+            accepted: true,
+            reason_code: String::new(),
+            device_id: "host-test".into(),
+            host_generation: 1,
+            supported_sources: vec![pb::AgentSourceKind::AgentSourceCodex as i32],
+        };
+        let rc = queue_agent_frame(
+            &sender,
+            &pending,
+            &mut logical,
+            pb::agent_monitor_envelope::Frame::HelloAck(ack),
+            None,
+        );
+        assert_eq!(rc, Err(-3));
+        assert_eq!(pending.load(Ordering::Acquire), 0);
+        assert!(!logical.hello_ack_sent());
+        assert!(!logical.hello_ack_accepted());
+        assert_eq!(logical.next_sequence_for_test(), 1);
+    }
 
     #[test]
     fn cold_reconnect_only_shortens_a_recent_matching_relay_dial() {

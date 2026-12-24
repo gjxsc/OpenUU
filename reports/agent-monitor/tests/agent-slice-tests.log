@@ -1,0 +1,23 @@
+   Compiling openuu-core v0.12.5 (/Volumes/wjyp/yc/OpenUU/crates/openuu-core)
+   Compiling agent-slice-tests v0.1.0 (/Volumes/wjyp/yc/OpenUU/tests/agent_slice)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 10.55s
+     Running unittests src/lib.rs (target/debug/deps/agent_slice_tests-7573f78dbc5755c0)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/slice.rs (target/debug/deps/slice-7a5e5db0ca2df61b)
+
+running 2 tests
+test same_native_session_distinct_turns_stay_distinct_and_keep_newest_cursor ... ok
+test codex_replay_to_observer_relay_slice_preserves_notifications_and_privacy ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+   Doc-tests agent_slice_tests
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

@@ -1,0 +1,10 @@
+=== install 2026-12-24T04:15:03Z ===
+0.12.5
+1206
+/Applications/OpenUU.app/Contents/MacOS/OpenUU: Mach-O 64-bit executable arm64
+1bd681aef847532017a7b425cb8ed8346cefe58c35dafca9016de6c75bbc0719  /Applications/OpenUU.app/Contents/MacOS/OpenUU
+/Applications/OpenUU.app: valid on disk
+/Applications/OpenUU.app: satisfies its Designated Requirement
+00000001004b0ca4 T _openuu_agent_approve_coding_grant
+00000001004b12bc T _openuu_agent_decode_projection_frame_json
+00000001004b48ec T _openuu_agent_send_projection_snapshot_json

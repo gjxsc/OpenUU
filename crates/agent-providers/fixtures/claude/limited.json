@@ -1,0 +1,21 @@
+{
+  "version": "2.1.0",
+  "observedAtMs": 1700000204000,
+  "runtime": "macos",
+  "agentsResponse": {
+    "agents": [
+      {
+        "sessionId": "claude-limited-1",
+        "state": "failed",
+        "failureType": "rate_limit",
+        "activeTurnId": "turn-claude-limited-1",
+        "background": {
+          "known": true,
+          "active": false
+        },
+        "safeAlias": "limited task",
+        "rawOutput": "SECRET_CLAUDE_LIMITED_OUTPUT"
+      }
+    ]
+  }
+}

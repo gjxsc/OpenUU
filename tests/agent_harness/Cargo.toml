@@ -1,0 +1,9 @@
+[package]
+name = "agent-harness-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+agent-monitor = { path = "../../crates/agent-monitor" }
+tempfile = "3"

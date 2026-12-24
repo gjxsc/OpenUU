@@ -1,0 +1,12 @@
+owner=OpenUU number=6438 layer=3 name=Agent 监控 bounds={
+    Height = 680;
+    Width = 620;
+    X = 929;
+    Y = 38;
+}
+owner=OpenUU number=6429 layer=0 name=OpenUU bounds={
+    Height = 660;
+    Width = 980;
+    X = 470;
+    Y = 96;
+}

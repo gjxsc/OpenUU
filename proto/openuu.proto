@@ -59,6 +59,10 @@ message ControlEnvelope {
 
     // Passive, optional video delivery feedback. Older peers ignore this field.
     RelayDelivery relay_delivery = 69;
+
+    // 11. Incremental Agent Monitor logical session. Older peers ignore this
+    // high-numbered field; new peers send it only after handshake negotiation.
+    AgentMonitorEnvelope agent_monitor = 80;
   }
 }
 
@@ -82,6 +86,9 @@ message Hello {
   string public_key = 6;       // Ed25519 EndpointId or TLS cert SHA-256 fingerprint
   bool diagnostic_only = 7;    // Lightweight link check without evicting an active remote desktop session
   bool no_trust = 8;           // When true, client requests an ephemeral session (do not grant/use passwordless inbound trust)
+  // Additive capability advertisement. Omitted whenever Agent Monitor is
+  // disabled; legacy peers decode all original fields unchanged.
+  optional AgentMonitorCapabilities agent_monitor_capabilities = 9;
 }
 
 message HelloAck {
@@ -91,6 +98,250 @@ message HelloAck {
   string device_name = 4;
   string os = 5;
   string public_key = 6;       // Host Ed25519 EndpointId or TLS cert SHA-256 fingerprint
+  // Present only when both sides have Agent Monitor enabled and a supported
+  // protocol version intersects with the client's offer.
+  optional AgentMonitorCapabilities agent_monitor_capabilities = 7;
+}
+
+// ============================================================================
+// Agent Monitor v1 additive namespace
+// ============================================================================
+
+// Capability advertisement carried inside Hello/HelloAck. Protocol versions are
+// independent from the existing remote-control protocol_version.
+message AgentMonitorCapabilities {
+  uint32 min_version = 1;
+  uint32 max_version = 2;
+  uint32 features = 3;
+  bool enabled = 4;
+}
+
+// Only this protobuf message group may carry Agent Monitor projections,
+// subscriptions, grants, snapshots, deltas, acknowledgements or heartbeats.
+// Its encoded size is additionally bounded by MAX_AGENT_FRAME_LEN in
+// crates/openuu-core/src/agent_wire.rs.
+message AgentMonitorEnvelope {
+  uint32 protocol_version = 1;
+  string frame_id = 2;
+  uint64 sequence = 3;
+  string subscription_id = 4;
+  oneof frame {
+    AgentMonitorHello hello = 10;
+    AgentMonitorHelloAck hello_ack = 11;
+    AgentSubscriptionRequest subscribe_request = 12;
+    AgentSubscriptionGrant subscription_grant = 13;
+    AgentSubscriptionRevoke subscription_revoke = 14;
+    AgentSnapshot snapshot = 15;
+    AgentDelta delta = 16;
+    AgentAck ack = 17;
+    AgentHeartbeat heartbeat = 18;
+    AgentHeartbeatAck heartbeat_ack = 19;
+    AgentControl control = 20;
+  }
+}
+
+enum AgentSourceKind {
+  AGENT_SOURCE_UNSPECIFIED = 0;
+  AGENT_SOURCE_CODEX = 1;
+  AGENT_SOURCE_ORCA = 2;
+  AGENT_SOURCE_CLAUDE = 3;
+  AGENT_SOURCE_ANTIGRAVITY = 4;
+}
+
+enum AgentPhase {
+  AGENT_PHASE_UNSPECIFIED = 0;
+  AGENT_PHASE_LOADED = 1;
+  AGENT_PHASE_RUNNING = 2;
+  AGENT_PHASE_WAITING_APPROVAL = 3;
+  AGENT_PHASE_WAITING_INPUT = 4;
+  AGENT_PHASE_BACKGROUND = 5;
+  AGENT_PHASE_COMPLETED = 6;
+  AGENT_PHASE_FAILED = 7;
+  AGENT_PHASE_CANCELLED = 8;
+  AGENT_PHASE_LIMITED = 9;
+  AGENT_PHASE_STOPPED_UNCONFIRMED = 10;
+  AGENT_PHASE_UNKNOWN = 11;
+}
+
+enum AgentWaitReason {
+  AGENT_WAIT_UNSPECIFIED = 0;
+  AGENT_WAIT_APPROVAL = 1;
+  AGENT_WAIT_USER_INPUT = 2;
+  AGENT_WAIT_NETWORK = 3;
+  AGENT_WAIT_HOST_LIMITATION = 4;
+  AGENT_WAIT_UNKNOWN = 5;
+}
+
+enum AgentConfidence {
+  AGENT_CONFIDENCE_UNSPECIFIED = 0;
+  AGENT_CONFIDENCE_CONFIRMED = 1;
+  AGENT_CONFIDENCE_REPORTED = 2;
+  AGENT_CONFIDENCE_INFERRED = 3;
+  AGENT_CONFIDENCE_UNKNOWN = 4;
+}
+
+enum AgentSourceHealthStatus {
+  AGENT_SOURCE_HEALTH_UNSPECIFIED = 0;
+  AGENT_SOURCE_HEALTH_OK = 1;
+  AGENT_SOURCE_HEALTH_DEGRADED = 2;
+  AGENT_SOURCE_HEALTH_OFFLINE = 3;
+  AGENT_SOURCE_HEALTH_UNSUPPORTED = 4;
+  AGENT_SOURCE_HEALTH_UNKNOWN = 5;
+}
+
+enum AgentDirection {
+  AGENT_DIRECTION_UNSPECIFIED = 0;
+  AGENT_DIRECTION_HOST_TO_OBSERVER = 1;
+  AGENT_DIRECTION_OBSERVER_TO_HOST = 2;
+}
+
+enum AgentPurpose {
+  AGENT_PURPOSE_UNSPECIFIED = 0;
+  AGENT_PURPOSE_STATUS_PROJECTION = 1;
+  AGENT_PURPOSE_NATIVE_ACTION = 2;
+}
+
+enum AgentNotificationKind {
+  AGENT_NOTIFICATION_UNSPECIFIED = 0;
+  AGENT_NOTIFICATION_WAITING = 1;
+  AGENT_NOTIFICATION_COMPLETED = 2;
+  AGENT_NOTIFICATION_FAILED = 3;
+  AGENT_NOTIFICATION_LIMITED = 4;
+  AGENT_NOTIFICATION_NEEDS_REVIEW = 5;
+}
+
+message AgentMonitorHello {
+  string device_id = 1;
+  uint32 host_generation = 2;
+  repeated AgentSourceKind supported_sources = 3;
+  bool read_only = 4;
+}
+
+message AgentMonitorHelloAck {
+  bool accepted = 1;
+  string reason_code = 2;
+  string device_id = 3;
+  uint32 host_generation = 4;
+  repeated AgentSourceKind supported_sources = 5;
+}
+
+message AgentSubscriptionRequest {
+  string device_id = 1;
+  AgentDirection direction = 2;
+  AgentPurpose purpose = 3;
+  uint32 expected_revision = 4;
+  uint64 expires_at_ms = 5;
+  repeated string scopes = 6;
+  bytes nonce = 7;
+}
+
+message AgentSubscriptionGrant {
+  bool accepted = 1;
+  string reason_code = 2;
+  string grant_id = 3;
+  string subject_device_id = 4;
+  string issuer_device_id = 5;
+  AgentDirection direction = 6;
+  AgentPurpose purpose = 7;
+  uint32 revision = 8;
+  uint64 issued_at_ms = 9;
+  uint64 expires_at_ms = 10;
+  repeated string scopes = 11;
+}
+
+message AgentSubscriptionRevoke {
+  string grant_id = 1;
+  uint32 revision = 2;
+  string reason_code = 3;
+}
+
+message AgentSourceHealth {
+  AgentSourceKind source = 1;
+  AgentSourceHealthStatus health = 2;
+  string host_version = 3;
+  string coverage = 4;
+  AgentConfidence confidence = 5;
+  uint64 observed_at_ms = 6;
+}
+
+message AgentTaskProjection {
+  string task_id = 1;
+  string canonical_session_id = 2;
+  string turn_id = 3;
+  AgentSourceKind source = 4;
+  string host_alias = 5;
+  string project_alias = 6;
+  string session_alias = 7;
+  AgentPhase phase = 8;
+  AgentWaitReason wait_reason = 9;
+  AgentConfidence confidence = 10;
+  string coverage = 11;
+  uint64 observed_at_ms = 12;
+  uint64 updated_at_ms = 13;
+  uint64 last_progress_at_ms = 14;
+  bool actionable = 15;
+  bool stale = 16;
+}
+
+message AgentNotification {
+  string dedupe_key = 1;
+  AgentNotificationKind kind = 2;
+  string task_id = 3;
+  uint64 created_at_ms = 4;
+  bool actionable = 5;
+}
+
+message AgentSnapshot {
+  string stream_id = 1;
+  uint64 watermark = 2;
+  uint64 earliest_replayable = 3;
+  uint64 generated_at_ms = 4;
+  repeated AgentSourceHealth sources = 5;
+  repeated AgentTaskProjection records = 6;
+}
+
+message AgentDelta {
+  string stream_id = 1;
+  uint64 range_id = 2;
+  uint64 watermark = 3;
+  uint64 observed_at_ms = 4;
+  repeated AgentSourceHealth sources = 5;
+  repeated AgentTaskProjection upserted = 6;
+  repeated string resolved_task_ids = 7;
+  repeated AgentNotification notifications = 8;
+}
+
+message AgentAck {
+  string stream_id = 1;
+  uint64 range_id = 2;
+  uint64 watermark = 3;
+  bool persisted = 4;
+}
+
+message AgentHeartbeat {
+  uint64 sent_at_ms = 1;
+}
+
+message AgentHeartbeatAck {
+  uint64 echo_at_ms = 1;
+  uint64 responder_at_ms = 2;
+}
+
+message AgentControl {
+  enum Code {
+    AGENT_CONTROL_UNSPECIFIED = 0;
+    AGENT_CONTROL_REJECTED = 1;
+    AGENT_CONTROL_RESYNC_REQUIRED = 2;
+    AGENT_CONTROL_REVOKED = 3;
+    AGENT_CONTROL_EXPIRED = 4;
+    AGENT_CONTROL_UNSUPPORTED_VERSION = 5;
+    AGENT_CONTROL_DIRECT_ONLY_PAUSED = 6;
+    AGENT_CONTROL_NOT_AUTHORIZED = 7;
+  }
+  Code code = 1;
+  string detail_code = 2;
+  uint64 watermark = 3;
+  uint32 revision = 4;
 }
 
 message AppWindowBrief {

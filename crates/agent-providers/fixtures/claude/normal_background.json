@@ -1,0 +1,48 @@
+{
+  "version": "2.1.0",
+  "observedAtMs": 1700000200000,
+  "runtime": "macos",
+  "agentsResponse": {
+    "agents": [
+      {
+        "sessionId": "claude-running-1",
+        "state": "working",
+        "activeTurnId": "turn-claude-running-1",
+        "background": {
+          "known": true,
+          "active": false
+        },
+        "safeAlias": "running task",
+        "prompt": "SECRET_CLAUDE_RUNNING_PROMPT",
+        "cwd": "/private/SECRET_CLAUDE_CWD"
+      },
+      {
+        "sessionId": "claude-idle-1",
+        "state": "idle",
+        "latestTurn": {
+          "id": "turn-claude-idle-1",
+          "status": "completed"
+        },
+        "background": {
+          "known": true,
+          "active": false
+        },
+        "safeAlias": "idle task",
+        "transcript": "SECRET_CLAUDE_IDLE_TRANSCRIPT"
+      },
+      {
+        "sessionId": "claude-background-1",
+        "state": "working",
+        "activeTurnId": "turn-claude-background-1",
+        "mainReplyComplete": true,
+        "background": {
+          "known": true,
+          "active": true,
+          "count": 1
+        },
+        "safeAlias": "background task",
+        "reply": "SECRET_CLAUDE_BACKGROUND_REPLY"
+      }
+    ]
+  }
+}

@@ -1,0 +1,40 @@
+{
+  "version": "1.4.0",
+  "observedAtMs": 1700000103000,
+  "runtime": "macos",
+  "listResponse": {
+    "agents": [
+      {
+        "orcaSessionId": "orca-done-confirmed-1",
+        "kind": "chat",
+        "state": "done",
+        "activeTurnId": "turn-normal-1",
+        "safeAlias": "mapped task",
+        "mainAgent": {
+          "reply": "SECRET_REPLY"
+        },
+        "explicitNativeMapping": {
+          "verified": true,
+          "provider": "codex",
+          "nativeSessionId": "codex-normal-1"
+        },
+        "cwd": "/private/SECRET_ORCA_MAPPED_CWD",
+        "reply": "SECRET_REPLY",
+        "apiKey": "SECRET_ORCA_API_KEY",
+        "updatedAtMs": 1700000103001
+      }
+    ]
+  },
+  "showResponses": [
+    {
+      "agent": {
+        "orcaSessionId": "orca-done-confirmed-1",
+        "turnId": "turn-normal-1",
+        "outcome": "success",
+        "confirmed": true,
+        "reply": "SECRET_REPLY",
+        "rawOutput": "SECRET_ORCA_RAW_OUTPUT"
+      }
+    }
+  ]
+}

@@ -4,6 +4,11 @@ members = [
     "crates/openuu-core",
     "crates/openuu-cli",
     "crates/openuu-coord",
+    "crates/agent-monitor",
+    "crates/agent-providers",
+    "crates/agent-hook",
+    "tests/agent_harness",
+    "tests/agent_slice",
 ]
 exclude = [
     "crates/openuu-web",

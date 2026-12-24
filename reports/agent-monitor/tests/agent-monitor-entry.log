@@ -1,0 +1,11 @@
+  ok  entry preferences
+  ok  menu bar routing
+  ok  actionable badge policy
+  ok  panel layout math
+  ok  grouping, search & source coverage
+  ok  connection & cost policy
+  ok  notification revalidation & revocation
+  ok  delta & staleness guards
+  ok  state preservation, overlays & lock
+  ok  sample sanitization & read-only actions
+AgentMonitorEntryTests: all assertions passed!

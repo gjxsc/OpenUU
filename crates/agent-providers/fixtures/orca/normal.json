@@ -1,0 +1,29 @@
+{
+  "version": "1.4.0",
+  "observedAtMs": 1700000100000,
+  "runtime": "macos",
+  "listResponse": {
+    "agents": [
+      {
+        "orcaSessionId": "orca-chat-1",
+        "kind": "chat",
+        "state": "working",
+        "activeTurnId": "turn-chat-1",
+        "safeAlias": "chat task",
+        "cwd": "/private/SECRET_ORCA_CHAT_CWD",
+        "prompt": "SECRET_ORCA_CHAT_PROMPT",
+        "updatedAtMs": 1700000100001
+      },
+      {
+        "orcaSessionId": "orca-terminal-1",
+        "kind": "terminal",
+        "state": "working",
+        "activeTurnId": "turn-terminal-1",
+        "safeAlias": "terminal task",
+        "workingDirectory": "/private/SECRET_ORCA_TERM_DIR",
+        "command": "echo SECRET_ORCA_COMMAND",
+        "updatedAtMs": 1700000100002
+      }
+    ]
+  }
+}

@@ -1,0 +1,721 @@
+import Dispatch
+import Foundation
+
+/// Owns the Host/observer Agent Monitor FFI lifecycle and translates real
+/// core frames into panel state. Host reuses AppState.hostBridge; observer
+/// connections use an isolated OpenUUBridge so they never occupy or disconnect
+/// the original viewer session.
+@MainActor
+final class AgentMonitorRuntimeCoordinator {
+    private static let supportedSourcesMask: UInt32 = 0x0F
+    private static let subscriptionTTLMS: UInt64 = 86_400_000
+
+    private let hostBridge: OpenUUBridge
+    private let model: AgentMonitorPanelModel
+    private var observerBridge: OpenUUBridge?
+    private var pollTask: Task<Void, Never>?
+    private var isStarted = false
+    private var lastReportedRuntimeError: String?
+    private var codexCollector: AgentMonitorCodexCollector?
+    private let projectionQueue = DispatchQueue(
+        label: "ren.onekb.openuu.agent-projection",
+        qos: .utility
+    )
+    private var projectionGeneration: UInt64 = 0
+    private var projectionPollScheduled = false
+    private var projectionPollQueued = false
+    private var lastProjectionTaskCount: Int?
+    private(set) var codingModeDeviceID: String?
+    private(set) var codingModePhase: AgentMonitorCodingModePhase = .idle
+    var onCodingModePhaseChanged: ((String?, AgentMonitorCodingModePhase) -> Void)?
+    private var codingModeTimeoutTask: Task<Void, Never>?
+    private static let codingModeHandshakeTimeoutNanoseconds: UInt64 = 20_000_000_000
+
+    init(hostBridge: OpenUUBridge, model: AgentMonitorPanelModel) {
+        self.hostBridge = hostBridge
+        self.model = model
+    }
+
+    func start() {
+        guard !isStarted else {
+            return
+        }
+        isStarted = true
+        lastReportedRuntimeError = nil
+
+        let configureCode = hostBridge.configureAgentHost(true) { [weak self] frameJSON in
+            MainActor.assumeIsolated {
+                self?.handleHostFrame(frameJSON)
+            }
+        }
+        if configureCode != 0 {
+            model.reportRuntimeIssue(
+                "启用 Host Agent 能力失败：\(Self.describeError(configureCode))"
+            )
+        }
+
+        refreshRuntimeState()
+        startPolling()
+    }
+
+    func stop() {
+        guard isStarted || observerBridge != nil else {
+            return
+        }
+        isStarted = false
+        resetCodingModeState()
+        resetHostProjectionCollector()
+        pollTask?.cancel()
+        pollTask = nil
+
+        hostBridge.configureAgentHost(false)
+        if let observerBridge {
+            observerBridge.disconnectAgent()
+            observerBridge.onAgentFrame = nil
+            observerBridge.onAgentStatus = nil
+        }
+        observerBridge = nil
+        model.markMonitoringDisabled()
+    }
+
+    private func startPolling() {
+        pollTask?.cancel()
+        pollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, let self else {
+                    return
+                }
+                self.refreshRuntimeState()
+            }
+        }
+    }
+
+    @discardableResult
+    func refreshRuntimeState(updateBannerOnFailure: Bool = false) -> AgentMonitorRuntimeActionResult {
+        guard isStarted else {
+            return .failure("Agent 监控运行时尚未启用。")
+        }
+        let hostOK = refreshHostRuntimeState()
+        let observerOK = observerBridge == nil ? true : refreshObserverRuntimeState()
+        reconcileCodingModeWithRuntime()
+        let effective = model.effectiveSyncStatus
+        let reason = model.effectiveUnavailableReason
+
+        if !hostOK || !observerOK {
+            let message = lastReportedRuntimeError ?? "读取 Agent 运行时状态失败。"
+            if updateBannerOnFailure {
+                model.reportRuntimeIssue(message)
+            }
+            return .failure(message)
+        }
+
+        switch effective {
+        case .synced, .syncing:
+            let message = "运行时状态已刷新：\(effective.displayName)"
+            if updateBannerOnFailure {
+                model.reportRuntimeInfo(message)
+            }
+            return .success(message)
+        case .idle, .pausedUnavailable, .offline, .unauthorized:
+            let suffix = reason.map { " · \($0)" } ?? ""
+            let message = "运行时状态：\(effective.displayName)\(suffix)"
+            if updateBannerOnFailure {
+                model.reportRuntimeInfo(message)
+            }
+            return .failure(message)
+        }
+    }
+
+    // MARK: - Host/observer polling
+
+    private func refreshHostRuntimeState() -> Bool {
+        guard let statusJSON = hostBridge.agentStatusJSON() else {
+            reportRuntimeErrorOnce("无法读取 Host Agent 状态。")
+            return false
+        }
+        let grantsJSON = hostBridge.agentGrantsJSON()
+        let pendingJSON = hostBridge.agentPendingSubscriptionJSON()
+        let applied = model.applyHostRuntimeState(
+            statusJSON: statusJSON,
+            grantsJSON: grantsJSON,
+            pendingJSON: pendingJSON,
+            now: Date()
+        )
+        if applied {
+            lastReportedRuntimeError = nil
+            updateHostProjectionRuntimeState()
+        }
+        return applied
+    }
+
+    private func refreshObserverRuntimeState() -> Bool {
+        guard let observerBridge else {
+            return true
+        }
+        guard let statusJSON = observerBridge.agentStatusJSON() else {
+            reportRuntimeErrorOnce("无法读取观察端 Agent 状态。")
+            return false
+        }
+        let grantsJSON = observerBridge.agentGrantsJSON()
+        let applied = model.applyObserverRuntimeState(
+            statusJSON: statusJSON,
+            grantsJSON: grantsJSON,
+            now: Date()
+        )
+        if applied {
+            lastReportedRuntimeError = nil
+        }
+        return applied
+    }
+
+    // MARK: - Agent frame callbacks
+
+    private func handleHostFrame(_ frameJSON: String) {
+        guard isStarted else {
+            return
+        }
+        guard let frame = AgentMonitorRuntimePayloadCodec.decodeFrame(frameJSON) else {
+            reportRuntimeErrorOnce("收到无法解析的 Host Agent 帧信封。")
+            return
+        }
+        switch frame.frameTag {
+        case 10:
+            resetHostProjectionCollector()
+            let code = hostBridge.acceptAgentHello(
+                accepted: true,
+                supportedSourcesMask: Self.supportedSourcesMask,
+                reasonCode: ""
+            )
+            if code != 0 {
+                model.reportRuntimeIssue(
+                    "接受观察端 Hello 失败：\(Self.describeError(code))"
+                )
+            }
+            _ = refreshHostRuntimeState()
+        case 12:
+            let codingApproval = hostBridge.approveAgentCodingGrant()
+            _ = refreshHostRuntimeState()
+            if codingApproval == 0 {
+                model.reportRuntimeInfo(
+                    "已根据当前已连接的远控设备身份自动批准 Coding 模式只读订阅。"
+                )
+            } else if let pending = model.pendingHostSubscription, pending.codingMode {
+                model.reportRuntimeInfo(
+                    "Coding 模式自动授权未通过：当前原远控 Viewer 身份不匹配或已断开；已保留人工批准入口。"
+                )
+            } else if model.pendingHostSubscription != nil {
+                model.reportRuntimeInfo("收到观察端订阅请求；请核对来源与范围后批准或拒绝。")
+            }
+        case 13, 14:
+            refreshRuntimeState()
+        case 15, 16:
+            _ = refreshHostRuntimeState()
+        default:
+            _ = refreshHostRuntimeState()
+        }
+    }
+
+    private func handleObserverFrame(_ frameJSON: String) {
+        guard isStarted, let observerBridge else {
+            return
+        }
+        guard let frame = AgentMonitorRuntimePayloadCodec.decodeFrame(frameJSON) else {
+            reportRuntimeErrorOnce("收到无法解析的观察端 Agent 帧信封。")
+            return
+        }
+        switch frame.frameTag {
+        case 11:
+            _ = refreshObserverRuntimeState()
+            let accepted = model.observerRuntimeObservation?.status.helloAckAccepted == true
+            if accepted {
+                let code = observerBridge.requestAgentSubscription(
+                    supportedSourcesMask: Self.supportedSourcesMask,
+                    ttlMS: Self.subscriptionTTLMS
+                )
+                if code != 0 {
+                    let phase: AgentMonitorCodingModePhase = hasRevokedObserverProjectionGrant()
+                        ? AgentMonitorCodingModePolicy.phaseAfterAuthorizationRevoked()
+                        : .failed("发送 Coding 模式订阅请求失败：\(Self.describeError(code))")
+                    model.reportRuntimeIssue(
+                        "发送订阅请求失败：\(Self.describeError(code))"
+                    )
+                    updateCodingModePhase(phase)
+                } else {
+                    updateCodingModePhase(AgentMonitorCodingModePolicy.phaseAfterSubscriptionSent())
+                }
+            } else {
+                model.reportRuntimeIssue("Host 未接受 Agent 握手；未发送订阅请求。")
+                updateCodingModePhase(.failed("Host 未接受 Agent 握手；未发送 Coding 订阅请求。"))
+            }
+            _ = refreshObserverRuntimeState()
+        case 13:
+            _ = refreshObserverRuntimeState()
+            let authorized = model.observerRuntimeObservation?.status.authorized == true
+            if authorized {
+                model.reportRuntimeInfo("Host 已批准订阅；观察端授权已写入本机授权库。")
+            } else {
+                model.reportRuntimeIssue("Host 未批准该订阅请求；未写入授权。")
+            }
+            updateCodingModePhase(
+                AgentMonitorCodingModePolicy.phaseAfterHostGrant(
+                    authorized: authorized,
+                    revoked: !authorized && hasRevokedObserverProjectionGrant()
+                )
+            )
+        case 14:
+            refreshRuntimeState()
+            model.reportRuntimeInfo("收到 Host 撤销通知；观察端订阅已失效。")
+            updateCodingModePhase(AgentMonitorCodingModePolicy.phaseAfterHostRevoked())
+        case 15, 16:
+            _ = refreshObserverRuntimeState()
+            reconcileCodingModeWithRuntime()
+            handleObserverProjectionFrame(frame)
+        default:
+            _ = refreshObserverRuntimeState()
+        }
+    }
+
+    private func handleObserverStatus(_ message: String) {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return
+        }
+        _ = refreshObserverRuntimeState()
+        reconcileCodingModeWithRuntime()
+        let lowered = trimmed.lowercased()
+        if lowered.contains("reject")
+            || lowered.contains("fail")
+            || lowered.contains("error")
+            || lowered.contains("denied")
+            || lowered.contains("disconnect") {
+            model.reportRuntimeIssue("观察端：\(trimmed)")
+            updateCodingModePhase(.failed("观察端：\(trimmed)"))
+        }
+    }
+
+    private func handleObserverProjectionFrame(_ frame: AgentMonitorFrameEnvelope) {
+        guard frame.frameTag == 15 || frame.frameTag == 16 else {
+            return
+        }
+        guard let observerBridge,
+              let b64 = frame.frameProtobufB64,
+              let frameData = Data(base64Encoded: b64),
+              let decodedJSON = observerBridge.decodeAgentProjectionFrameJSON(
+                frameTag: UInt32(frame.frameTag),
+                frameBytes: frameData
+              ),
+              let payload = AgentMonitorProjectionWireCodec.decode(decodedJSON) else {
+            reportRuntimeErrorOnce("真实任务投影帧解码失败；未更新面板任务。")
+            return
+        }
+        guard let status = model.observerRuntimeObservation?.status,
+              status.connected,
+              status.logicalOpen,
+              status.authorized else {
+            reportRuntimeErrorOnce("收到任务投影但观察端授权无效；已拒绝更新面板。")
+            return
+        }
+        let now = Date()
+        let context = AgentMonitorProjectionMappingContext(
+            preferredAuthorizationID: status.grantID,
+            preferredAuthorizationRevision: status.grantRevision,
+            authorizations: model.snapshot.authorizations,
+            connection: model.snapshot.connection,
+            notifications: model.snapshot.notifications,
+            now: now
+        )
+        switch payload {
+        case .snapshot(let snapshotPayload):
+            guard let incoming = AgentMonitorProjectionWireMapper.mapSnapshot(
+                snapshotPayload,
+                context: context
+            ) else {
+                reportRuntimeErrorOnce("任务投影快照不符合授权或安全契约；已忽略。")
+                return
+            }
+            guard model.apply(snapshot: incoming, now: now) else {
+                return
+            }
+            reportProjectionTaskCountIfNeeded(incoming.tasks.count)
+        case .delta(let deltaPayload):
+            guard let incoming = AgentMonitorProjectionWireMapper.mapDelta(
+                deltaPayload,
+                context: context
+            ) else {
+                reportRuntimeErrorOnce("任务投影增量不符合授权或安全契约；已忽略。")
+                return
+            }
+            guard model.apply(delta: incoming, now: now) else {
+                return
+            }
+            reportProjectionTaskCountIfNeeded(model.snapshot.tasks.count)
+        }
+    }
+
+    // MARK: - Host approval/revoke actions
+
+    func approvePendingSubscription(
+        _ pending: AgentMonitorPendingSubscription
+    ) -> AgentMonitorRuntimeActionResult {
+        guard pending.pending else {
+            return .failure("待审批请求已失效。")
+        }
+        let code = hostBridge.approveAgentGrant()
+        _ = refreshHostRuntimeState()
+        guard code == 0 else {
+            return .failure("批准订阅失败：\(Self.describeError(code))")
+        }
+        return .success("已批准观察端订阅；授权已持久化并加入发送队列。")
+    }
+
+    func rejectPendingSubscription(
+        _ pending: AgentMonitorPendingSubscription
+    ) -> AgentMonitorRuntimeActionResult {
+        guard pending.pending else {
+            return .failure("待审批请求已失效。")
+        }
+        let code = hostBridge.rejectAgentGrant(reasonCode: "user_denied")
+        _ = refreshHostRuntimeState()
+        guard code == 0 else {
+            return .failure("拒绝订阅失败：\(Self.describeError(code))")
+        }
+        return .success("已拒绝观察端订阅请求，未授予任何权限。")
+    }
+
+    func revokeAuthorization(
+        _ authorization: AgentMonitorAuthorization
+    ) -> AgentMonitorRuntimeActionResult {
+        guard authorization.revision > 0,
+              let expectedRevision = UInt32(exactly: authorization.revision) else {
+            return .failure("授权修订号无效，未调用核心撤销。")
+        }
+        let bridge: OpenUUBridge
+        switch authorization.runtimeRole {
+        case .observer:
+            guard let observerBridge else {
+                return .failure("观察端运行时已关闭，无法撤销该授权。")
+            }
+            bridge = observerBridge
+        case .host, .none:
+            bridge = hostBridge
+        }
+        let code = bridge.revokeAgentGrant(
+            grantID: authorization.id,
+            expectedRevision: expectedRevision,
+            reasonCode: "user_revoked"
+        )
+        refreshRuntimeState()
+        guard code == 0 else {
+            return .failure("撤销授权失败：\(Self.describeError(code))")
+        }
+        if authorization.runtimeRole == .observer, codingModeDeviceID != nil {
+            updateCodingModePhase(AgentMonitorCodingModePolicy.phaseAfterAuthorizationRevoked())
+        }
+        return .success(
+            "已撤销“\(authorization.deviceAlias)”的 Agent 监控授权；原配对、远控与 Host 不受影响。"
+        )
+    }
+
+    // MARK: - Observer connection actions
+
+    func connectObserver(
+        _ request: AgentMonitorObserverConnectionRequest
+    ) -> AgentMonitorRuntimeActionResult {
+        resetCodingModeState()
+        return openObserverConnection(request)
+    }
+
+    /// Starts the single Coding-mode Observer session. The Host auto-approves
+    /// through `openuu_agent_approve_coding_grant` only when the original
+    /// remote-control Viewer session on that Host belongs to the same device.
+    @discardableResult
+    func startCodingObserver(
+        deviceID: String,
+        request: AgentMonitorObserverConnectionRequest
+    ) -> AgentMonitorRuntimeActionResult {
+        guard isStarted else {
+            return .failure("Agent 监控运行时尚未启动。")
+        }
+        guard !deviceID.isEmpty else {
+            return .failure("Coding 模式缺少设备标识。")
+        }
+        guard AgentMonitorCodingMode.isCodingSubscriptionID(request.subscriptionID) else {
+            return .failure("Coding 模式订阅标识无效。")
+        }
+        if codingModeDeviceID == deviceID,
+           case .revoked(let message) = codingModePhase {
+            return .failure(message)
+        }
+        codingModeTimeoutTask?.cancel()
+        codingModeTimeoutTask = nil
+        applyCodingMode(deviceID: deviceID, phase: .connecting)
+        let result = openObserverConnection(request)
+        if !result.succeeded {
+            applyCodingMode(deviceID: deviceID, phase: .failed(result.message))
+            return result
+        }
+        let timeout = Self.codingModeHandshakeTimeoutNanoseconds
+        codingModeTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: timeout)
+            guard !Task.isCancelled, let self else {
+                return
+            }
+            guard self.codingModeDeviceID == deviceID,
+                  self.codingModePhase.isBusy else {
+                return
+            }
+            self.applyCodingMode(
+                deviceID: deviceID,
+                phase: AgentMonitorCodingModePolicy.phaseAfterTimeout()
+            )
+        }
+        return result
+    }
+
+    private func openObserverConnection(
+        _ request: AgentMonitorObserverConnectionRequest
+    ) -> AgentMonitorRuntimeActionResult {
+        let bridge = observerBridge ?? OpenUUBridge()
+        observerBridge = bridge
+        let code = bridge.connectAgentClient(
+            target: request.target,
+            defaultPort: request.port,
+            pin: request.pin,
+            subscriptionID: request.subscriptionID,
+            hostGeneration: 1,
+            supportedSourcesMask: Self.supportedSourcesMask,
+            onFrame: { [weak self] frameJSON in
+                MainActor.assumeIsolated {
+                    self?.handleObserverFrame(frameJSON)
+                }
+            },
+            onStatus: { [weak self] message in
+                MainActor.assumeIsolated {
+                    self?.handleObserverStatus(message)
+                }
+            }
+        )
+        _ = refreshObserverRuntimeState()
+        guard code == 0 else {
+            return .failure("发起观察端连接失败：\(Self.describeError(code))")
+        }
+        return .success("已发起 Agent 观察端连接；正在握手并等待 Host 批准订阅。")
+    }
+
+    func disconnectObserver() -> AgentMonitorRuntimeActionResult {
+        resetCodingModeState()
+        guard let observerBridge else {
+            return .failure("当前没有已创建的观察端运行时。")
+        }
+        observerBridge.disconnectAgent()
+        _ = refreshObserverRuntimeState()
+        return .success("已断开 Agent 观察端；原 OpenUU 远控与 Host 不受影响。")
+    }
+
+    /// Stops the Coding-mode Observer session (if any) when its original
+    /// remote-control connection is no longer connected.
+    func stopCodingObserverIfNeeded(deviceID: String) {
+        guard codingModeDeviceID == deviceID else {
+            return
+        }
+        codingModeTimeoutTask?.cancel()
+        codingModeTimeoutTask = nil
+        applyCodingMode(
+            deviceID: nil,
+            phase: AgentMonitorCodingModePolicy.phaseAfterRemoteDisconnected()
+        )
+        observerBridge?.disconnectAgent()
+        _ = refreshObserverRuntimeState()
+        model.reportRuntimeInfo("原远控连接已断开；已停止该设备的 Coding 模式 Agent 观察端。")
+    }
+
+    private func reconcileCodingModeWithRuntime() {
+        guard codingModeDeviceID != nil, codingModePhase == .active else {
+            return
+        }
+        let reconciled = AgentMonitorCodingModePolicy.reconciledPhase(
+            current: codingModePhase,
+            observerStatus: model.observerRuntimeObservation?.status
+        )
+        if reconciled != codingModePhase {
+            updateCodingModePhase(reconciled)
+        }
+    }
+
+    private func updateHostProjectionRuntimeState() {
+        guard isStarted, hasActiveHostGrant() else {
+            resetHostProjectionCollector()
+            return
+        }
+        if codexCollector == nil {
+            codexCollector = makeHostCodexCollector()
+            projectionGeneration &+= 1
+            projectionPollQueued = false
+            lastProjectionTaskCount = nil
+        }
+        scheduleHostProjectionPoll()
+    }
+
+    private func resetHostProjectionCollector() {
+        codexCollector = nil
+        projectionGeneration &+= 1
+        projectionPollQueued = false
+        lastProjectionTaskCount = nil
+    }
+
+    private func makeHostCodexCollector() -> AgentMonitorCodexCollector {
+        let streamID = "codex-jsonl-\(UUID().uuidString.lowercased())"
+        return AgentMonitorCodexCollector(
+            configuration: AgentMonitorCodexCollectorConfiguration(streamID: streamID)
+        )
+    }
+
+    private func hasActiveHostGrant() -> Bool {
+        guard let status = model.hostRuntimeObservation?.status else {
+            return false
+        }
+        return status.connected
+            && status.logicalOpen
+            && status.authorized
+            && status.grantState == "active"
+            && !(status.grantID ?? "").isEmpty
+    }
+
+    private func scheduleHostProjectionPoll() {
+        guard isStarted, hasActiveHostGrant() else {
+            return
+        }
+        if codexCollector == nil {
+            codexCollector = makeHostCodexCollector()
+            projectionGeneration &+= 1
+            projectionPollQueued = false
+            lastProjectionTaskCount = nil
+        }
+        if projectionPollScheduled {
+            projectionPollQueued = true
+            return
+        }
+        guard let collector = codexCollector else {
+            return
+        }
+        let generation = projectionGeneration
+        projectionPollScheduled = true
+        projectionQueue.async { [weak self, collector] in
+            let snapshotJSON = collector.poll()
+            Task { @MainActor [weak self] in
+                self?.finishHostProjectionPoll(
+                    generation: generation,
+                    snapshotJSON: snapshotJSON
+                )
+            }
+        }
+    }
+
+    private func finishHostProjectionPoll(
+        generation: UInt64,
+        snapshotJSON: String?
+    ) {
+        projectionPollScheduled = false
+        if generation == projectionGeneration,
+           hasActiveHostGrant(),
+           let snapshotJSON {
+            let code = hostBridge.sendAgentProjectionSnapshotJSON(snapshotJSON)
+            if code != 0 {
+                reportRuntimeErrorOnce(
+                    "发送真实任务投影失败：\(Self.describeError(code))"
+                )
+                codexCollector = nil
+                projectionGeneration &+= 1
+                projectionPollQueued = true
+            }
+        }
+        if projectionPollQueued {
+            projectionPollQueued = false
+            scheduleHostProjectionPoll()
+        }
+    }
+
+    private func reportProjectionTaskCountIfNeeded(_ count: Int) {
+        guard lastProjectionTaskCount != count else {
+            return
+        }
+        lastProjectionTaskCount = count
+        model.reportRuntimeInfo("已同步真实任务状态投影：\(count) 个任务。")
+    }
+
+    private func hasRevokedObserverProjectionGrant() -> Bool {
+        model.snapshot.authorizations.contains { authorization in
+            authorization.runtimeRole == .observer
+                && authorization.direction == .hostToObserver
+                && authorization.purpose == .statusProjection
+                && authorization.isRevoked
+        }
+    }
+
+    private func resetCodingModeState() {
+        codingModeTimeoutTask?.cancel()
+        codingModeTimeoutTask = nil
+        applyCodingMode(deviceID: nil, phase: .idle)
+    }
+
+    private func updateCodingModePhase(_ phase: AgentMonitorCodingModePhase) {
+        guard let deviceID = codingModeDeviceID else {
+            return
+        }
+        applyCodingMode(deviceID: deviceID, phase: phase)
+    }
+
+    private func applyCodingMode(
+        deviceID: String?,
+        phase: AgentMonitorCodingModePhase
+    ) {
+        if !phase.isBusy {
+            codingModeTimeoutTask?.cancel()
+            codingModeTimeoutTask = nil
+        }
+        guard codingModeDeviceID != deviceID || codingModePhase != phase else {
+            return
+        }
+        codingModeDeviceID = deviceID
+        codingModePhase = phase
+        onCodingModePhaseChanged?(deviceID, phase)
+    }
+
+    // MARK: - Helpers
+
+    private func reportRuntimeErrorOnce(_ message: String) {
+        if lastReportedRuntimeError == message {
+            return
+        }
+        lastReportedRuntimeError = message
+        model.reportRuntimeIssue(message)
+    }
+
+    static func describeError(_ code: Int32) -> String {
+        switch code {
+        case 0:
+            return "成功"
+        case -1:
+            return "参数无效或 runtime 为空"
+        case -2:
+            return "字符串编码无效"
+        case -3:
+            return "没有待处理的 Agent 会话/订阅请求，或内部状态不可用"
+        case -4:
+            return "参数冲突/原因码或订阅时长无效，或授权无法安装/入队"
+        case -5:
+            return "Agent 发送队列已满，请稍后重试"
+        case -6:
+            return "授权、修订、时长或角色校验失败"
+        case -7:
+            return "授权存储读取或持久化失败"
+        case -99:
+            return "核心内部错误"
+        default:
+            return code > 0 ? "核心返回正值 \(code)" : "核心返回错误码 \(code)"
+        }
+    }
+}
+
+extension AgentMonitorCodexCollector: @unchecked Sendable {}

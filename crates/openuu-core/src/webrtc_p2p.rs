@@ -56,6 +56,14 @@ const SCTP_MAX_BUFFERED_BYTES: usize = 4 * 1024 * 1024;
 /// Minimum interval between automatic internal `RequestKeyframe` recoveries per window.
 const KEYFRAME_RECOVERY_INTERVAL: Duration = Duration::from_millis(350);
 
+fn webrtc_control_can_forward(env: &pb::ControlEnvelope) -> bool {
+    !matches!(
+        env.payload,
+        Some(pb::control_envelope::Payload::Ping(_))
+            | Some(pb::control_envelope::Payload::AgentMonitor(_))
+    )
+}
+
 /// Outgoing message queued for transmission over a WebRTC DataChannel.
 #[derive(Debug, Clone)]
 enum BridgeCommand {
@@ -812,6 +820,13 @@ async fn run_host_webrtc_loop(
                                                     }
                                                 }
                                             }
+                                        } else if !webrtc_control_can_forward(&env) {
+                                            // Agent Monitor never runs over the WebRTC
+                                            // data-channel bridge and must not enter the
+                                            // viewer control queue without negotiation.
+                                            warn!(
+                                                "dropping Agent Monitor control frame on WebRTC data channel"
+                                            );
                                         } else {
                                             let _ = host_ctrl_out_tx.try_send(env);
                                         }
@@ -1120,6 +1135,43 @@ mod tests {
         let (kind, out) = final_msg.unwrap();
         assert_eq!(kind, DC_KIND_VIDEO);
         assert_eq!(out, large);
+    }
+
+    #[test]
+    fn webrtc_control_path_never_forwards_agent_monitor_frames() {
+        let agent = crate::agent_wire::wrap_agent_envelope(&pb::AgentMonitorEnvelope {
+            protocol_version: 1,
+            frame_id: "frame-1".into(),
+            sequence: 1,
+            subscription_id: "sub-1".into(),
+            frame: Some(pb::agent_monitor_envelope::Frame::Hello(
+                pb::AgentMonitorHello {
+                    device_id: "observer-1".into(),
+                    host_generation: 1,
+                    supported_sources: vec![pb::AgentSourceKind::AgentSourceCodex as i32],
+                    read_only: true,
+                },
+            )),
+        })
+        .unwrap();
+        assert!(!webrtc_control_can_forward(&agent));
+        let ping = pb::ControlEnvelope {
+            seq: 2,
+            payload: Some(pb::control_envelope::Payload::Ping(pb::Ping {
+                timestamp_us: 1,
+            })),
+        };
+        assert!(!webrtc_control_can_forward(&ping));
+        let text = pb::ControlEnvelope {
+            seq: 3,
+            payload: Some(pb::control_envelope::Payload::TextCommit(
+                pb::TextCommitEvent {
+                    window_id: 1,
+                    text: "hello".into(),
+                },
+            )),
+        };
+        assert!(webrtc_control_can_forward(&text));
     }
 
     #[tokio::test]

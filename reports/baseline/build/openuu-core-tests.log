@@ -1,0 +1,201 @@
+baseline=7826422d14865a272b969886cd465189e5b8aa1e
+branch=feat/agent-monitor-v0.6
+rustc 1.96.0 (ac68faa20 2026-05-25)
+cargo 1.96.0 (30a34c682 2026-05-25)
+command=cargo test -p openuu-core --offline --locked
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.16s
+     Running unittests src/lib.rs (target/debug/deps/openuu_core-7ac24633c8d37935)
+
+running 182 tests
+test ffi::tests::cold_reconnect_only_shortens_a_recent_matching_relay_dial ... ok
+test discovery::tests::prioritize_lan_addresses_puts_same_subnet_first ... ok
+test ffi::tests::ffi_direct_interface_permission_participates_in_endpoint_reuse ... ok
+test discovery::tests::non_lan_mdns_interface_filter_excludes_tunnels_and_apple_virtual_links ... ok
+test ffi::tests::ffi_cross_subnet_private_quic_candidates_are_strictly_opt_in_and_cert_pinned ... ok
+test ffi::tests::ffi_app_dirs_and_runtime_create_with_dir ... ok
+test ffi::tests::ffi_background_idle_suspends_unused_discovery_and_prewarm_while_preserving_active_host ... ok
+test ffi::tests::ffi_shared_iroh_expires_only_idle_client_stun_candidates ... ok
+test ffi::tests::ffi_concurrent_multi_host_control ... ok
+test ffi::tests::ffi_shared_iroh_mapping_never_advertises_a_random_port_as_forwarded ... ok
+test ffi::tests::ffi_shared_iroh_mapping_reuses_active_endpoint_and_retries_failed_idle_probe ... ok
+test ffi::tests::ffi_shared_iroh_mapping_rotates_fixed_hint_without_inventing_measurements ... ok
+test ffi::tests::ffi_shared_iroh_retries_relay_only_disconnect_on_next_idle_dial ... ok
+test ffi::tests::ffi_shared_iroh_split_exit_replaces_only_the_hint_until_a_network_change ... ok
+test ffi::tests::ffi_connect_emits_step_progress_and_supports_cancel ... ok
+test ffi::tests::ffi_mobile_viewport_phased_scroll_and_app_library_roundtrip ... ok
+test ffi::tests::ffi_mouse_event_loopback ... ok
+test ffi::tests::ffi_ticket_does_not_override_an_inconclusive_stun_measurement ... ok
+test ffi::tests::lan_only_mode_skips_wan_blocks_public_dial_and_skips_update_check ... ok
+test ffi::tests::plugin_tsnet_quic_ffi ... ignored, requires scripts/test-tailscale-plugin.sh
+test ffi::tests::refreshed_route_rejects_wrong_peer_and_unusable_or_unchanged_addresses ... ok
+test ffi::tests::relay_bootstrap_changes_only_the_mixed_dial_seed ... ok
+test ffi::tests::relay_budget_is_a_flat_local_callback_and_zero_clears_it ... ok
+test ffi::tests::replaced_session_can_no_longer_dispatch_buffered_callbacks ... ok
+test ffi::tests::saved_route_lookup_requires_an_existing_retry_and_matching_passwordless_peer ... ok
+test ffi::tests::ffi_link_diagnostics_live_and_non_evicting_standalone ... ok
+test identity::tests::corrupt_or_zero_byte_identity_self_heals_and_persists_atomically ... ok
+test identity::tests::physical_route_permission_is_opt_in_and_failed_saves_roll_back ... ok
+test protocol::tests::legacy_relay_feedback_and_new_echoes_are_wire_compatible ... ok
+test protocol::tests::roundtrip_audio_frame ... ok
+test protocol::tests::roundtrip_control_envelope ... ok
+test protocol::tests::roundtrip_video_frame ... ok
+test tailscale::mobile::tests::matches_plugin_before_system_client ... ok
+test tailscale::mobile::tests::rejects_untrusted_or_ambiguous_dns ... ok
+test tailscale::tests::lookup_must_match_the_requested_code_and_certified_host ... ok
+test tailscale::tests::matches_system_plugin_and_confirmed_binding_without_guessing ... ok
+test tailscale::tests::selects_only_known_unique_peers ... ok
+test tailscale::tests::trusted_code_without_ticket_stays_local_and_rejects_duplicates ... ok
+test transport::delivery::tests::ignores_capture_idle_time_tiny_frames_and_outliers ... ok
+test transport::flight::tests::forward_growth_is_independent_of_handset_clock_and_ack_delay ... ok
+test transport::relay_rate::tests::a_1440p_keyframe_may_exceed_the_entry_rtt_but_cannot_mask_a_queue ... ok
+test transport::relay_rate::tests::a_cold_keyframe_can_outlast_one_sparse_ack_gap_but_not_a_disconnect ... ok
+test transport::relay_rate::tests::a_drained_video_burst_can_retest_before_the_narrow_timeout ... ok
+test transport::relay_rate::tests::a_failed_probe_can_leave_emergency_after_fresh_delivery_evidence ... ok
+test transport::relay_rate::tests::a_force_closed_receiver_never_triggers_a_blind_upgrade ... ok
+test transport::relay_rate::tests::a_late_rtt_sample_cannot_charge_the_same_interruption_twice ... ok
+test transport::relay_rate::tests::a_low_estimate_outlives_an_emergency_until_new_evidence_arrives ... ok
+test transport::relay_rate::tests::a_quiet_720p_replacement_can_recover_original_after_a_stall ... ok
+test transport::relay_rate::tests::a_recovering_packet_train_does_not_resize_a_clear_relay ... ok
+test transport::relay_rate::tests::a_very_long_return_trip_blocks_only_the_extra_headroom ... ok
+test transport::relay_rate::tests::confirms_recovery_but_cuts_immediately_when_delivery_falls ... ok
+test transport::relay_rate::tests::delayed_ack_batch_and_keyframes_alone_cannot_prove_detail ... ok
+test transport::relay_rate::tests::delivery_backlog_overrides_cooldown_and_stale_reports ... ok
+test transport::relay_rate::tests::direct_probe_uses_video_demand_and_expires_on_silence ... ok
+test transport::relay_rate::tests::direct_resumes_after_a_failed_probe_only_with_fresh_progress ... ok
+test transport::relay_rate::tests::direct_retry_keeps_detail_only_once_then_cuts_on_repeated_stall ... ok
+test transport::relay_rate::tests::drained_fast_route_reaches_measurable_frames_without_a_new_idr ... ok
+test transport::relay_rate::tests::expired_weak_sample_still_delays_an_unmeasured_upgrade ... ok
+test transport::relay_rate::tests::failed_direct_resize_requires_demand_before_another_hd_probe ... ok
+test transport::relay_rate::tests::first_idr_grace_is_bounded_and_does_not_hide_real_pressure ... ok
+test transport::relay_rate::tests::five_megabit_reports_do_not_trigger_repeated_1080p_probes ... ok
+test transport::relay_rate::tests::gradual_queue_growth_and_new_stable_high_rtt_are_distinct ... ok
+test transport::relay_rate::tests::high_bitrate_retry_falls_back_to_720p_then_yields_to_a_second_stall ... ok
+test transport::relay_rate::tests::high_stable_rtt_does_not_limit_direct_and_recovery_releases_the_cap ... ok
+test transport::relay_rate::tests::idle_delta_frames_and_a_single_large_burst_do_not_probe ... ok
+test transport::relay_rate::tests::late_batched_echoes_do_not_repeat_a_cut_or_trigger_a_growth_probe ... ok
+test transport::relay_rate::tests::locked_original_probes_at_one_fps_only_with_continuous_delta_echoes ... ok
+test transport::relay_rate::tests::locked_relay_budget_uses_1440p_only_on_a_single_responsive_video_stream ... ok
+test transport::relay_rate::tests::locked_video_uses_confirmed_room_at_five_megabits ... ok
+test transport::relay_rate::tests::manual_relay_uses_forward_progress_but_still_cuts_a_real_queue ... ok
+test transport::relay_rate::tests::moderate_drop_does_not_turn_the_replacement_idr_into_a_stall ... ok
+test transport::relay_rate::tests::multi_second_echoes_do_not_prove_a_relay_has_recovered ... ok
+test transport::relay_rate::tests::no_feedback_uses_demand_and_real_congestion_not_capture_idle_time ... ok
+test transport::relay_rate::tests::only_one_recent_clean_original_stall_can_keep_540p ... ok
+test transport::relay_rate::tests::original_direct_cold_start_and_sparse_recovery_need_matched_deltas ... ok
+test transport::relay_rate::tests::original_direct_replaces_cold_idr_once_without_repeated_resizes ... ok
+test transport::relay_rate::tests::original_ignores_sparse_estimates_but_yields_to_a_forward_queue ... ok
+test transport::relay_rate::tests::original_quality_recovers_a_compressible_desktop_despite_jitter ... ok
+test identity::tests::require_pin_always_and_revoke_all_inbound_trust_persist_cleanly ... ok
+test transport::relay_rate::tests::original_resize_uses_the_submitted_keyframe_and_respects_a_real_stall ... ok
+test transport::relay_rate::tests::original_respects_multi_window_sharing_and_restarts_after_a_path_change ... ok
+test transport::relay_rate::tests::periodic_keyframe_does_not_persistently_lower_the_budget ... ok
+test transport::relay_rate::tests::original_ramps_from_first_frame_even_without_packet_trains ... ok
+test transport::relay_rate::tests::quiet_relay_recovers_only_with_continuous_forward_progress ... ok
+test transport::relay_rate::tests::relay_latency_alone_does_not_reduce_the_starting_budget ... ok
+test transport::relay_rate::tests::resizing_after_a_probe_allows_the_first_idr_to_drain ... ok
+test transport::relay_rate::tests::quiet_direct_desktop_recovers_detail_after_a_stalled_first_idr ... ok
+test transport::relay_rate::tests::rising_echo_delay_or_a_single_ack_batch_is_not_steady_delivery ... ok
+test transport::relay_rate::tests::small_clean_trains_do_not_pin_a_video_probe_to_the_lowest_rates ... ok
+test transport::relay_rate::tests::short_trains_on_a_flat_long_route_can_still_probe ... ok
+test transport::relay_rate::tests::small_compressible_frames_can_finish_a_bitrate_only_probe ... ok
+test transport::relay_rate::tests::sparse_detail_requires_continuous_timed_deltas ... ok
+test transport::relay_rate::tests::sparse_frames_can_recover_without_feedback_at_six_fps ... ok
+test transport::relay_rate::tests::unconfirmed_or_automatic_video_keeps_the_common_ceiling ... ok
+test transport::relay_rate::tests::sustained_frame_echoes_use_headroom_between_measured_tiers ... ok
+test transport::relay_rate::tests::weak_link_probes_do_not_restart_a_640_pixel_encoder_repeatedly ... ok
+test transport::relay_rate::tests::uneven_video_on_a_jittery_relay_recovers_without_packet_trains ... ok
+test transport::relay_rate::tests::windows_share_capacity_and_direct_paths_reset_history ... ok
+test transport::tests::bandwidth_probe_keeps_sub_millisecond_measurements ... ok
+test transport::tests::loopback_quic_handshake_control_and_video ... ok
+test transport::tests::loopback_iroh_p2p_and_passwordless_trusted_reconnect ... ok
+test ffi::tests::ffi_null_icon_app_list_and_window_topology_roundtrip ... ok
+test transport::tests::no_trust_hello_blocks_passwordless_bypass_even_when_previously_trusted ... ok
+test transport::tests::plugin_tsnet_quic ... ignored, requires two helper processes from scripts/test-tailscale-plugin.sh
+test transport::tests::outbound_only_trust_cannot_bypass_host_pin ... ok
+test transport::tests::two_phase_race_loser_drop_never_triggers_host_session ... ok
+test ffi::tests::ffi_replaced_host_session_does_not_emit_false_client_disconnected ... ok
+test transport::video_queue::tests::a_fast_echo_does_not_force_the_next_relay_burst_to_recover_early ... ok
+test transport::video_queue::tests::a_first_cellular_ack_burst_can_finish_a_500_kbps_probe ... ok
+test transport::video_queue::tests::a_large_idr_on_a_narrow_route_can_drain_without_a_second_idr ... ok
+test transport::video_queue::tests::a_large_video_flight_requires_both_clear_forward_timing_and_bitrate_room ... ok
+test transport::video_queue::tests::a_second_loss_during_cooldown_is_deferred_and_a_new_idr_cancels_it ... ok
+test transport::video_queue::tests::backpressure_is_bounded_and_waiters_wake_on_receiver_close ... ok
+test transport::video_queue::tests::cold_direct_idr_can_span_several_round_trips_but_not_block_indefinitely ... ok
+test transport::video_queue::tests::direct_cold_pair_needs_wire_progress_and_a_bounded_backlog ... ok
+test transport::video_queue::tests::direct_ignores_late_relay_feedback_and_matches_its_own_frames ... ok
+test transport::video_queue::tests::direct_progress_handles_bursts_and_resets_the_path_counter ... ok
+test transport::video_queue::tests::direct_stalled_first_gop_recovers_without_any_echo ... ok
+test transport::video_queue::tests::direct_upgrade_forgets_relay_backlog_and_does_not_require_an_echo ... ok
+test transport::video_queue::tests::expired_relay_peak_keeps_the_last_measurement_for_a_bounded_burst ... ok
+test transport::video_queue::tests::high_rtt_slow_start_does_not_consume_the_next_bursts_deadline ... ok
+test transport::video_queue::tests::locked_original_preserves_probing_until_the_user_switches_modes ... ok
+test transport::video_queue::tests::only_small_direct_deltas_can_follow_a_slow_refresh ... ok
+test transport::video_queue::tests::only_stale_wan_pframes_trigger_early_rejection ... ok
+test transport::tests::require_pin_always_blocks_trusted_passwordless_reconnect ... ok
+test transport::video_queue::tests::path_switch_releases_a_waiting_window_in_order_without_a_new_frame ... ok
+test transport::video_queue::tests::pressure_requires_sustained_inflation_and_resets_on_direct_or_idle ... ok
+test transport::video_queue::tests::recovery_supersedes_only_its_window_and_never_overtakes_its_idr ... ok
+test transport::video_queue::tests::relay_delivery_is_opt_in_and_pts_is_an_opaque_window_token ... ok
+test transport::video_queue::tests::relay_keeps_quality_across_path_switches_but_not_old_reports ... ok
+test transport::video_queue::tests::small_cellular_bursts_and_idle_restart_do_not_break_the_chain ... ok
+test transport::video_queue::tests::small_relay_probe_survives_a_return_pause_but_still_expires ... ok
+test transport::video_queue::tests::original_relay_can_reset_a_cold_chain_before_the_first_echo ... ok
+test transport::video_queue::tests::timed_original_idr_only_gets_extra_time_for_small_deltas ... ok
+test transport::video_queue::tests::timed_relay_allows_a_full_bdp_but_stops_after_feedback_disappears ... ok
+test transport::video_queue::tests::write_failure_discards_dependent_frames_and_recovers_without_more_capture ... ok
+test updater::tests::semver_comparison_and_asset_matching ... ok
+test wan::interface::tests::only_pinned_ipv4_excludes_virtual_addresses ... ok
+test wan::retry::tests::retries_back_off_but_never_stop_on_a_persistent_relay ... ok
+test transport::tests::wrong_pin_delivers_unified_auth_error_without_connection_lost ... ok
+test wan::stun::tests::aliases_are_one_observation_and_do_not_hold_up_the_socket ... ok
+test wan::stun::tests::desktop_adapter_handoff ... ignored, requires an active physical IPv4 adapter, talks only to the same computer
+test wan::stun::tests::fallback_accepts_only_public_records_for_the_expected_stun_name ... ok
+test wan::stun::tests::fastest_valid_reply_wins_but_port_prediction_uses_send_order ... ok
+test wan::stun::tests::local_probe_handoff_requires_the_same_address_and_port ... ok
+test wan::stun::tests::only_conflicting_replies_extend_the_window_within_the_hard_limit ... ok
+test wan::stun::tests::physical_stun_rejects_proxy_destinations_and_respects_isolated_mode ... ok
+test wan::stun::tests::public_stun_health ... ignored, sends UDP Binding requests to the configured public STUN services
+test wan::stun::tests::split_exit_prefers_an_exact_pair_but_port_changes_keep_send_order ... ok
+test wan::stun::tests::stun_build_mode_is_explicit_and_shared ... ok
+test transport::video_queue::tests::stalled_relay_needs_a_fresh_idr_without_blocking_other_windows ... ok
+test ffi::tests::ffi_same_subnet_lan_fast_path_without_mdns ... ok
+test wan::tests::cloudflare_tunnel_relay_disables_doomed_qad_while_direct_vps_keeps_qad ... ok
+test wan::tests::cross_subnet_private_quic_candidates_filters_same_subnet_and_non_rfc1918 ... ok
+test wan::tests::incomplete_stun_samples_do_not_determine_nat_type ... ok
+test wan::tests::iroh_external_addr_injection_surfaces_public_ipv4_in_ticket_without_qad ... ok
+test wan::tests::isolated_relays_do_not_trigger_public_probes ... ok
+test wan::tests::lan_only_allowed_ip_includes_lan_and_mesh_vpn_and_rejects_public ... ok
+test wan::tests::overlay_addresses_stay_out_of_public_tickets ... ok
+test wan::tests::physical_lan_verifier_rejects_vpn_cgnat_fakeip_and_wan ... ok
+test wan::tests::pin_rate_limiter_locks_after_five_failures ... ok
+test wan::stun::tests::a_single_provider_retries_one_lost_request_without_inventing_a_second_mapping ... ok
+test wan::stun::tests::valid_binding_finishes_while_another_dns_lookup_is_stalled ... ok
+test wan::tests::public_quic_keeps_both_families_and_preserves_iroh_mapping_ports ... ok
+test wan::tests::stun_rfc5389_xor_mapped_ipv4_and_ipv6_parsing ... ok
+test wan::tests::ticket_candidate_analysis_distinguishes_cone_symmetric_and_ipv6 ... ok
+test wan::tests::ticket_filters_fake_ip_and_preserves_active_home_relay ... ok
+test wan::tests::ticket_roundtrip_and_ipv6_priority ... ok
+test webrtc_p2p::tests::chunk_and_reassemble_small_and_large_frames ... ok
+test webrtc_p2p::tests::local_stun_requires_the_right_source_socket_and_transaction ... ok
+test wan::tests::probe_route_requires_a_usable_mapping_and_keeps_only_its_port ... ok
+test webrtc_p2p::tests::pframe_shed_triggers_host_keyframe_recovery_and_clears_on_idr ... ok
+test webrtc_p2p::tests::trickle_requires_peer_opt_in_and_targets_the_data_channel ... ok
+test wan::stun::tests::trickle_ice_allows_a_slower_provider_to_return ... ok
+test transport::tests::peer_session_transparent_webrtc_upgrade_and_fallback ... ok
+test wan::tests::probe_route_timeout_releases_socket_before_system_fallback ... ok
+test webrtc_p2p::tests::loopback_str0m_webrtc_datachannel_control_and_chunked_video ... ok
+test ffi::tests::ffi_shared_iroh_endpoint_across_host_probe_and_client_runtimes ... ok
+test ffi::tests::ffi_shared_iroh_host_accepts_wan_after_sibling_probe_and_client_activity ... ok
+test ffi::tests::ffi_smart_connect_multipath_race_keeps_single_stable_session ... ok
+test ffi::tests::ffi_stalled_pre_hello_peer_does_not_block_host_accept_loop ... ok
+test ffi::tests::ffi_stream_quality_hevc_unsupported_roundtrip ... ok
+
+test result: ok. 178 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 4.63s
+
+   Doc-tests openuu_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

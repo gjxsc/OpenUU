@@ -161,6 +161,16 @@ enum MenuBarHostVisualState: Equatable {
     }
 }
 
+enum MenuBarStatusClickKind: Equatable {
+    case primary
+    case secondary
+}
+
+enum MenuBarStatusClickRoute: Equatable {
+    case agentPanel
+    case originalMenu
+}
+
 @MainActor
 final class MenuBarAndDockCoordinator: NSObject, NSMenuDelegate {
     static let shared = MenuBarAndDockCoordinator()
@@ -173,11 +183,50 @@ final class MenuBarAndDockCoordinator: NSObject, NSMenuDelegate {
     private var lastVisualState: MenuBarHostVisualState?
     private var lastHasOpenUserWindows: Bool?
     private var cachedSilhouetteMask: NSImage?
+    private var agentMonitorEntryEnabled = false
+    private var agentLeftClickOpensMenu = false
+    private var agentActionableCount = 0
+    private var lastRenderedActionableCount = 0
+    private var isPresentingOriginalStatusMenu = false
+    private static let agentMonitorAccessibilityHelp = "左键打开 Agent 监控面板，右键打开原菜单"
+
+    /// Optional Agent Monitor entry hooks. All are nil by default so upstream
+    /// behavior remains unchanged when monitoring is disabled.
+    var onToggleAgentPanel: ((NSStatusBarButton?) -> Void)?
+    var onBeforeStatusMenuPresentation: (() -> Void)?
+    var onShowAgentPanelFromMenu: ((NSStatusBarButton?) -> Void)?
+    var onSetAgentLeftClickOpensMenu: ((Bool) -> Void)?
+    var onStatusItemRemoved: (() -> Void)?
 
     private override init() {
         super.init()
         statusMenu.delegate = self
         statusMenu.autoenablesItems = false
+    }
+
+    static func statusClickKind(isSecondaryEvent: Bool) -> MenuBarStatusClickKind {
+        isSecondaryEvent ? .secondary : .primary
+    }
+
+    static func resolveStatusItemClick(
+        monitoringEnabled: Bool,
+        leftClickOpensMenu: Bool,
+        clickKind: MenuBarStatusClickKind
+    ) -> MenuBarStatusClickRoute {
+        guard monitoringEnabled else {
+            return .originalMenu
+        }
+        if clickKind == .secondary || leftClickOpensMenu {
+            return .originalMenu
+        }
+        return .agentPanel
+    }
+
+    static func statusBadgeText(for actionableCount: Int) -> String? {
+        guard actionableCount > 0 else {
+            return nil
+        }
+        return actionableCount > 99 ? "99+" : "\(actionableCount)"
     }
 
     func configure(state: AppState) {
@@ -279,6 +328,8 @@ final class MenuBarAndDockCoordinator: NSObject, NSMenuDelegate {
         }
         statusItem = item
         lastVisualState = nil
+        lastRenderedActionableCount = 0
+        applyAgentMonitorEntryMode(to: item)
         OpenUULogger.shared.info("MENUBAR", "Status bar item installed")
     }
 
@@ -287,7 +338,62 @@ final class MenuBarAndDockCoordinator: NSObject, NSMenuDelegate {
         NSStatusBar.system.removeStatusItem(item)
         statusItem = nil
         lastVisualState = nil
+        lastRenderedActionableCount = 0
+        onStatusItemRemoved?()
         OpenUULogger.shared.info("MENUBAR", "Status bar item removed")
+    }
+
+    /// Configures only the click routing and actionable badge for the unique
+    /// upstream status item. Disabled state restores the original menu and item.
+    func updateAgentMonitorEntry(
+        enabled: Bool,
+        leftClickOpensMenu: Bool,
+        actionableCount: Int
+    ) {
+        let sanitizedCount = enabled ? max(0, actionableCount) : 0
+        let modeChanged = agentMonitorEntryEnabled != enabled
+            || agentLeftClickOpensMenu != leftClickOpensMenu
+        let countChanged = agentActionableCount != sanitizedCount
+        guard modeChanged || countChanged else { return }
+
+        agentMonitorEntryEnabled = enabled
+        agentLeftClickOpensMenu = leftClickOpensMenu
+        agentActionableCount = sanitizedCount
+        if let statusItem {
+            applyAgentMonitorEntryMode(to: statusItem)
+        }
+        refreshStatusItemAppearance(force: true)
+    }
+
+    /// Live screen rectangle of the unique status button for anchoring and
+    /// re-anchoring the Agent Monitor panel after display configuration changes.
+    func currentStatusButtonRectOnScreen() -> CGRect? {
+        guard let button = statusItem?.button, let window = button.window else {
+            return nil
+        }
+        let rectInWindow = button.convert(button.bounds, to: nil)
+        return window.convertToScreen(rectInWindow)
+    }
+
+    private func applyAgentMonitorEntryMode(to item: NSStatusItem) {
+        guard let button = item.button else { return }
+        if agentMonitorEntryEnabled {
+            item.menu = nil
+            button.target = self
+            button.action = #selector(handleStatusItemButtonAction(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.setAccessibilityHelp(Self.agentMonitorAccessibilityHelp)
+        } else {
+            if button.action == #selector(handleStatusItemButtonAction(_:)) {
+                button.target = nil
+                button.action = nil
+                button.sendAction(on: [.leftMouseUp])
+            }
+            item.menu = statusMenu
+            if button.accessibilityHelp() == Self.agentMonitorAccessibilityHelp {
+                button.setAccessibilityHelp(nil)
+            }
+        }
     }
 
     private func refreshStatusItemAppearance(force: Bool = false) {
@@ -296,15 +402,24 @@ final class MenuBarAndDockCoordinator: NSObject, NSMenuDelegate {
             isHostRunning: state.isHostRunning,
             hasActiveHostClient: state.hasActiveHostClient
         )
-        let tip = statusTooltip(for: visual, state: state)
+        let actionableCount = agentMonitorEntryEnabled ? max(0, agentActionableCount) : 0
+        var tip = statusTooltip(for: visual, state: state)
+        if actionableCount > 0 {
+            tip += " · \(actionableCount) 项待处理"
+        }
         if button.toolTip != tip {
             button.toolTip = tip
             button.setAccessibilityLabel(tip)
         }
 
-        if force || lastVisualState != visual {
+        if force || lastVisualState != visual || lastRenderedActionableCount != actionableCount {
             lastVisualState = visual
-            button.image = makeStatusBarImage(for: visual)
+            lastRenderedActionableCount = actionableCount
+            if actionableCount > 0 {
+                button.image = makeStatusBarImage(for: visual, actionableCount: actionableCount)
+            } else {
+                button.image = makeStatusBarImage(for: visual)
+            }
         }
     }
 
@@ -402,6 +517,51 @@ final class MenuBarAndDockCoordinator: NSObject, NSMenuDelegate {
         return img
     }
 
+    private func makeStatusBarImage(
+        for visual: MenuBarHostVisualState,
+        actionableCount: Int
+    ) -> NSImage {
+        guard let badgeText = Self.statusBadgeText(for: actionableCount) else {
+            return makeStatusBarImage(for: visual)
+        }
+        let baseImage = makeStatusBarImage(for: visual)
+        let isWide = badgeText.count > 1
+        let size = NSSize(width: 18, height: 18)
+        let image = NSImage(size: size, flipped: false) { rect in
+            baseImage.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0)
+
+            let badgeRect = isWide
+                ? NSRect(x: 5.8, y: 8.8, width: 12.0, height: 8.4)
+                : NSRect(x: 9.2, y: 8.8, width: 8.6, height: 8.6)
+            let path = NSBezierPath(
+                roundedRect: badgeRect,
+                xRadius: badgeRect.height / 2,
+                yRadius: badgeRect.height / 2
+            )
+            NSColor.systemRed.setFill()
+            path.fill()
+            NSColor.white.withAlphaComponent(0.96).setStroke()
+            path.lineWidth = 0.9
+            path.stroke()
+
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: isWide ? 6.3 : 7.6, weight: .bold),
+                .foregroundColor: NSColor.white,
+            ]
+            let attributed = NSAttributedString(string: badgeText, attributes: attributes)
+            let textSize = attributed.size()
+            attributed.draw(
+                at: NSPoint(
+                    x: badgeRect.midX - textSize.width / 2,
+                    y: badgeRect.midY - textSize.height / 2 + 0.2
+                )
+            )
+            return true
+        }
+        image.isTemplate = false
+        return image
+    }
+
     // MARK: - NSMenuDelegate
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -491,6 +651,31 @@ final class MenuBarAndDockCoordinator: NSObject, NSMenuDelegate {
         quitItem.keyEquivalentModifierMask = [.command]
         quitItem.target = self
         menu.addItem(quitItem)
+
+        // Incremental Agent quick items only when monitoring is enabled. Upstream
+        // commands above remain in their original order, state, and key equivalents.
+        if agentMonitorEntryEnabled {
+            menu.addItem(.separator())
+
+            let openAgentItem = NSMenuItem(
+                title: "Agent 监控面板",
+                action: #selector(handleOpenAgentPanelFromMenu),
+                keyEquivalent: ""
+            )
+            openAgentItem.target = self
+            openAgentItem.isEnabled = true
+            menu.addItem(openAgentItem)
+
+            let leftClickItem = NSMenuItem(
+                title: "左键打开原菜单",
+                action: #selector(handleToggleLeftClickOpensMenu),
+                keyEquivalent: ""
+            )
+            leftClickItem.target = self
+            leftClickItem.isEnabled = true
+            leftClickItem.state = agentLeftClickOpensMenu ? .on : .off
+            menu.addItem(leftClickItem)
+        }
     }
 
     private static func makeMenuDotImage(color: NSColor) -> NSImage {
@@ -535,6 +720,61 @@ final class MenuBarAndDockCoordinator: NSObject, NSMenuDelegate {
     @objc private func handleQuit() {
         state?.prepareForImmediateExit()
         NSApp.terminate(nil)
+    }
+
+    // MARK: - Agent Monitor Entry Actions
+
+    @objc private func handleStatusItemButtonAction(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        let kind = Self.statusClickKind(isSecondaryEvent: Self.isSecondaryStatusClick(event))
+        let route = Self.resolveStatusItemClick(
+            monitoringEnabled: agentMonitorEntryEnabled,
+            leftClickOpensMenu: agentLeftClickOpensMenu,
+            clickKind: kind
+        )
+        switch route {
+        case .agentPanel:
+            onToggleAgentPanel?(sender)
+        case .originalMenu:
+            onBeforeStatusMenuPresentation?()
+            presentOriginalStatusMenu()
+        }
+    }
+
+    static func isSecondaryStatusClick(_ event: NSEvent?) -> Bool {
+        guard let event else { return false }
+        if event.type == .rightMouseUp || event.type == .rightMouseDown {
+            return true
+        }
+        if event.type == .leftMouseUp || event.type == .leftMouseDown {
+            return event.modifierFlags.contains(.control)
+        }
+        return false
+    }
+
+    private func presentOriginalStatusMenu() {
+        guard let item = statusItem, !isPresentingOriginalStatusMenu else { return }
+        isPresentingOriginalStatusMenu = true
+        defer { isPresentingOriginalStatusMenu = false }
+        let previousMenu = item.menu
+        item.menu = statusMenu
+        item.button?.performClick(nil)
+        item.menu = previousMenu
+        if previousMenu == nil && agentMonitorEntryEnabled {
+            applyAgentMonitorEntryMode(to: item)
+        }
+    }
+
+    @objc private func handleOpenAgentPanelFromMenu() {
+        onShowAgentPanelFromMenu?(statusItem?.button)
+    }
+
+    @objc private func handleToggleLeftClickOpensMenu() {
+        let nextValue = !agentLeftClickOpensMenu
+        agentLeftClickOpensMenu = nextValue
+        if let onSetAgentLeftClickOpensMenu {
+            onSetAgentLeftClickOpensMenu(nextValue)
+        }
     }
 
     // MARK: - Window Visibility Tracking

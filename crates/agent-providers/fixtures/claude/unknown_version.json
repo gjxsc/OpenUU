@@ -1,0 +1,17 @@
+{
+  "version": "9.0.0",
+  "supported": false,
+  "observedAtMs": 1700000205000,
+  "runtime": "macos",
+  "agentsResponse": {
+    "agents": [
+      {
+        "sessionId": "claude-unknown-version-1",
+        "state": "working",
+        "activeTurnId": "turn-claude-unknown-version-1",
+        "safeAlias": "unknown version task",
+        "prompt": "SECRET_CLAUDE_VERSION_PROMPT"
+      }
+    ]
+  }
+}

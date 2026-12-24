@@ -1,0 +1,12 @@
+    Blocking waiting for file lock on build directory
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 8.16s
+     Running unittests src/lib.rs (target/debug/deps/openuu_core-7ac24633c8d37935)
+
+running 4 tests
+test protocol::tests::legacy_relay_feedback_and_new_echoes_are_wire_compatible ... ok
+test protocol::tests::roundtrip_video_frame ... ok
+test protocol::tests::roundtrip_control_envelope ... ok
+test protocol::tests::roundtrip_audio_frame ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 185 filtered out; finished in 0.00s
+

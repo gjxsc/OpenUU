@@ -14,6 +14,23 @@ typedef struct OpenUURuntime OpenUURuntime;
 /// Callback invoked when a control message arrives (serialized as UTF-8 JSON for easy Swift Codable decoding).
 typedef void (*OpenUUControlCallback)(void *user_ctx, const char *event_json);
 
+/// Callback invoked with an Agent Monitor frame envelope as UTF-8 JSON:
+/// {"protocol_version":1,"frame_id":"...","sequence":1,"subscription_id":"...",
+///  "frame_tag":10,"frame_protobuf_b64":"..."}.
+/// `frame_tag` matches the protobuf `AgentMonitorEnvelope.frame` oneof tags 10..20.
+/// `frame_json` is only valid during the callback; copy it immediately if needed.
+/// Callbacks may run on Tokio worker threads, not the thread that called the FFI.
+/// For observer sessions, `user_ctx` must stay valid until `openuu_runtime_destroy`
+/// returns; destroy waits for Agent callbacks already in flight before returning.
+/// For host callbacks, it must stay valid until
+/// `openuu_agent_configure_host(rt, false, NULL, NULL)` returns (or runtime destroy).
+/// Callbacks must not block waiting on the thread that is calling
+/// `openuu_agent_disconnect`, `openuu_agent_configure_host`,
+/// `openuu_agent_connect_client`, or `openuu_runtime_destroy`, because those
+/// calls may wait for in-flight callbacks to drain. Do not call
+/// `openuu_runtime_destroy` from inside a callback.
+typedef void (*OpenUUAgentFrameCallback)(void *user_ctx, const char *frame_json);
+
 /// Callback invoked when a hardware-encoded video frame arrives.
 /// Pointer `data` is only valid during the callback; copy or wrap immediately.
 typedef void (*OpenUUVideoCallback)(
@@ -161,6 +178,233 @@ int32_t openuu_probe_devices_online(
 
 /// Disconnect current active session (Host client or Client connection).
 void openuu_disconnect(OpenUURuntime *rt);
+
+/// Enable or disable the opt-in Agent Monitor handshake capability on this Host
+/// runtime and register the frame callback for Agent-only client connections.
+/// This does not change the original viewer/remote-control session or defaults.
+/// Enabling with a new callback drains the previous host callback first.
+/// Disabling also closes any active Agent Monitor observer session and, after
+/// returning, will not invoke the previous host frame callback again (unless
+/// disable was called re-entrantly from inside that callback).
+int32_t openuu_agent_configure_host(
+    OpenUURuntime *rt,
+    bool enabled,
+    OpenUUAgentFrameCallback on_frame,
+    void *user_ctx
+);
+
+/// Connect a separate Agent Monitor logical session using the existing OpenUU
+/// target resolution and path selection. This never replaces or occupies the
+/// original viewer `active_session`. `supported_sources_mask` bits:
+/// 1=Codex, 2=Orca, 4=Claude, 8=Antigravity.
+/// `on_frame`/`user_ctx` belong to this Agent session only; `user_ctx` must
+/// remain valid until `openuu_runtime_destroy` returns. The same lifetime
+/// applies to `on_status` and its `user_ctx` for this Agent connection.
+int32_t openuu_agent_connect_client(
+    OpenUURuntime *rt,
+    const char *target,
+    uint16_t default_port,
+    const char *pin,
+    const char *subscription_id,
+    uint32_t host_generation,
+    uint32_t supported_sources_mask,
+    OpenUUAgentFrameCallback on_frame,
+    OpenUUStatusCallback on_status,
+    void *user_ctx
+);
+
+/// Answer the pending Agent Monitor Hello on this Host runtime with a
+/// HelloAck queued on the Session's single ordered Agent writer.
+/// `supported_sources_mask` bits: 1=Codex, 2=Orca, 4=Claude, 8=Antigravity.
+/// `reason_code` is required when `accepted` is false (NULL/empty defaults to
+/// `user_denied`); it is ignored when accepting.
+/// On acceptance, persisted local revocation records are queued after the
+/// accepted HelloAck. If HelloAck was already queued but revocation replay
+/// failed, retrying the same accepted answer retries replay without sending a
+/// second HelloAck. Retrying with the same `accepted` boolean but a different
+/// reason code or supported-sources set is a conflict, not an idempotent retry.
+/// Returns 0 on success or when the identical answer was already sent, -1 for
+/// a null runtime, -2 for invalid UTF-8 reason_code, -3 when no Agent Host
+/// session or outbox is attached, -4 for an invalid reason_code or a
+/// conflicting answer after a previous HelloAck, -5 when the bounded Agent
+/// outbox is full, -6 when this is not an open Host session or no Hello has
+/// been received. A non-zero replay error (-3/-5/-7) can be returned after the
+/// accepted HelloAck was queued; retry the identical call to retry replay.
+int32_t openuu_agent_accept_hello(
+    OpenUURuntime *rt,
+    bool accepted,
+    uint32_t supported_sources_mask,
+    const char *reason_code
+);
+
+/// Queue a SubscriptionRequest on an authenticated Observer Agent session.
+/// Rust derives `expected_revision` from persisted grants for the current
+/// Host/Observer pair, fills scopes (`status.read` plus the source scopes from
+/// `supported_sources_mask`), generates the nonce, and enforces a 1..=24h TTL.
+/// Returns 0 on success, -1 for a null runtime, -3 when no Observer Agent
+/// session is attached, -4 for an invalid TTL, -5 when the bounded Agent
+/// outbox is full, -6 when the session is not an open authenticated Observer
+/// session, the existing grant is revoked, or its host generation is stale,
+/// or -7 for grant store errors.
+int32_t openuu_agent_request_subscription(
+    OpenUURuntime *rt,
+    uint32_t supported_sources_mask,
+    uint64_t ttl_ms
+);
+
+/// Returns a redacted JSON description of the Host's pending subscription
+/// request: `{ "pending": bool, "subject_device_id": string,
+/// "supported_sources_mask": number, "scopes": [string], "expected_revision":
+/// number, "expires_at_ms": number|null, "direction": string, "purpose":
+/// string, "coding_mode": bool }`. `coding_mode` is true only when the pending
+/// request belongs to a Host Agent logical session whose bound subscription id
+/// starts with `coding-mode:`; it is never a substitute for grant validation.
+/// The request nonce is never included. Caller must free the
+/// result with `openuu_free_string`. Returns NULL for a null runtime.
+char *openuu_agent_pending_subscription_json(OpenUURuntime *rt);
+
+/// Approve the pending authenticated Observer subscription request on this
+/// Host runtime. The grant is validated, persisted in the runtime's
+/// `agent-monitor.sqlite3`, installed in the Agent-only logical session, and
+/// sent as an accepted SubscriptionGrant in queue order.
+/// Returns 0 on success, -1 for a null runtime, -3 when no pending request is
+/// attached or internal state is unavailable, -4 when the grant cannot be
+/// installed/enqueued, -5 when the bounded Agent outbox is full, -6 for
+/// authorization/revision/lifetime failures, or -7 when the grant store cannot
+/// be opened or updated.
+int32_t openuu_agent_approve_grant(OpenUURuntime *rt);
+
+/// Approve the pending authenticated Observer subscription request on this
+/// Host runtime ONLY when it is a Coding-mode request bound to the currently
+/// connected original Viewer (remote-control) session:
+///   - this runtime is the Host of an open Agent logical session with a
+///     pending SubscriptionRequest;
+///   - the logical session's bound subscription id starts with `coding-mode:`;
+///   - the pending request's subject device id equals the authenticated Agent
+///     observer peer device id;
+///   - the runtime has an active INBOUND Host Viewer session whose
+///     authenticated `peer_device_id` equals that same observer device id
+///     (an outbound Client connection never qualifies).
+/// It runs the exact same GrantEngine validation, persistence, logical grant
+/// installation, and ordered outbox queueing as `openuu_agent_approve_grant`.
+/// Any precondition mismatch returns -6 without clearing the pending request
+/// or sending a grant, so manual approval/denial remains available. Other
+/// return codes match `openuu_agent_approve_grant` (0 on success, -1 for a
+/// null runtime, -3 when internal state/session/pending state is unavailable,
+/// -4/-5/-6/-7 as documented on `openuu_agent_approve_grant`).
+int32_t openuu_agent_approve_coding_grant(OpenUURuntime *rt);
+
+/// Reject the pending Observer subscription request with a bounded reason
+/// code (NULL or empty defaults to `user_denied`). Returns 0 on success,
+/// -1 for invalid arguments, -3 when no pending request is attached, -4 for an
+/// invalid reason code, or -6 when this runtime is not the Host.
+int32_t openuu_agent_reject_grant(OpenUURuntime *rt, const char *reason_code);
+
+/// Revoke a persisted Agent subscription by exact `grant_id` and
+/// `expected_revision`. Persistence completes before the active Agent-only
+/// session is closed, queued Agent frames are discarded, and an optional
+/// best-effort SubscriptionRevoke is sent directly on the control path. The
+/// outbox and active session are touched only when the revoked grant belongs
+/// to the currently attached Agent logical session; the original viewer
+/// session, clipboard, file transfer, trust, and Host service are never
+/// touched. Returns 0 on success, -1 for null arguments or a zero revision,
+/// -2 for invalid UTF-8, -3 when internal state is unavailable, -4 for invalid
+/// grant id or reason code, -6 for missing/revision/expired/revoked grant
+/// errors, or -7 for store errors.
+int32_t openuu_agent_revoke_grant(
+    OpenUURuntime *rt,
+    const char *grant_id,
+    uint32_t expected_revision,
+    const char *reason_code
+);
+
+/// Returns JSON `{ "host_generation": N, "grants": [...] }` for all persisted
+/// Agent grants. Caller must free with `openuu_free_string`.
+char *openuu_agent_grants_json(OpenUURuntime *rt);
+
+/// Send an Agent Monitor inner frame (serialized protobuf for the oneof member
+/// selected by `frame_tag`, tags 10..20). Frames are queued in invocation order
+/// on a single per-session writer. Returns 0 when accepted by that ordered queue,
+/// or negative when no negotiated Agent logical session is attached, the session
+/// is closed, validation fails, or the bounded in-memory queue (1024 pending
+/// frames) is full. Authorization failures return -6; callers cannot bypass
+/// one-time HelloAck semantics or persisted grants by sending frames through
+/// this entry point: a repeated HelloAck returns 0 only for an identical
+/// accepted/reason/sources payload, -4 for any conflicting payload, and
+/// accepted HelloAck retries revocation replay on retry; accepted
+/// SubscriptionGrant and SubscriptionRevoke are rejected.
+/// The queue is not persisted and is discarded when the Agent session is closed.
+int32_t openuu_agent_send_frame(
+    OpenUURuntime *rt,
+    uint32_t frame_tag,
+    const uint8_t *frame_bytes,
+    size_t frame_bytes_len
+);
+
+/// Validate and send an Agent Monitor Snapshot frame (tag 15) from a JSON
+/// object with exactly these fields:
+///   `stream_id` (string), `watermark` (uint64), `earliest_replayable`
+///   (uint64), `generated_at_ms` (uint64),
+///   `sources` (array of `{ source, status, host_version, coverage,
+///   confidence, observed_at_ms }`), and
+///   `records` (array of `{ task_id, canonical_session_id, turn_id, source,
+///   host_alias, project_alias, session_alias, phase, wait_reason,
+///   confidence, coverage, observed_at_ms, updated_at_ms,
+///   last_progress_at_ms, actionable, stale }`).
+/// Allowed source values: `codex`, `orca`, `claude`, `antigravity`. Allowed
+/// status values: `ok`, `degraded`, `offline`, `unsupported`, `unknown`.
+/// Allowed confidence values: `confirmed`, `reported`, `inferred`, `unknown`.
+/// Allowed phase values: `loaded`, `running`, `waiting_approval`,
+/// `waiting_input`, `background`, `completed`, `failed`, `cancelled`,
+/// `limited`, `stopped_unconfirmed`, `unknown`. Allowed wait_reason values:
+/// `unspecified`, `approval`, `user_input`, `network`, `host_limitation`,
+/// `unknown`.
+/// Unknown JSON fields, invalid enum values, unsafe/oversized labels, more
+/// than 16 sources, more than 2048 records, more than 64 KiB of encoded
+/// protobuf, or a frame rejected by Agent protocol validation return -4.
+/// Returns -1 for a null runtime or JSON pointer. On success the Snapshot is
+/// queued in invocation order with the same negotiated-session, grant,
+/// role, and bounded-outbox checks as `openuu_agent_send_frame`; those return
+/// codes (including -3, -5, -6, and -7) are forwarded unchanged.
+int32_t openuu_agent_send_projection_snapshot_json(
+    OpenUURuntime *rt,
+    const char *snapshot_json
+);
+
+/// Decode a serialized Agent Monitor Snapshot (tag 15) or Delta (tag 16)
+/// protobuf frame and return a newly allocated JSON object:
+///   `{ "frame_tag": 15, "snapshot": { "stream_id", "watermark",
+///   "earliest_replayable", "generated_at_ms", "sources": [...],
+///   "records": [...] } }`
+/// or
+///   `{ "frame_tag": 16, "delta": { "stream_id", "range_id", "watermark",
+///   "observed_at_ms", "sources": [...], "upserted": [...],
+///   "resolved_task_ids": [...], "notifications": [
+///   { "dedupe_key", "kind", "task_id", "created_at_ms", "actionable" } ]
+///   } }`.
+/// Source, status, confidence, phase, wait_reason, and notification kind use
+/// the lowercase protocol enum names. Records and sources use the same field
+/// names as `openuu_agent_send_projection_snapshot_json`.
+/// Returns NULL for a tag other than 15/16, null payload with non-zero length,
+/// payload larger than 64 KiB, protobuf decode failure, protocol validation
+/// failure, or an unknown/unspecified enum. This function performs no
+/// authorization. Caller must free a non-NULL result with
+/// `openuu_free_string`.
+char *openuu_agent_decode_projection_frame_json(
+    uint32_t frame_tag,
+    const uint8_t *frame_bytes,
+    size_t frame_bytes_len
+);
+
+/// Close only the Agent Monitor connection and logical session. The original
+/// viewer session, clipboard, file transfer, trust, and Host service remain.
+void openuu_agent_disconnect(OpenUURuntime *rt);
+
+/// Returns JSON describing only the Agent Monitor session, negotiated path,
+/// and grant authorization state (`authorized`, `grant_state`, `grant_id`,
+/// `grant_revision`, `grant_expires_at_ms`, handshake flags, and outbox depth).
+/// Caller must free with `openuu_free_string`.
+char *openuu_agent_status_json(OpenUURuntime *rt);
 
 /// Update Host-side diagnostic metadata (permissions, target FPS, dynamic resolution, active stream count)
 /// reported to Clients during Link Health Diagnostics.

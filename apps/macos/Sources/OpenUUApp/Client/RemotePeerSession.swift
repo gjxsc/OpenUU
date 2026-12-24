@@ -178,6 +178,9 @@ final class RemotePeerSession: ObservableObject, Identifiable {
     }
 
     private(set) var connectedTailIP: String?
+    /// Authenticated device id of the remote Host for the current viewer
+    /// connection (from `IdentitySnapshot.active_peer_id`).
+    private(set) var remoteDeviceID: String = ""
 
     private func setupBridgeCallbacks() {
         bridge.onStatus = { [weak self] msg in
@@ -205,6 +208,7 @@ final class RemotePeerSession: ObservableObject, Identifiable {
                     let snapshot = self.bridge.getIdentitySnapshot()
                     self.connectedTailIP = snapshot?.active_tail_ip
                     let remoteDevID = snapshot?.active_peer_id ?? ""
+                    self.remoteDeviceID = remoteDevID
                     self.onConnected?(self, rawName, remoteDevID)
                     if self.autoOpenFullDesktopOnConnect {
                         self.autoOpenFullDesktopOnConnect = false
@@ -217,6 +221,7 @@ final class RemotePeerSession: ObservableObject, Identifiable {
                     self.cleanupSessionWindows()
                     self.connectingStartedAt = nil
                     self.phase = .error(reason)
+                    self.remoteDeviceID = ""
                     if isAuthReauthNeeded {
                         self.onReauthPinNeeded?(self)
                     }
@@ -225,6 +230,7 @@ final class RemotePeerSession: ObservableObject, Identifiable {
                     self.cleanupSessionWindows()
                     self.connectingStartedAt = nil
                     self.phase = .idle
+                    self.remoteDeviceID = ""
                     self.onStateMutated?()
                 } else if self.phase.isConnecting {
                     self.onStateMutated?()
@@ -698,6 +704,7 @@ final class RemotePeerSession: ObservableObject, Identifiable {
         isEphemeral = ephemeral ?? noTrust
         persistPasswordOnConnect = persistPassword ?? (!noTrust && !trimmedPassword.isEmpty)
         lastConnectPassword = trimmedPassword
+        remoteDeviceID = ""
         autoOpenFullDesktopOnConnect = autoOpenDesktop
         lastConnectUsedEmptyPassword = trimmedPassword.isEmpty
         connectingStartedAt = Date()
@@ -714,6 +721,7 @@ final class RemotePeerSession: ObservableObject, Identifiable {
         cleanupSessionWindows()
         connectingStartedAt = nil
         phase = .idle
+        remoteDeviceID = ""
         onStatusLog?(L10n.f("log.session_disconnected", alias))
     }
 

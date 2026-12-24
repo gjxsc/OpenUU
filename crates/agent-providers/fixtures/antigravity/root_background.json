@@ -1,0 +1,38 @@
+{
+  "version": "2.38.0",
+  "observedAtMs": 1700000301000,
+  "runtime": "macos",
+  "conversationsResponse": {
+    "conversations": [
+      {
+        "conversationId": "agy-child-a",
+        "rootConversationId": "agy-root-1",
+        "parentConversationId": "agy-root-1",
+        "turnId": "turn-root-1",
+        "status": "idle",
+        "active": true,
+        "background": {
+          "active": true,
+          "count": 1
+        },
+        "safeAlias": "root background task",
+        "transcript": "SECRET_AGY_TRANSCRIPT_A",
+        "cwd": "/private/SECRET_AGY_SHARED_CWD",
+        "updatedAtMs": 1700000301001
+      },
+      {
+        "conversationId": "agy-child-b",
+        "rootConversationId": "agy-root-1",
+        "parentConversationId": "agy-root-1",
+        "turnId": "turn-root-1",
+        "status": "completed",
+        "backgroundPending": true,
+        "fullyIdle": false,
+        "safeAlias": "root child task",
+        "reply": "SECRET_AGY_REPLY_B",
+        "rawOutput": "SECRET_AGY_RAW_OUTPUT_B",
+        "updatedAtMs": 1700000301002
+      }
+    ]
+  }
+}

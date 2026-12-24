@@ -1,0 +1,75 @@
+{
+  "version": "0.172.0",
+  "observedAtMs": 10000,
+  "runtime": "macos",
+  "interface": "codex-app-server-readonly",
+  "loadedListResponse": {
+    "data": [
+      {
+        "threadId": "codex-slice-1",
+        "safeAlias": "privacy slice",
+        "cwd": "/private/SECRET_CODEX_CWD"
+      }
+    ]
+  },
+  "threadReadResponses": [
+    {
+      "thread": {
+        "id": "codex-slice-1",
+        "status": "running",
+        "activeTurnId": "turn-slice-1",
+        "safeAlias": "privacy slice",
+        "runtime": "macos",
+        "updatedAtMs": 10050,
+        "prompt": "SECRET_CODEX_PROMPT",
+        "cwd": "/private/SECRET_CODEX_CWD"
+      }
+    }
+  ],
+  "turnsListResponses": [
+    {
+      "threadId": "codex-slice-1",
+      "response": {
+        "data": [
+          {
+            "id": "turn-slice-1",
+            "status": "inProgress",
+            "isActive": true,
+            "command": "echo SECRET_CODEX_COMMAND"
+          }
+        ]
+      }
+    }
+  ],
+  "hooks": [
+    {
+      "hookEventName": "UserPromptSubmit",
+      "sessionId": "codex-slice-1",
+      "turnId": "turn-slice-1",
+      "safeAlias": "privacy slice",
+      "prompt": "SECRET_CODEX_PROMPT",
+      "observedAtMs": 10500,
+      "updatedAtMs": 10500
+    },
+    {
+      "hookEventName": "PermissionRequest",
+      "sessionId": "codex-slice-1",
+      "turnId": "turn-slice-1",
+      "requestId": "request-slice-approval",
+      "safeAlias": "privacy slice",
+      "prompt": "SECRET_APPROVAL_PROMPT",
+      "observedAtMs": 11000,
+      "updatedAtMs": 11000
+    },
+    {
+      "hookEventName": "Stop",
+      "sessionId": "codex-slice-1",
+      "turnId": "turn-slice-1",
+      "fullyIdle": true,
+      "safeAlias": "privacy slice",
+      "transcript": "SECRET_TRANSCRIPT",
+      "observedAtMs": 12000,
+      "updatedAtMs": 12000
+    }
+  ]
+}

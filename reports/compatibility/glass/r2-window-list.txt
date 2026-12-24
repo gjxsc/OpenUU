@@ -1,0 +1,26 @@
+=== fresh prefs: panel opened without --enable-agent-monitor ===
+pid=33104 owner=OpenUU num=6235 layer=3 alpha=1 name=Agent 监控 bounds={
+    Height = 680;
+    Width = 620;
+    X = 947;
+    Y = 38;
+}
+pid=33104 owner=OpenUU num=6227 layer=0 alpha=1 name=OpenUU bounds={
+    Height = 660;
+    Width = 980;
+    X = 470;
+    Y = 96;
+}
+=== after open/reopen activation ===
+pid=33104 owner=OpenUU num=6235 layer=3 alpha=1 name=Agent 监控 bounds={
+    Height = 680;
+    Width = 620;
+    X = 947;
+    Y = 38;
+}
+pid=33104 owner=OpenUU num=6227 layer=0 alpha=1 name=OpenUU bounds={
+    Height = 660;
+    Width = 980;
+    X = 470;
+    Y = 96;
+}

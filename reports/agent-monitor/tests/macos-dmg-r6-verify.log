@@ -1,0 +1,26 @@
+=== DMG 2026-12-24T04:15:42Z ===
+df8c26c0c9adc62021f4f2cd22f9b9f50778601bfed3f657ea225d9949e474c1  build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r6.dmg
+=== DMG contents ===
+total 0
+drwxr-xr-x    4 gjxsc  staff    128 Dec 24 04:15 .
+drwxrwxrwt  331 root   wheel  10592 Dec 24 04:15 ..
+lrwxr-xr-x    1 gjxsc  staff     13 Dec 24 04:15 Applications -> /Applications
+drwxr-xr-x    3 gjxsc  staff     96 Dec 24 04:14 OpenUU.app
+=== DMG app binary ===
+1bd681aef847532017a7b425cb8ed8346cefe58c35dafca9016de6c75bbc0719  /private/tmp/openuu-r6-dmg-mount/OpenUU.app/Contents/MacOS/OpenUU
+/private/tmp/openuu-r6-dmg-mount/OpenUU.app: valid on disk
+/private/tmp/openuu-r6-dmg-mount/OpenUU.app: satisfies its Designated Requirement
+=== arch ===
+/private/tmp/openuu-r6-dmg-mount/OpenUU.app/Contents/MacOS/OpenUU: Mach-O 64-bit executable arm64
+=== symbols ===
+00000001004b0ca4 T _openuu_agent_approve_coding_grant
+00000001004b12bc T _openuu_agent_decode_projection_frame_json
+00000001004b48ec T _openuu_agent_send_projection_snapshot_json
+=== DMG image verify ===
+正在检查“GPT Header（Backup GPT Header：7）”的校验和…
+     GPT Header（Backup GPT Header：7）：已验证CRC32 $5B54B945
+已验证CRC32 $A0B01082
+hdiutil: verify: checksum of "build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r6.dmg" is VALID
+=== checksum file ===
+OpenUU-AgentMonitor-LiquidGlass-arm64-r6.dmg: OK
+OpenUU-AgentMonitor-LiquidGlass-arm64-r6.zip: OK

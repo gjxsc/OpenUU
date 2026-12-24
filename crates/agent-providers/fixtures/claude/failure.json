@@ -1,0 +1,21 @@
+{
+  "version": "2.1.0",
+  "observedAtMs": 1700000202000,
+  "runtime": "macos",
+  "agentsResponse": {
+    "agents": [
+      {
+        "sessionId": "claude-failure-1",
+        "state": "failed",
+        "failureType": "runtime_error",
+        "activeTurnId": "turn-claude-failure-1",
+        "background": {
+          "known": true,
+          "active": false
+        },
+        "safeAlias": "failed task",
+        "transcript": "SECRET_CLAUDE_FAILURE_TRANSCRIPT"
+      }
+    ]
+  }
+}

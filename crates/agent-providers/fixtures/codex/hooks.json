@@ -1,0 +1,34 @@
+{
+  "version": "0.172.0",
+  "observedAtMs": 1700000010000,
+  "runtime": "macos",
+  "hooks": [
+    {
+      "hookEventName": "PermissionRequest",
+      "sessionId": "codex-hook-session-1",
+      "turnId": "turn-hook-approval-1",
+      "requestId": "req-codex-hook-1",
+      "safeAlias": "hook approval task",
+      "prompt": "SECRET_HOOK_PROMPT",
+      "observedAtMs": 1700000010001
+    },
+    {
+      "hookEventName": "Stop",
+      "sessionId": "codex-hook-session-1",
+      "turnId": "turn-hook-stop-1",
+      "fullyIdle": true,
+      "safeAlias": "hook stop task",
+      "transcript": "SECRET_HOOK_TRANSCRIPT",
+      "observedAtMs": 1700000010002
+    },
+    {
+      "hookEventName": "PermissionRequest",
+      "sessionId": "codex-hook-session-1",
+      "turnId": "turn-hook-approval-1",
+      "requestId": "req-codex-hook-1",
+      "safeAlias": "hook approval task",
+      "prompt": "SECRET_HOOK_PROMPT_REPEAT",
+      "observedAtMs": 1700000010003
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.17s
+     Running unittests src/lib.rs (target/debug/deps/openuu_core-3d8aef5d66d80890)
+
+running 2 tests
+test agent_auth::tests::reason_codes_and_wire_conversion_are_bounded ... ok
+test agent_auth::tests::persistent_grant_store_keeps_revocation_across_reopen ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 199 filtered out; finished in 0.01s
+

@@ -358,6 +358,8 @@ final class OpenUUBridge: @unchecked Sendable {
     var onProbeResults: (([DeviceProbeResultModel]) -> Void)?
     var onDiagProgress: ((String) -> Void)?
     var onDiagResult: ((LinkDiagReportModel) -> Void)?
+    var onAgentFrame: ((String) -> Void)?
+    var onAgentStatus: ((String) -> Void)?
     var invertRemoteScroll: Bool = false
 
     init(deviceName: String = Host.current().localizedName ?? "OpenUU-Mac") {
@@ -816,6 +818,169 @@ final class OpenUUBridge: @unchecked Sendable {
         }
     }
 
+    // MARK: - Agent Monitor
+
+    @discardableResult
+    func configureAgentHost(
+        _ enabled: Bool,
+        onFrame: ((String) -> Void)? = nil
+    ) -> Int32 {
+        onAgentFrame = enabled ? onFrame : nil
+        let ctx = Unmanaged.passUnretained(self).toOpaque()
+        let callback: OpenUUAgentFrameCallback? = enabled && onFrame != nil
+            ? openuuAgentFrameTrampoline
+            : nil
+        return openuu_agent_configure_host(runtime, enabled, callback, ctx)
+    }
+
+    @discardableResult
+    func connectAgentClient(
+        target: String,
+        defaultPort: UInt16 = 39481,
+        pin: String,
+        subscriptionID: String,
+        hostGeneration: UInt32 = 1,
+        supportedSourcesMask: UInt32 = 0x0F,
+        onFrame: @escaping (String) -> Void,
+        onStatus: ((String) -> Void)? = nil
+    ) -> Int32 {
+        onAgentFrame = onFrame
+        onAgentStatus = onStatus
+        let ctx = Unmanaged.passUnretained(self).toOpaque()
+        return target.withCString { targetPtr in
+            pin.withCString { pinPtr in
+                subscriptionID.withCString { subscriptionPtr in
+                    openuu_agent_connect_client(
+                        runtime,
+                        targetPtr,
+                        defaultPort,
+                        pinPtr,
+                        subscriptionPtr,
+                        hostGeneration,
+                        supportedSourcesMask,
+                        openuuAgentFrameTrampoline,
+                        onStatus == nil ? nil : openuuAgentStatusTrampoline,
+                        ctx
+                    )
+                }
+            }
+        }
+    }
+
+    func agentStatusJSON() -> String? {
+        guard let cstr = openuu_agent_status_json(runtime) else {
+            return nil
+        }
+        defer { openuu_free_string(cstr) }
+        return String(cString: cstr)
+    }
+
+    func agentGrantsJSON() -> String? {
+        guard let cstr = openuu_agent_grants_json(runtime) else {
+            return nil
+        }
+        defer { openuu_free_string(cstr) }
+        return String(cString: cstr)
+    }
+
+    func agentPendingSubscriptionJSON() -> String? {
+        guard let cstr = openuu_agent_pending_subscription_json(runtime) else {
+            return nil
+        }
+        defer { openuu_free_string(cstr) }
+        return String(cString: cstr)
+    }
+
+    @discardableResult
+    func acceptAgentHello(
+        accepted: Bool,
+        supportedSourcesMask: UInt32 = 0x0F,
+        reasonCode: String = ""
+    ) -> Int32 {
+        return reasonCode.withCString { reasonPtr in
+            openuu_agent_accept_hello(
+                runtime,
+                accepted,
+                supportedSourcesMask,
+                reasonPtr
+            )
+        }
+    }
+
+    @discardableResult
+    func requestAgentSubscription(
+        supportedSourcesMask: UInt32 = 0x0F,
+        ttlMS: UInt64 = 86_400_000
+    ) -> Int32 {
+        openuu_agent_request_subscription(runtime, supportedSourcesMask, ttlMS)
+    }
+
+    @discardableResult
+    func approveAgentGrant() -> Int32 {
+        openuu_agent_approve_grant(runtime)
+    }
+
+    /// Host-only Coding-mode auto-approval. Succeeds only when the pending
+    /// Observer subscription uses the `coding-mode:` subscription id prefix and
+    /// the currently connected inbound Viewer session has the same
+    /// authenticated device identity. Otherwise the pending request stays for
+    /// manual approval.
+    @discardableResult
+    func approveAgentCodingGrant() -> Int32 {
+        openuu_agent_approve_coding_grant(runtime)
+    }
+
+    @discardableResult
+    func rejectAgentGrant(reasonCode: String = "user_denied") -> Int32 {
+        reasonCode.withCString { ptr in
+            openuu_agent_reject_grant(runtime, ptr)
+        }
+    }
+
+    @discardableResult
+    func revokeAgentGrant(
+        grantID: String,
+        expectedRevision: UInt32,
+        reasonCode: String = "user_revoked"
+    ) -> Int32 {
+        grantID.withCString { grantPtr in
+            reasonCode.withCString { reasonPtr in
+                openuu_agent_revoke_grant(
+                    runtime,
+                    grantPtr,
+                    expectedRevision,
+                    reasonPtr
+                )
+            }
+        }
+    }
+
+    @discardableResult
+    func sendAgentProjectionSnapshotJSON(_ snapshotJSON: String) -> Int32 {
+        snapshotJSON.withCString { ptr in
+            openuu_agent_send_projection_snapshot_json(runtime, ptr)
+        }
+    }
+
+    func decodeAgentProjectionFrameJSON(frameTag: UInt32, frameBytes: Data) -> String? {
+        let cstr = frameBytes.withUnsafeBytes { rawBuf -> UnsafeMutablePointer<CChar>? in
+            openuu_agent_decode_projection_frame_json(
+                frameTag,
+                rawBuf.bindMemory(to: UInt8.self).baseAddress,
+                frameBytes.count
+            )
+        }
+        guard let cstr else {
+            return nil
+        }
+        defer { openuu_free_string(cstr) }
+        return String(cString: cstr)
+    }
+
+    func disconnectAgent() {
+        openuu_agent_disconnect(runtime)
+    }
+
     static func cancelIncomingBlob(blobID: String) {
         blobID.withCString { ptr in
             _ = openuu_cancel_file_blob(ptr)
@@ -912,6 +1077,24 @@ private func openuuDiagResultTrampoline(ctx: UnsafeMutableRawPointer?, jsonPtr: 
     if let data = str.data(using: .utf8),
        let report = try? JSONDecoder().decode(LinkDiagReportModel.self, from: data) {
         bridge.onDiagResult?(report)
+    }
+}
+
+private func openuuAgentFrameTrampoline(ctx: UnsafeMutableRawPointer?, framePtr: UnsafePointer<CChar>?) {
+    guard let ctx, let framePtr else { return }
+    let bridge = Unmanaged<OpenUUBridge>.fromOpaque(ctx).takeUnretainedValue()
+    let frameJSON = String(cString: framePtr)
+    DispatchQueue.main.async {
+        bridge.onAgentFrame?(frameJSON)
+    }
+}
+
+private func openuuAgentStatusTrampoline(ctx: UnsafeMutableRawPointer?, statusPtr: UnsafePointer<CChar>?) {
+    guard let ctx, let statusPtr else { return }
+    let bridge = Unmanaged<OpenUUBridge>.fromOpaque(ctx).takeUnretainedValue()
+    let status = String(cString: statusPtr)
+    DispatchQueue.main.async {
+        bridge.onAgentStatus?(status)
     }
 }
 

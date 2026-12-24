@@ -1,0 +1,14 @@
+=== ZIP 2026-12-24T01:38:40Z ===
+sha256: 1074686ff8201d65d55bc1d23c46d84f617f8a1a819897ad0a0c8fc24ff25b4c
+=== ZIP contents ===
+total 0
+drwxr-xr-x    3 gjxsc  wheel    96 Dec 24 01:38 .
+drwxrwxrwt  276 root   wheel  8832 Dec 24 01:38 ..
+drwxr-xr-x    3 gjxsc  staff    96 Dec 24 01:26 OpenUU.app
+=== ZIP app binary ===
+72e7eaaa431dcc35547ab49fbcdbd52a43104a0c3fc4620ea94db8751b599525  /private/tmp/openuu-r4-zip-check/OpenUU.app/Contents/MacOS/OpenUU
+/private/tmp/openuu-r4-zip-check/OpenUU.app: valid on disk
+/private/tmp/openuu-r4-zip-check/OpenUU.app: satisfies its Designated Requirement
+=== ZIP entry count ===
+---------                     -------
+ 48064843                     31 files

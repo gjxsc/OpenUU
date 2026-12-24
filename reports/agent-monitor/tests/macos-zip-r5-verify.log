@@ -1,0 +1,16 @@
+=== ZIP 2026-12-24T02:31:57Z ===
+sha256: c3807696e24fe5f16fd3538ea93ce7b62fd2f06f9168631f458254764603e951
+=== ZIP contents ===
+total 0
+drwxr-xr-x    3 gjxsc  wheel    96 Dec 24 02:31 .
+drwxrwxrwt  306 root   wheel  9792 Dec 24 02:31 ..
+drwxr-xr-x    3 gjxsc  staff    96 Dec 24 02:16 OpenUU.app
+=== ZIP app binary ===
+337de6f0f111d7ecbbd8e3be30f4d8e0646f9fee9827b6aa80222246fb5f195c  /private/tmp/openuu-r5-zip-check/OpenUU.app/Contents/MacOS/OpenUU
+/private/tmp/openuu-r5-zip-check/OpenUU.app: valid on disk
+/private/tmp/openuu-r5-zip-check/OpenUU.app: satisfies its Designated Requirement
+=== arch ===
+arm64
+=== ZIP entry count ===
+    testing: OpenUU.app/Contents/Info.plist   OK
+No errors detected in compressed data of build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r5.zip.

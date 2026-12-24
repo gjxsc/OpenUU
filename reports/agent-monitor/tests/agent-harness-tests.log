@@ -1,0 +1,13 @@
+   Compiling agent-harness-tests v0.1.0 (/Volumes/wjyp/yc/OpenUU/tests/agent_harness)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.35s
+     Running tests/contracts.rs (target/debug/deps/contracts-ce8e34bc7b9846f6)
+
+running 5 tests
+test harness_types_do_not_need_network_or_private_session_data ... ok
+test relay_only_direct_blocks_then_direct_restore_reconciles ... ok
+test follow_openuu_exchanges_subscription_events_over_relay_semantics ... ok
+test reorder_gap_requests_snapshot_and_crash_reopen_keeps_cursor ... ok
+test replay_run_wait_done_is_ordered_and_deduplicated ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+

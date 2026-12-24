@@ -23,6 +23,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
+use crate::agent_wire::{
+    confirm_host_acknowledgement, host_acknowledgement, negotiate_capabilities,
+    validate_agent_in_control_envelope, validate_frame_features, CapabilityNegotiation,
+    LocalAgentCapabilities, NegotiatedCapabilities,
+};
 use crate::error::{OpenUUError, Result};
 use crate::identity::{sha256_hex, DeviceIdentity};
 use crate::protocol::{
@@ -38,6 +43,7 @@ use crate::webrtc_p2p::{
 };
 
 static CRYPTO_INIT: Once = Once::new();
+const AGENT_INBOUND_QUEUE_CAPACITY: usize = 1024;
 
 pub fn init_crypto() {
     CRYPTO_INIT.call_once(|| {
@@ -664,6 +670,7 @@ pub struct PeerSession {
     peer_os: String,
     peer_name: String,
     pub(crate) peer_device_id: String,
+    agent_monitor: Option<NegotiatedCapabilities>,
 }
 
 impl PeerSession {
@@ -738,6 +745,10 @@ impl PeerSession {
         if let Ok(mut guard) = self.host_diag.write() {
             *guard = snap;
         }
+    }
+
+    pub fn agent_monitor_capabilities(&self) -> Option<NegotiatedCapabilities> {
+        self.agent_monitor
     }
 
     async fn send_single_diag_probe(
@@ -1030,9 +1041,13 @@ impl PeerSession {
 
     /// Enqueue a reliable Protobuf control message in strict FIFO order without spawning a new task.
     pub fn try_send_control(&self, env: &pb::ControlEnvelope) -> Result<()> {
+        validate_agent_monitor_outbound(self.agent_monitor, env)?;
         let force_quic = matches!(
             env.payload,
-            Some(pb::control_envelope::Payload::WebrtcSignal(_))
+            Some(
+                pb::control_envelope::Payload::WebrtcSignal(_)
+                    | pb::control_envelope::Payload::AgentMonitor(_)
+            )
         );
         let framed = Bytes::from(encode_control(env)?);
         self.control_in_tx
@@ -1042,9 +1057,13 @@ impl PeerSession {
 
     /// Send a reliable Protobuf control message on Stream 0 (or active WebRTC P2P control channel).
     pub async fn send_control(&self, env: &pb::ControlEnvelope) -> Result<()> {
+        validate_agent_monitor_outbound(self.agent_monitor, env)?;
         let force_quic = matches!(
             env.payload,
-            Some(pb::control_envelope::Payload::WebrtcSignal(_))
+            Some(
+                pb::control_envelope::Payload::WebrtcSignal(_)
+                    | pb::control_envelope::Payload::AgentMonitor(_)
+            )
         );
         let framed = Bytes::from(encode_control(env)?);
         self.control_in_tx
@@ -1189,6 +1208,7 @@ impl PeerSession {
 
 pub struct IncomingChannels {
     pub control_rx: mpsc::Receiver<pb::ControlEnvelope>,
+    pub agent_rx: mpsc::Receiver<pb::ControlEnvelope>,
     pub video_rx: mpsc::Receiver<VideoFrame>,
     pub audio_rx: mpsc::Receiver<AudioFrame>,
 }
@@ -1306,6 +1326,24 @@ pub async fn accept_client_session(
     Ok((session, ch, hello))
 }
 
+pub async fn accept_client_session_with_agent(
+    endpoint: &Endpoint,
+    host_identity: &DeviceIdentity,
+    expected_pin: Option<&str>,
+    local_agent: LocalAgentCapabilities,
+) -> Result<(Arc<PeerSession>, IncomingChannels, pb::Hello)> {
+    let limiter = PinRateLimiter::default();
+    let (session, ch, hello, _peer_pk) = accept_client_session_guarded_with_agent(
+        endpoint,
+        host_identity,
+        expected_pin,
+        &limiter,
+        local_agent,
+    )
+    .await?;
+    Ok((session, ch, hello))
+}
+
 /// Accept one incoming LAN/Direct Quinn Client connection with brute-force rate limiting & cryptographic trust check.
 pub async fn accept_client_session_guarded(
     endpoint: &Endpoint,
@@ -1320,6 +1358,27 @@ pub async fn accept_client_session_guarded(
     accept_quinn_incoming_handshake(incoming, host_identity, expected_pin, limiter).await
 }
 
+pub async fn accept_client_session_guarded_with_agent(
+    endpoint: &Endpoint,
+    host_identity: &DeviceIdentity,
+    expected_pin: Option<&str>,
+    limiter: &PinRateLimiter,
+    local_agent: LocalAgentCapabilities,
+) -> Result<(Arc<PeerSession>, IncomingChannels, pb::Hello, Option<String>)> {
+    let incoming = endpoint
+        .accept()
+        .await
+        .ok_or_else(|| OpenUUError::Protocol("host endpoint closed".into()))?;
+    accept_quinn_incoming_handshake_with_agent(
+        incoming,
+        host_identity,
+        expected_pin,
+        limiter,
+        local_agent,
+    )
+    .await
+}
+
 /// Complete the QUIC + OpenUU `Hello` handshake for an already-accepted Quinn `Incoming`.
 /// Designed to run inside a spawned task so stalled or race-abandoned peers never block `endpoint.accept()`.
 pub async fn accept_quinn_incoming_handshake(
@@ -1327,6 +1386,23 @@ pub async fn accept_quinn_incoming_handshake(
     host_identity: &DeviceIdentity,
     expected_pin: Option<&str>,
     limiter: &PinRateLimiter,
+) -> Result<(Arc<PeerSession>, IncomingChannels, pb::Hello, Option<String>)> {
+    accept_quinn_incoming_handshake_with_agent(
+        incoming,
+        host_identity,
+        expected_pin,
+        limiter,
+        LocalAgentCapabilities::read_only(false),
+    )
+    .await
+}
+
+pub async fn accept_quinn_incoming_handshake_with_agent(
+    incoming: quinn::Incoming,
+    host_identity: &DeviceIdentity,
+    expected_pin: Option<&str>,
+    limiter: &PinRateLimiter,
+    local_agent: LocalAgentCapabilities,
 ) -> Result<(Arc<PeerSession>, IncomingChannels, pb::Hello, Option<String>)> {
     let conn = incoming.await.map_err(|e| {
         debug!("quinn incoming aborted before handshake: {e}");
@@ -1351,6 +1427,7 @@ pub async fn accept_quinn_incoming_handshake(
         expected_pin,
         limiter,
         &remote_ip_key,
+        local_agent,
     )
     .await
 }
@@ -1369,6 +1446,27 @@ pub async fn accept_iroh_session(
     accept_iroh_incoming_handshake(incoming, host_identity, expected_pin, limiter).await
 }
 
+pub async fn accept_iroh_session_with_agent(
+    endpoint: &iroh::Endpoint,
+    host_identity: &DeviceIdentity,
+    expected_pin: Option<&str>,
+    limiter: &PinRateLimiter,
+    local_agent: LocalAgentCapabilities,
+) -> Result<(Arc<PeerSession>, IncomingChannels, pb::Hello, Option<String>)> {
+    let incoming = endpoint
+        .accept()
+        .await
+        .ok_or_else(|| OpenUUError::Wan("iroh endpoint closed".into()))?;
+    accept_iroh_incoming_handshake_with_agent(
+        incoming,
+        host_identity,
+        expected_pin,
+        limiter,
+        local_agent,
+    )
+    .await
+}
+
 /// Complete the Iroh QUIC + OpenUU `Hello` handshake for an already-accepted Iroh `Incoming`.
 /// Designed to run inside a spawned task so stalled or race-abandoned peers never block `endpoint.accept()`.
 pub async fn accept_iroh_incoming_handshake(
@@ -1376,6 +1474,23 @@ pub async fn accept_iroh_incoming_handshake(
     host_identity: &DeviceIdentity,
     expected_pin: Option<&str>,
     limiter: &PinRateLimiter,
+) -> Result<(Arc<PeerSession>, IncomingChannels, pb::Hello, Option<String>)> {
+    accept_iroh_incoming_handshake_with_agent(
+        incoming,
+        host_identity,
+        expected_pin,
+        limiter,
+        LocalAgentCapabilities::read_only(false),
+    )
+    .await
+}
+
+pub async fn accept_iroh_incoming_handshake_with_agent(
+    incoming: iroh::endpoint::Incoming,
+    host_identity: &DeviceIdentity,
+    expected_pin: Option<&str>,
+    limiter: &PinRateLimiter,
+    local_agent: LocalAgentCapabilities,
 ) -> Result<(Arc<PeerSession>, IncomingChannels, pb::Hello, Option<String>)> {
     let conn = incoming.await.map_err(|e| {
         debug!("iroh incoming aborted before handshake: {e}");
@@ -1400,6 +1515,7 @@ pub async fn accept_iroh_incoming_handshake(
         expected_pin,
         limiter,
         &peer_key,
+        local_agent,
     )
     .await
 }
@@ -1442,6 +1558,7 @@ async fn complete_host_handshake(
     expected_pin: Option<&str>,
     limiter: &PinRateLimiter,
     rate_limit_key: &str,
+    local_agent: LocalAgentCapabilities,
 ) -> Result<(Arc<PeerSession>, IncomingChannels, pb::Hello, Option<String>)> {
     let mut guard = CloseOnDrop::new(backend);
     if let Err(_wait_secs) = limiter.check_allowed(rate_limit_key) {
@@ -1454,6 +1571,7 @@ async fn complete_host_handshake(
                 device_name: String::new(),
                 os: String::new(),
                 public_key: String::new(),
+                agent_monitor_capabilities: None,
             })),
         };
         let _ = ctrl_tx.write_all(&encode_control(&ack)?).await;
@@ -1522,6 +1640,19 @@ async fn complete_host_handshake(
     } else {
         String::new()
     };
+    let (negotiated_agent, ack_agent) = if pin_ok {
+        let negotiated = match negotiate_capabilities(
+            local_agent,
+            hello.agent_monitor_capabilities.as_ref(),
+        ) {
+            CapabilityNegotiation::Agreed(capabilities) => Some(capabilities),
+            _ => None,
+        };
+        let ack = host_acknowledgement(local_agent, hello.agent_monitor_capabilities.as_ref());
+        (negotiated, ack)
+    } else {
+        (None, None)
+    };
     let ack = pb::ControlEnvelope {
         seq: 1,
         payload: Some(pb::control_envelope::Payload::HelloAck(pb::HelloAck {
@@ -1543,6 +1674,7 @@ async fn complete_host_handshake(
                 String::new()
             },
             public_key: host_proof,
+            agent_monitor_capabilities: ack_agent,
         })),
     };
     ctrl_tx.write_all(&encode_control(&ack)?).await?;
@@ -1571,6 +1703,7 @@ async fn complete_host_handshake(
         hello.os.clone(),
         hello.device_name.clone(),
         hello.device_id.clone(),
+        negotiated_agent,
     );
     session.set_host_diag_snapshot(HostDiagSnapshot {
         host_name: host_identity.device_name.clone(),
@@ -1646,11 +1779,57 @@ impl PendingClientTransport {
     }
 
     pub async fn handshake_with_trust_options(
+        self,
+        client_identity: &DeviceIdentity,
+        pairing_pin: &str,
+        diagnostic_only: bool,
+        no_trust: bool,
+    ) -> Result<(
+        Arc<PeerSession>,
+        IncomingChannels,
+        pb::HelloAck,
+        Option<String>,
+        Option<String>,
+    )> {
+        self.handshake_with_agent_options(
+            client_identity,
+            pairing_pin,
+            diagnostic_only,
+            no_trust,
+            LocalAgentCapabilities::read_only(false),
+        )
+        .await
+    }
+
+    pub async fn handshake_with_agent_monitor(
+        self,
+        client_identity: &DeviceIdentity,
+        pairing_pin: &str,
+        local_agent: LocalAgentCapabilities,
+    ) -> Result<(
+        Arc<PeerSession>,
+        IncomingChannels,
+        pb::HelloAck,
+        Option<String>,
+        Option<String>,
+    )> {
+        self.handshake_with_agent_options(
+            client_identity,
+            pairing_pin,
+            false,
+            false,
+            local_agent,
+        )
+        .await
+    }
+
+    pub async fn handshake_with_agent_options(
         mut self,
         client_identity: &DeviceIdentity,
         pairing_pin: &str,
         diagnostic_only: bool,
         no_trust: bool,
+        local_agent: LocalAgentCapabilities,
     ) -> Result<(
         Arc<PeerSession>,
         IncomingChannels,
@@ -1689,6 +1868,7 @@ impl PendingClientTransport {
             diagnostic_only,
             no_trust,
             std::env::consts::OS,
+            local_agent,
         )
         .await?;
 
@@ -1901,6 +2081,33 @@ pub async fn connect_to_host_pinned_with_trust_options(
         .await
 }
 
+pub async fn connect_to_host_pinned_with_agent_options(
+    client_identity: &DeviceIdentity,
+    host_addr: SocketAddr,
+    pairing_pin: &str,
+    expected_cert_fingerprint: Option<String>,
+    diagnostic_only: bool,
+    no_trust: bool,
+    local_agent: LocalAgentCapabilities,
+) -> Result<(
+    Arc<PeerSession>,
+    IncomingChannels,
+    pb::HelloAck,
+    Option<String>,
+    Option<String>,
+)> {
+    let pending = dial_quinn(host_addr, expected_cert_fingerprint, Some(client_identity), None).await?;
+    pending
+        .handshake_with_agent_options(
+            client_identity,
+            pairing_pin,
+            diagnostic_only,
+            no_trust,
+            local_agent,
+        )
+        .await
+}
+
 /// Phase 1: Dial an `iroh` P2P/Relay transport without sending `Hello`.
 pub async fn dial_iroh_with_progress<F>(
     endpoint: &iroh::Endpoint,
@@ -2013,13 +2220,52 @@ pub async fn connect_via_iroh_with_progress<F>(
 where
     F: FnMut(&str),
 {
+    connect_via_iroh_with_agent_progress(
+        endpoint,
+        client_identity,
+        target_addr,
+        pairing_pin,
+        LocalAgentCapabilities::read_only(false),
+        false,
+        false,
+        &mut on_step,
+    )
+    .await
+}
+
+pub async fn connect_via_iroh_with_agent_progress<F>(
+    endpoint: &iroh::Endpoint,
+    client_identity: &DeviceIdentity,
+    target_addr: EndpointAddr,
+    pairing_pin: &str,
+    local_agent: LocalAgentCapabilities,
+    diagnostic_only: bool,
+    no_trust: bool,
+    mut on_step: F,
+) -> Result<(
+    Arc<PeerSession>,
+    IncomingChannels,
+    pb::HelloAck,
+    String,
+)>
+where
+    F: FnMut(&str),
+{
     let pending = dial_iroh_with_progress(endpoint, target_addr, &mut on_step).await?;
     if let Some(telemetry) = pending.link_telemetry() {
         on_step(&format_iroh_tunnel_ready_step(&telemetry));
     }
     let host_endpoint_id = pending.host_endpoint_id().unwrap_or_default().to_string();
     let (session, channels, ack, _cert_fp, verified_pk) =
-        pending.handshake(client_identity, pairing_pin).await?;
+        pending
+            .handshake_with_agent_options(
+                client_identity,
+                pairing_pin,
+                diagnostic_only,
+                no_trust,
+                local_agent,
+            )
+            .await?;
 
     Ok((
         session,
@@ -2038,6 +2284,7 @@ async fn complete_client_handshake(
     diagnostic_only: bool,
     no_trust: bool,
     client_os: &str,
+    local_agent: LocalAgentCapabilities,
 ) -> Result<(
     Arc<PeerSession>,
     IncomingChannels,
@@ -2057,6 +2304,7 @@ async fn complete_client_handshake(
             public_key: client_proof,
             diagnostic_only,
             no_trust,
+            agent_monitor_capabilities: local_agent.advertisement(),
         })),
     };
     ctrl_tx.write_all(&encode_control(&hello)?).await?;
@@ -2076,6 +2324,11 @@ async fn complete_client_handshake(
     }
 
     let verified_host_pk = verify_channel_auth_proof(&ack.public_key, &ack.device_id, guard.backend());
+    let negotiated_agent =
+        match confirm_host_acknowledgement(local_agent, ack.agent_monitor_capabilities.as_ref()) {
+            CapabilityNegotiation::Agreed(capabilities) => Some(capabilities),
+            _ => None,
+        };
     let (session, channels) = spawn_session_loops(
         guard.take(),
         ctrl_tx,
@@ -2084,8 +2337,60 @@ async fn complete_client_handshake(
         ack.os.clone(),
         ack.device_name.clone(),
         ack.device_id.clone(),
+        negotiated_agent,
     );
     Ok((session, channels, ack, verified_host_pk))
+}
+
+fn validate_agent_monitor_outbound(
+    negotiated: Option<NegotiatedCapabilities>,
+    env: &pb::ControlEnvelope,
+) -> Result<()> {
+    if !matches!(
+        env.payload,
+        Some(pb::control_envelope::Payload::AgentMonitor(_))
+    ) {
+        return Ok(());
+    }
+    let caps = negotiated.ok_or_else(|| {
+        OpenUUError::Protocol("Agent Monitor frame sent without negotiated capabilities".into())
+    })?;
+    if !caps.supports_read_only_projection() {
+        return Err(OpenUUError::Protocol(
+            "Agent Monitor read-only capability was not negotiated".into(),
+        ));
+    }
+    let agent = validate_agent_in_control_envelope(env)?;
+    if agent.protocol_version != caps.version {
+        return Err(OpenUUError::Protocol(
+            "Agent Monitor frame version does not match negotiation".into(),
+        ));
+    }
+    let Some(frame) = agent.frame.as_ref() else {
+        return Err(OpenUUError::Protocol(
+            "Agent Monitor frame is absent".into(),
+        ));
+    };
+    validate_frame_features(frame, caps.features)?;
+    Ok(())
+}
+
+fn agent_monitor_receive_allowed(
+    negotiated: Option<NegotiatedCapabilities>,
+    env: &pb::ControlEnvelope,
+) -> bool {
+    let Some(caps) = negotiated else {
+        return false;
+    };
+    let Ok(agent) = validate_agent_in_control_envelope(env) else {
+        return false;
+    };
+    let Some(frame) = agent.frame.as_ref() else {
+        return false;
+    };
+    caps.supports_read_only_projection()
+        && agent.protocol_version == caps.version
+        && validate_frame_features(frame, caps.features).is_ok()
 }
 
 fn spawn_session_loops(
@@ -2096,8 +2401,11 @@ fn spawn_session_loops(
     peer_os: String,
     peer_name: String,
     peer_device_id: String,
+    agent_monitor: Option<NegotiatedCapabilities>,
 ) -> (Arc<PeerSession>, IncomingChannels) {
     let (ctrl_out_tx, ctrl_out_rx) = mpsc::channel::<pb::ControlEnvelope>(256);
+    let (agent_out_tx, agent_out_rx) =
+        mpsc::channel::<pb::ControlEnvelope>(AGENT_INBOUND_QUEUE_CAPACITY);
     let (vid_out_tx, vid_out_rx) = mpsc::channel::<VideoFrame>(48);
     let (aud_out_tx, aud_out_rx) = mpsc::channel::<AudioFrame>(96);
     let (ctrl_in_tx, mut ctrl_in_rx) = mpsc::channel::<(Bytes, bool)>(512);
@@ -2330,12 +2638,14 @@ fn spawn_session_loops(
 
     // Control stream reader (intercepts internal `WebRtcSignal` upgrades & `DiagProbe` checks transparently)
     let ctrl_out_tx_blob = ctrl_out_tx.clone();
+    let mut agent_out_tx_for_rx = Some(agent_out_tx.clone());
     let ctrl_in_tx_for_diag = ctrl_in_tx.clone();
     let host_diag_for_rx = Arc::clone(&host_diag);
     let diag_waiters_for_rx = Arc::clone(&diag_waiters);
     let bridge_for_ctrl_rx = Arc::clone(&webrtc_bridge);
     let hold_for_ctrl_rx = Arc::clone(&webrtc_hold_until);
     let backend_for_ctrl_rx = backend.clone();
+    let agent_monitor_for_rx = agent_monitor;
     let report_delivery = vid_in_tx.report_sink();
     let set_video_quality = vid_in_tx.quality_sink();
     tokio::spawn(async move {
@@ -2438,6 +2748,30 @@ fn spawn_session_loops(
                                 .and_then(|mut g| g.remove(&resp.probe_id));
                             if let Some(w) = waiter {
                                 let _ = w.send(resp.clone());
+                            }
+                            continue;
+                        }
+                        Some(pb::control_envelope::Payload::AgentMonitor(_)) => {
+                            if !agent_monitor_receive_allowed(agent_monitor_for_rx, &env) {
+                                warn!("dropping Agent Monitor control frame without valid negotiation");
+                                continue;
+                            }
+                            let Some(agent_tx) = agent_out_tx_for_rx.as_ref() else {
+                                warn!("Agent Monitor inbound stream closed; dropping frame");
+                                continue;
+                            };
+                            match agent_tx.try_send(env) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    agent_out_tx_for_rx = None;
+                                    warn!(
+                                        "Agent Monitor inbound queue full; closing Agent stream without blocking control loop"
+                                    );
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    agent_out_tx_for_rx = None;
+                                    warn!("Agent Monitor inbound queue closed; dropping frame");
+                                }
                             }
                             continue;
                         }
@@ -2588,12 +2922,14 @@ fn spawn_session_loops(
         peer_os,
         peer_name,
         peer_device_id,
+        agent_monitor,
     });
 
     (
         session,
         IncomingChannels {
             control_rx: ctrl_out_rx,
+            agent_rx: agent_out_rx,
             video_rx: vid_out_rx,
             audio_rx: aud_out_rx,
         },
@@ -2919,6 +3255,12 @@ async fn read_audio_stream_loop(stream: &mut BackendRecvStream, tx: &mpsc::Sende
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_monitor::auth::{
+        AuthContext as AgentAuthContext, Direction as AgentDirection,
+        GrantEngine as AgentGrantEngine, GrantRecord as AgentGrantRecord,
+        GrantRequest as AgentGrantRequest, NegotiatedCapabilities as AgentAuthCapabilities,
+        Purpose as AgentPurpose,
+    };
     use crate::identity::TrustedPeer;
     use crate::protocol::{AudioCodec, VideoCodec, VIDEO_FLAG_KEYFRAME};
     use crate::wan::{bind_iroh_endpoint, OpenUUTicket};
@@ -2929,6 +3271,706 @@ mod tests {
         assert_eq!(burst_mbps(50_000, Duration::from_millis(80)), 5.0);
         assert_eq!(burst_mbps(0, Duration::from_millis(10)), 0.0);
         assert_eq!(burst_mbps(50_000, Duration::ZERO), 0.0);
+    }
+
+    fn agent_probe_envelope() -> pb::ControlEnvelope {
+        let envelope = pb::AgentMonitorEnvelope {
+            protocol_version: crate::agent_wire::AGENT_PROTOCOL_VERSION,
+            frame_id: "frame-1".into(),
+            sequence: 1,
+            subscription_id: String::new(),
+            frame: Some(pb::agent_monitor_envelope::Frame::Hello(
+                pb::AgentMonitorHello {
+                    device_id: "client-1".into(),
+                    host_generation: 1,
+                    supported_sources: vec![pb::AgentSourceKind::AgentSourceCodex as i32],
+                    read_only: true,
+                },
+            )),
+        };
+        crate::agent_wire::wrap_agent_envelope(&envelope).unwrap()
+    }
+
+    fn agent_test_grant(issuer_device_id: &str, subject_device_id: &str) -> AgentGrantRecord {
+        let context = AgentAuthContext {
+            local_device_id: issuer_device_id.into(),
+            peer_device_id: subject_device_id.into(),
+            peer_paired: true,
+            host_generation: 1,
+            negotiated: Some(AgentAuthCapabilities::m1()),
+        };
+        let request = AgentGrantRequest {
+            device_id: subject_device_id.into(),
+            direction: AgentDirection::HostToObserver,
+            purpose: AgentPurpose::StatusProjection,
+            expected_revision: 0,
+            expires_at_ms: 10_000_000,
+            scopes: vec!["status.read".into()],
+            nonce: vec![1, 2, 3, 4],
+        };
+        AgentGrantEngine::new()
+            .approve(&context, &request, 1_000_000)
+            .unwrap()
+    }
+
+    fn install_agent_test_grant(
+        logical: &mut crate::agent_transport::AgentLogicalSession,
+        issuer_device_id: &str,
+        subject_device_id: &str,
+    ) {
+        let record = agent_test_grant(issuer_device_id, subject_device_id);
+        logical.install_grant(&record).unwrap();
+    }
+
+    fn agent_hello_ack_envelope(
+        subscription_id: &str,
+        sequence: u64,
+        device_id: &str,
+        host_generation: u32,
+    ) -> pb::AgentMonitorEnvelope {
+        pb::AgentMonitorEnvelope {
+            protocol_version: crate::agent_wire::AGENT_PROTOCOL_VERSION,
+            frame_id: format!("ack-{sequence}"),
+            sequence,
+            subscription_id: subscription_id.into(),
+            frame: Some(pb::agent_monitor_envelope::Frame::HelloAck(
+                pb::AgentMonitorHelloAck {
+                    accepted: true,
+                    reason_code: String::new(),
+                    device_id: device_id.into(),
+                    host_generation,
+                    supported_sources: vec![pb::AgentSourceKind::AgentSourceCodex as i32],
+                },
+            )),
+        }
+    }
+
+    fn agent_snapshot_envelope(
+        subscription_id: &str,
+        sequence: u64,
+        stream_id: &str,
+    ) -> pb::AgentMonitorEnvelope {
+        pb::AgentMonitorEnvelope {
+            protocol_version: crate::agent_wire::AGENT_PROTOCOL_VERSION,
+            frame_id: format!("snapshot-{sequence}"),
+            sequence,
+            subscription_id: subscription_id.into(),
+            frame: Some(pb::agent_monitor_envelope::Frame::Snapshot(
+                pb::AgentSnapshot {
+                    stream_id: stream_id.into(),
+                    watermark: 1,
+                    earliest_replayable: 0,
+                    generated_at_ms: 2_000,
+                    sources: Vec::new(),
+                    records: Vec::new(),
+                },
+            )),
+        }
+    }
+
+    #[test]
+    fn agent_monitor_outbound_and_receive_gates_require_matching_negotiation() {
+        let agent_env = agent_probe_envelope();
+        let ping = pb::ControlEnvelope {
+            seq: 9,
+            payload: Some(pb::control_envelope::Payload::Ping(pb::Ping {
+                timestamp_us: 1,
+            })),
+        };
+        assert!(validate_agent_monitor_outbound(None, &ping).is_ok());
+        assert!(matches!(
+            validate_agent_monitor_outbound(None, &agent_env),
+            Err(OpenUUError::Protocol(_))
+        ));
+        let negotiated = crate::agent_wire::NegotiatedCapabilities {
+            version: 1,
+            features: crate::agent_wire::M1_READ_ONLY_FEATURES,
+        };
+        assert!(validate_agent_monitor_outbound(Some(negotiated), &agent_env).is_ok());
+        assert!(!agent_monitor_receive_allowed(None, &agent_env));
+        assert!(agent_monitor_receive_allowed(Some(negotiated), &agent_env));
+        let wrong_version = crate::agent_wire::NegotiatedCapabilities {
+            version: 2,
+            features: crate::agent_wire::M1_READ_ONLY_FEATURES,
+        };
+        assert!(validate_agent_monitor_outbound(Some(wrong_version), &agent_env).is_err());
+        assert!(!agent_monitor_receive_allowed(Some(wrong_version), &agent_env));
+    }
+
+    #[tokio::test]
+    async fn agent_monitor_handshake_is_opt_in_and_gates_agent_frames() {
+        let host_id = DeviceIdentity::ephemeral("Agent-Host").unwrap();
+        let client_id = DeviceIdentity::ephemeral("Agent-Observer").unwrap();
+        let endpoint = bind_host_endpoint(&host_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let host_ep = endpoint.clone();
+        let host_for_task = host_id.clone();
+        let host_task = tokio::spawn(async move {
+            accept_client_session_with_agent(
+                &host_ep,
+                &host_for_task,
+                Some("246810"),
+                LocalAgentCapabilities::read_only(true),
+            )
+            .await
+        });
+        let pending = dial_host_pinned(addr, None).await.unwrap();
+        let (client_session, client_channels, ack, _, _) = pending
+            .handshake_with_agent_monitor(
+                &client_id,
+                "246810",
+                LocalAgentCapabilities::read_only(true),
+            )
+            .await
+            .unwrap();
+        let ack_caps = ack
+            .agent_monitor_capabilities
+            .expect("enabled host must acknowledge Agent Monitor capabilities");
+        assert_eq!(ack_caps.min_version, 1);
+        assert_eq!(ack_caps.max_version, 1);
+        assert!(ack_caps.enabled);
+        assert!(client_session.agent_monitor_capabilities().is_some());
+        let mut client_channels = client_channels;
+        let (host_session, mut host_channels, hello) = host_task.await.unwrap().unwrap();
+        assert!(hello.agent_monitor_capabilities.is_some());
+        assert!(host_session.agent_monitor_capabilities().is_some());
+
+        let mut client_agent = crate::agent_transport::AgentLogicalSession::attach(
+            &client_session,
+            crate::agent_transport::AgentRole::Observer,
+            client_id.device_id.clone(),
+            "sub-1",
+            1,
+        )
+        .unwrap();
+        let mut host_agent = crate::agent_transport::AgentLogicalSession::attach(
+            &host_session,
+            crate::agent_transport::AgentRole::Host,
+            host_id.device_id.clone(),
+            "sub-1",
+            1,
+        )
+        .unwrap();
+        client_agent
+            .send_hello(
+                &client_session,
+                vec![pb::AgentSourceKind::AgentSourceCodex],
+            )
+            .await
+            .unwrap();
+        let received = tokio::time::timeout(
+            Duration::from_secs(2),
+            host_channels.agent_rx.recv(),
+        )
+        .await
+        .unwrap()
+        .expect("host should receive negotiated Agent Monitor frame");
+        assert!(matches!(
+            received.payload,
+            Some(pb::control_envelope::Payload::AgentMonitor(_))
+        ));
+        if let Some(pb::control_envelope::Payload::AgentMonitor(agent)) = &received.payload {
+            assert_eq!(agent.subscription_id, "sub-1");
+            host_agent.validate_inbound(&host_session, agent).unwrap();
+            assert!(
+                host_agent.validate_inbound(&host_session, agent).is_err(),
+                "duplicate inbound sequence must be rejected"
+            );
+        }
+        let premature_subscribe = pb::AgentMonitorEnvelope {
+            protocol_version: crate::agent_wire::AGENT_PROTOCOL_VERSION,
+            frame_id: "premature-subscribe".into(),
+            sequence: 2,
+            subscription_id: "sub-1".into(),
+            frame: Some(pb::agent_monitor_envelope::Frame::SubscribeRequest(
+                pb::AgentSubscriptionRequest {
+                    device_id: client_id.device_id.clone(),
+                    direction: pb::AgentDirection::HostToObserver as i32,
+                    purpose: pb::AgentPurpose::StatusProjection as i32,
+                    expected_revision: 0,
+                    expires_at_ms: 61_000_000,
+                    scopes: vec!["status.read".into()],
+                    nonce: vec![1, 2, 3, 4],
+                },
+            )),
+        };
+        assert!(
+            host_agent
+                .validate_inbound_precheck(&host_session, &premature_subscribe)
+                .is_err(),
+            "host must not accept subscription before sending accepted hello ack"
+        );
+
+        host_agent
+            .send_frame(
+                &host_session,
+                pb::agent_monitor_envelope::Frame::HelloAck(pb::AgentMonitorHelloAck {
+                    accepted: true,
+                    reason_code: String::new(),
+                    device_id: host_id.device_id.clone(),
+                    host_generation: 1,
+                    supported_sources: vec![pb::AgentSourceKind::AgentSourceCodex as i32],
+                }),
+            )
+            .await
+            .unwrap();
+        let hello_ack = tokio::time::timeout(
+            Duration::from_secs(2),
+            client_channels.agent_rx.recv(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let hello_ack_agent = match hello_ack.payload.as_ref() {
+            Some(pb::control_envelope::Payload::AgentMonitor(agent)) => agent,
+            other => panic!("unexpected HelloAck payload: {other:?}"),
+        };
+        client_agent
+            .validate_inbound(&client_session, hello_ack_agent)
+            .unwrap();
+        let duplicate_hello_ack = pb::AgentMonitorEnvelope {
+            sequence: hello_ack_agent.sequence + 1,
+            frame_id: "duplicate-hello-ack".into(),
+            ..hello_ack_agent.clone()
+        };
+        assert!(
+            client_agent
+                .validate_inbound(&client_session, &duplicate_hello_ack)
+                .is_err(),
+            "observer must reject a duplicate HelloAck"
+        );
+        assert!(
+            host_agent
+                .validate_inbound_precheck(&host_session, &premature_subscribe)
+                .is_ok(),
+            "subscription becomes valid after the host emits accepted hello ack"
+        );
+
+        let mut probe = crate::agent_transport::AgentLogicalSession::attach(
+            &client_session,
+            crate::agent_transport::AgentRole::Observer,
+            client_id.device_id.clone(),
+            "sub-probe",
+            1,
+        )
+        .unwrap();
+        probe
+            .validate_inbound(
+                &client_session,
+                &agent_hello_ack_envelope(
+                    "sub-probe",
+                    1,
+                    &host_id.device_id,
+                    1,
+                ),
+            )
+            .unwrap();
+        let probe_snapshot = agent_snapshot_envelope("sub-probe", 2, "stream-probe");
+        assert!(
+            probe
+                .validate_inbound(&client_session, &probe_snapshot)
+                .is_err(),
+            "data frame without an active grant must be rejected"
+        );
+        install_agent_test_grant(&mut probe, &host_id.device_id, &client_id.device_id);
+        probe
+            .validate_inbound(&client_session, &probe_snapshot)
+            .expect("failed authorization must not consume the sequence number");
+        assert!(
+            probe
+                .validate_inbound(&client_session, &probe_snapshot)
+                .is_err(),
+            "successfully committed sequence must reject replay"
+        );
+
+        let mut expired_probe = crate::agent_transport::AgentLogicalSession::attach(
+            &client_session,
+            crate::agent_transport::AgentRole::Observer,
+            client_id.device_id.clone(),
+            "sub-exp-probe",
+            1,
+        )
+        .unwrap();
+        expired_probe
+            .validate_inbound(
+                &client_session,
+                &agent_hello_ack_envelope(
+                    "sub-exp-probe",
+                    1,
+                    &host_id.device_id,
+                    1,
+                ),
+            )
+            .unwrap();
+        let expired_context = AgentAuthContext {
+            local_device_id: host_id.device_id.clone(),
+            peer_device_id: client_id.device_id.clone(),
+            peer_paired: true,
+            host_generation: 1,
+            negotiated: Some(AgentAuthCapabilities::m1()),
+        };
+        let expired_request = AgentGrantRequest {
+            device_id: client_id.device_id.clone(),
+            direction: AgentDirection::HostToObserver,
+            purpose: AgentPurpose::StatusProjection,
+            expected_revision: 0,
+            expires_at_ms: 2_000,
+            scopes: vec!["status.read".into()],
+            nonce: vec![9, 8, 7, 6],
+        };
+        let expired_engine = {
+            let mut engine = AgentGrantEngine::new();
+            let record = engine
+                .approve(&expired_context, &expired_request, 1_000)
+                .unwrap();
+            expired_probe.install_grant(&record).unwrap();
+            engine
+        };
+        let expired_snapshot = agent_snapshot_envelope("sub-exp-probe", 2, "stream-exp");
+        expired_probe
+            .validate_inbound_precheck(&client_session, &expired_snapshot)
+            .unwrap();
+        assert_eq!(
+            expired_probe
+                .authorize_frame(
+                    &expired_engine,
+                    expired_snapshot.frame.as_ref().unwrap(),
+                    3_000,
+                )
+                .unwrap_err(),
+            agent_monitor::auth::AuthError::Expired
+        );
+        expired_probe
+            .validate_inbound_precheck(&client_session, &expired_snapshot)
+            .expect("expired authorization must not commit the inbound sequence");
+        expired_probe
+            .commit_validated_inbound(&expired_snapshot)
+            .unwrap();
+        assert!(expired_probe
+            .validate_inbound_precheck(&client_session, &expired_snapshot)
+            .is_err());
+
+        let mut revoked_probe = crate::agent_transport::AgentLogicalSession::attach(
+            &client_session,
+            crate::agent_transport::AgentRole::Observer,
+            client_id.device_id.clone(),
+            "sub-rev-probe",
+            1,
+        )
+        .unwrap();
+        revoked_probe
+            .validate_inbound(
+                &client_session,
+                &agent_hello_ack_envelope(
+                    "sub-rev-probe",
+                    1,
+                    &host_id.device_id,
+                    1,
+                ),
+            )
+            .unwrap();
+        let revoked_request = AgentGrantRequest {
+            expires_at_ms: 61_000,
+            ..expired_request
+        };
+        let mut revoked_engine = AgentGrantEngine::new();
+        let revoked_record = revoked_engine
+            .approve(&expired_context, &revoked_request, 1_000)
+            .unwrap();
+        revoked_probe.install_grant(&revoked_record).unwrap();
+        revoked_engine
+            .revoke(
+                &revoked_record.grant_id,
+                revoked_record.revision,
+                2_000,
+                "test_revoke",
+            )
+            .unwrap();
+        let revoked_snapshot = agent_snapshot_envelope("sub-rev-probe", 2, "stream-rev");
+        revoked_probe
+            .validate_inbound_precheck(&client_session, &revoked_snapshot)
+            .unwrap();
+        assert_eq!(
+            revoked_probe
+                .authorize_frame(
+                    &revoked_engine,
+                    revoked_snapshot.frame.as_ref().unwrap(),
+                    3_000,
+                )
+                .unwrap_err(),
+            agent_monitor::auth::AuthError::Revoked
+        );
+        revoked_probe
+            .validate_inbound_precheck(&client_session, &revoked_snapshot)
+            .expect("revoked authorization must not commit the inbound sequence");
+
+        let snapshot = pb::AgentSnapshot {
+            stream_id: "stream-1".into(),
+            watermark: 1,
+            earliest_replayable: 0,
+            generated_at_ms: 2_000,
+            sources: Vec::new(),
+            records: Vec::new(),
+        };
+        assert!(
+            host_agent
+                .send_frame(
+                    &host_session,
+                    pb::agent_monitor_envelope::Frame::Snapshot(snapshot.clone()),
+                )
+                .await
+                .is_err(),
+            "host must not send snapshot data before installing an active grant"
+        );
+        install_agent_test_grant(&mut host_agent, &host_id.device_id, &client_id.device_id);
+        install_agent_test_grant(&mut client_agent, &host_id.device_id, &client_id.device_id);
+        let sent_snapshot = host_agent
+            .send_frame(
+                &host_session,
+                pb::agent_monitor_envelope::Frame::Snapshot(snapshot.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            sent_snapshot.sequence, 2,
+            "failed unauthorized send must not consume a sequence number"
+        );
+        let snapshot_received = tokio::time::timeout(
+            Duration::from_secs(2),
+            client_channels.agent_rx.recv(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let snapshot_agent = match snapshot_received.payload.as_ref() {
+            Some(pb::control_envelope::Payload::AgentMonitor(agent)) => agent,
+            other => panic!("unexpected Snapshot payload: {other:?}"),
+        };
+        client_agent
+            .validate_inbound(&client_session, snapshot_agent)
+            .unwrap();
+        assert!(
+            client_agent
+                .validate_inbound(&client_session, snapshot_agent)
+                .is_err(),
+            "replayed snapshot must be rejected"
+        );
+
+        let mut wrong_subscription = snapshot_agent.clone();
+        wrong_subscription.frame_id = "wrong-sub".into();
+        wrong_subscription.sequence = 50;
+        wrong_subscription.subscription_id = String::new();
+        assert!(
+            client_agent
+                .validate_inbound(&client_session, &wrong_subscription)
+                .is_err(),
+            "empty subscription id must not bypass the bound subscription"
+        );
+
+        let mut forged_snapshot = snapshot_agent.clone();
+        forged_snapshot.frame_id = "observer-forged".into();
+        forged_snapshot.sequence = 51;
+        assert!(
+            host_agent
+                .validate_inbound(&host_session, &forged_snapshot)
+                .is_err(),
+            "observer must not be able to inject host-to-observer snapshots"
+        );
+        assert!(
+            client_agent
+                .build_envelope(pb::agent_monitor_envelope::Frame::Snapshot(snapshot.clone()))
+                .is_err(),
+            "observer outbound snapshot must be rejected"
+        );
+
+        let read_only_only = crate::agent_wire::NegotiatedCapabilities {
+            version: 1,
+            features: crate::agent_wire::AGENT_FEATURE_READ_ONLY_PROJECTION,
+        };
+        let wrapped_snapshot = crate::agent_wire::wrap_agent_envelope(snapshot_agent).unwrap();
+        assert!(
+            validate_agent_monitor_outbound(Some(read_only_only), &wrapped_snapshot).is_err()
+        );
+        assert!(!agent_monitor_receive_allowed(
+            Some(read_only_only),
+            &wrapped_snapshot
+        ));
+
+        client_agent.close();
+        assert!(!client_agent.is_open());
+        let ping_after_close = pb::ControlEnvelope {
+            seq: 77,
+            payload: Some(pb::control_envelope::Payload::Ping(pb::Ping {
+                timestamp_us: 2,
+            })),
+        };
+        client_session
+            .send_control(&ping_after_close)
+            .await
+            .unwrap();
+        let ping_received = tokio::time::timeout(
+            Duration::from_secs(2),
+            host_channels.control_rx.recv(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            ping_received.payload,
+            Some(pb::control_envelope::Payload::Ping(_))
+        ));
+        drop(client_channels.control_rx);
+        client_session.close();
+        host_session.close();
+
+        let host_ep = endpoint.clone();
+        let host_for_task = host_id.clone();
+        let host_task = tokio::spawn(async move {
+            accept_client_session(&host_ep, &host_for_task, Some("246810")).await
+        });
+        let pending = dial_host_pinned(addr, None).await.unwrap();
+        let (client_session, _client_channels, ack, _, _) = pending
+            .handshake_with_agent_monitor(
+                &client_id,
+                "246810",
+                LocalAgentCapabilities::read_only(true),
+            )
+            .await
+            .unwrap();
+        assert!(ack.agent_monitor_capabilities.is_none());
+        assert!(client_session.agent_monitor_capabilities().is_none());
+        assert!(matches!(
+            client_session.send_control(&agent_probe_envelope()).await,
+            Err(OpenUUError::Protocol(_))
+        ));
+        let (host_session, mut host_channels, hello) = host_task.await.unwrap().unwrap();
+        assert!(hello.agent_monitor_capabilities.is_some());
+        assert!(host_session.agent_monitor_capabilities().is_none());
+        // Bypass the client-side outbound gate to prove the host loop drops an
+        // unnegotiated Agent frame before it reaches the viewer control queue.
+        let raw_agent = encode_control(&agent_probe_envelope()).unwrap();
+        client_session
+            .control_in_tx
+            .try_send((raw_agent, true))
+            .unwrap();
+        let ping_marker = pb::ControlEnvelope {
+            seq: 91,
+            payload: Some(pb::control_envelope::Payload::Ping(pb::Ping {
+                timestamp_us: 9,
+            })),
+        };
+        client_session.send_control(&ping_marker).await.unwrap();
+        let next_control = tokio::time::timeout(
+            Duration::from_secs(2),
+            host_channels.control_rx.recv(),
+        )
+        .await
+        .unwrap()
+        .expect("host control channel should stay open");
+        assert!(matches!(
+            next_control.payload,
+            Some(pb::control_envelope::Payload::Ping(_))
+        ));
+        assert!(host_channels.agent_rx.try_recv().is_err());
+        client_session.close();
+        host_session.close();
+    }
+
+    #[tokio::test]
+    async fn agent_monitor_inbound_overflow_is_isolated_from_control_stream() {
+        let host_id = DeviceIdentity::ephemeral("Agent-Host-Overflow").unwrap();
+        let client_id = DeviceIdentity::ephemeral("Agent-Observer-Overflow").unwrap();
+        let endpoint = bind_host_endpoint(&host_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let host_ep = endpoint.clone();
+        let host_for_task = host_id.clone();
+        let host_task = tokio::spawn(async move {
+            accept_client_session_with_agent(
+                &host_ep,
+                &host_for_task,
+                Some("246810"),
+                LocalAgentCapabilities::read_only(true),
+            )
+            .await
+        });
+        let pending = dial_host_pinned(addr, None).await.unwrap();
+        let (client_session, client_channels, _, _, _) = pending
+            .handshake_with_agent_monitor(
+                &client_id,
+                "246810",
+                LocalAgentCapabilities::read_only(true),
+            )
+            .await
+            .unwrap();
+        let (host_session, mut host_channels, _) = host_task.await.unwrap().unwrap();
+        let mut client_agent = crate::agent_transport::AgentLogicalSession::attach(
+            &client_session,
+            crate::agent_transport::AgentRole::Observer,
+            client_id.device_id.clone(),
+            "sub-overflow",
+            1,
+        )
+        .unwrap();
+        install_agent_test_grant(&mut client_agent, &host_id.device_id, &client_id.device_id);
+        let ack = pb::AgentAck {
+            stream_id: "stream-overflow".into(),
+            range_id: 1,
+            watermark: 1,
+            persisted: true,
+        };
+        for _ in 0..(AGENT_INBOUND_QUEUE_CAPACITY + 16) {
+            client_agent
+                .send_frame(
+                    &client_session,
+                    pb::agent_monitor_envelope::Frame::Ack(ack.clone()),
+                )
+                .await
+                .unwrap();
+        }
+        let ping = pb::ControlEnvelope {
+            seq: 999,
+            payload: Some(pb::control_envelope::Payload::Ping(pb::Ping {
+                timestamp_us: 42,
+            })),
+        };
+        client_session.send_control(&ping).await.unwrap();
+        let next_control = tokio::time::timeout(
+            Duration::from_secs(2),
+            host_channels.control_rx.recv(),
+        )
+        .await
+        .expect("control stream must not block behind a saturated Agent queue")
+        .expect("control stream should remain open");
+        assert!(matches!(
+            next_control.payload,
+            Some(pb::control_envelope::Payload::Ping(_))
+        ));
+        for _ in 0..AGENT_INBOUND_QUEUE_CAPACITY {
+            let queued = tokio::time::timeout(
+                Duration::from_secs(2),
+                host_channels.agent_rx.recv(),
+            )
+            .await
+            .expect("queued Agent frames should already be available")
+            .expect("Agent queue should yield its retained frames");
+            assert!(matches!(
+                queued.payload,
+                Some(pb::control_envelope::Payload::AgentMonitor(_))
+            ));
+        }
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                host_channels.agent_rx.recv(),
+            )
+            .await
+            .expect("closed Agent queue should report termination")
+            .is_none(),
+            "overflow must close the Agent stream instead of silently accepting later frames"
+        );
+        drop(client_channels.control_rx);
+        client_session.close();
+        host_session.close();
     }
 
     #[tokio::test]
@@ -3454,6 +4496,7 @@ mod tests {
             false,
             false,
             "web",
+            LocalAgentCapabilities::read_only(false),
         )
         .await
         .unwrap();

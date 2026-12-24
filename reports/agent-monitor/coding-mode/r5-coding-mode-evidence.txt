@@ -1,0 +1,32 @@
+=== r5 Coding 模式真实远控现场证据（2026-12-24，本机 macOS 27.3 arm64）===
+候选二进制：/Applications/OpenUU.app/Contents/MacOS/OpenUU
+SHA-256：337de6f0f111d7ecbbd8e3be30f4d8e0646f9fee9827b6aa80222246fb5f195c
+远端：用户提供的远端 Mac（设备列表已保存并显示为已连接；未记录访问密码）
+
+1. 原生远控连接成功
+   - 本机 OpenUU 设备列表卡片显示：操控中 · Iroh 直连 · 266ms（后续截图为 231ms）。
+   - 设备卡第一行保留“挑应用(14) / 远程桌面 / 断开”，第二行出现“Coding 模式”入口。
+   - 截图：2026-12-24-r5-coding-waiting-host.png
+
+2. 点击 Coding 模式（远端 Host 为旧版 r4）
+   - 按钮进入禁用进度态：“等待 Host 授权…”。
+   - 20 秒握手超时后显示“重试 Coding 模式”与错误：
+     “等待远端 Host 授权超时：请确认对端已更新版本且已启用 Agent 监控。”
+   - 原因边界：r4 Host 没有 r5 的 openuu_agent_approve_coding_grant 自动批准入口，
+     因此对本机 r5 发起的 coding-mode 订阅停留在待人工批准状态。
+   - 截图：2026-12-24-r5-coding-waiting-host.png
+
+3. 用户在远端 Host 手动批准订阅并告知“已批准并授权”
+   - 本机设备卡第二行变为绿色“Coding 监控中”。
+   - 本机 Agent 监控面板顶部显示：
+     “Host 已批准订阅：观察端授权已写入本机授权库。”
+   - 面板摘要仍显示“1 台设备在线”，原远控会话保持“操控中 · Iroh 直连 · 231ms”，
+     未因 Coding 观察者订阅而断开。
+   - 截图：2026-12-24-r5-coding-active-manual-approval.png
+
+结论边界：
+- 已观察：真实远控连接 + r5 设备卡 Coding 入口 + 旧 Host 人工批准 + Observer 收到授权 +
+  按钮变为“Coding 监控中” + 原远控仍存活。
+- 尚未验证：两端均为 r5 时 Host 自动批准、无需人工点击的真实双机路径；
+  目前该自动批准门禁仅由 Rust 本机回环集成测试（新增 4 个 coding_grant 测试）覆盖。
+- 仍有既有缺口：生产任务采集与 Snapshot/Delta 任务投影未接入，面板不显示真实任务。

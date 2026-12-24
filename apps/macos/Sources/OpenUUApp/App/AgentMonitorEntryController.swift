@@ -1,0 +1,518 @@
+import AppKit
+import Combine
+import Foundation
+
+/// Runtime orchestration for the ENTRY + MACUI slice.
+///
+/// This incremental build enables monitoring by default so a fresh install
+/// opens the Agent panel from the status item on the first click. If the user
+/// explicitly disables monitoring, no panel controller, timer, or notification
+/// observers are created and the upstream status item/menu stays untouched.
+/// Enabling installs the left-click route and actionable badge on the same
+/// unique NSStatusItem, and lazily creates the anchored glass panel.
+@MainActor
+final class AgentMonitorEntryController: NSObject, ObservableObject {
+    static let shared = AgentMonitorEntryController()
+
+    private let defaults: UserDefaults
+    private(set) var preferences: AgentMonitorEntryPreferences
+    @Published private(set) var isMonitoringEnabled: Bool
+    @Published private(set) var leftClickOpensMenu: Bool
+    @Published private(set) var actionableCount: Int
+    @Published private(set) var codingModeDeviceID: String?
+    @Published private(set) var codingModePhase: AgentMonitorCodingModePhase = .idle
+
+    private var panelModelStorage: AgentMonitorPanelModel?
+    private var hostBridge: OpenUUBridge?
+    private var runtimeCoordinator: AgentMonitorRuntimeCoordinator?
+
+    /// Lazily created so the default-disabled launch path does not construct a
+    /// panel model, sample projection, timers, panels, or Combine observers.
+    var panelModel: AgentMonitorPanelModel {
+        if let panelModelStorage {
+            return panelModelStorage
+        }
+        let model = makePanelModel()
+        panelModelStorage = model
+        return model
+    }
+
+    var isPanelVisible: Bool {
+        panelController?.isVisible == true
+    }
+
+    private var panelController: AgentMonitorPanelController?
+    private var cancellables: Set<AnyCancellable> = []
+    private var onOpenMainWindow: (@MainActor () -> Void)?
+    private var didInstallCoordinatorHooks = false
+
+    private override init() {
+        let defaults = UserDefaults.standard
+        let loaded = AgentMonitorEntryPreferences.load(from: defaults)
+        self.defaults = defaults
+        self.preferences = loaded
+        self.isMonitoringEnabled = loaded.monitoringEnabled
+        self.leftClickOpensMenu = loaded.leftClickOpensMenu
+        self.actionableCount = 0
+        super.init()
+    }
+
+    private func makePanelModel() -> AgentMonitorPanelModel {
+        let now = Date()
+        let model = AgentMonitorPanelModel(
+            snapshot: AgentMonitorSnapshot.waitingForRuntime(now: now),
+            now: now
+        )
+        model.leftClickOpensMenuPreference = leftClickOpensMenu
+        model.onLeftClickPreferenceChanged = { [weak self] value in
+            self?.setLeftClickOpensMenu(value)
+        }
+        model.onDisableMonitoringRequested = { [weak self] in
+            self?.setMonitoringEnabled(false)
+        }
+        model.revokeAuthorizationHandler = { [weak self] authorization in
+            guard let self, let runtimeCoordinator = self.runtimeCoordinator else {
+                return .failure("Agent 运行时尚未启动，未执行撤销。")
+            }
+            return runtimeCoordinator.revokeAuthorization(authorization)
+        }
+        model.approvePendingSubscriptionHandler = { [weak self] pending in
+            guard let self, let runtimeCoordinator = self.runtimeCoordinator else {
+                return .failure("Agent 运行时尚未启动，无法批准订阅。")
+            }
+            return runtimeCoordinator.approvePendingSubscription(pending)
+        }
+        model.rejectPendingSubscriptionHandler = { [weak self] pending in
+            guard let self, let runtimeCoordinator = self.runtimeCoordinator else {
+                return .failure("Agent 运行时尚未启动，无法拒绝订阅。")
+            }
+            return runtimeCoordinator.rejectPendingSubscription(pending)
+        }
+        model.connectObserverHandler = { [weak self] request in
+            guard let self, let runtimeCoordinator = self.runtimeCoordinator else {
+                return .failure("Agent 运行时尚未启动，无法发起观察端连接。")
+            }
+            return runtimeCoordinator.connectObserver(request)
+        }
+        model.disconnectObserverHandler = { [weak self] in
+            guard let self, let runtimeCoordinator = self.runtimeCoordinator else {
+                return .failure("Agent 运行时尚未启动，无法断开观察端。")
+            }
+            return runtimeCoordinator.disconnectObserver()
+        }
+        model.refreshRuntimeHandler = { [weak self] in
+            guard let self, let runtimeCoordinator = self.runtimeCoordinator else {
+                return .failure("Agent 运行时尚未启动，无法刷新状态。")
+            }
+            return runtimeCoordinator.refreshRuntimeState(updateBannerOnFailure: true)
+        }
+        return model
+    }
+
+    // MARK: - Wiring
+
+    /// Called once by `OpenUUAppDelegate` after the upstream menu coordinator
+    /// is configured. `onOpenMainWindow` must call the original
+    /// `MainPanelCoordinator.shared.showMainPanel(isAutoTriggered: false)`.
+    func configure(
+        hostBridge: OpenUUBridge,
+        onOpenMainWindow: @escaping @MainActor () -> Void
+    ) {
+        self.hostBridge = hostBridge
+        self.onOpenMainWindow = onOpenMainWindow
+        installCoordinatorHooksIfNeeded()
+        if AgentMonitorEntryPreferences.launchRequestsEnable(),
+           !isMonitoringEnabled {
+            isMonitoringEnabled = true
+            preferences.monitoringEnabled = true
+            preferences.save(to: defaults)
+        }
+        if isMonitoringEnabled {
+            activateMonitoringIfNeeded()
+        } else {
+            applyToCoordinator()
+        }
+    }
+
+    private func installCoordinatorHooksIfNeeded() {
+        guard !didInstallCoordinatorHooks else { return }
+        didInstallCoordinatorHooks = true
+        let coordinator = MenuBarAndDockCoordinator.shared
+
+        coordinator.onToggleAgentPanel = { [weak self] button in
+            MainActor.assumeIsolated {
+                self?.handleStatusItemToggle(button)
+            }
+        }
+        coordinator.onBeforeStatusMenuPresentation = { [weak self] in
+            MainActor.assumeIsolated {
+                self?.panelController?.requestDismiss(reason: .statusMenu)
+            }
+        }
+        coordinator.onShowAgentPanelFromMenu = { [weak self] button in
+            MainActor.assumeIsolated {
+                self?.showPanelFromMenu(button)
+            }
+        }
+        coordinator.onSetAgentLeftClickOpensMenu = { [weak self] value in
+            MainActor.assumeIsolated {
+                self?.setLeftClickOpensMenu(value)
+            }
+        }
+        coordinator.onStatusItemRemoved = { [weak self] in
+            MainActor.assumeIsolated {
+                self?.panelController?.requestDismiss(reason: .statusItemRemoved, allowBusy: true)
+            }
+        }
+    }
+
+    private func ensurePanelController() -> AgentMonitorPanelController {
+        if let panelController {
+            return panelController
+        }
+        let controller = AgentMonitorPanelController(model: panelModel)
+        controller.anchorRectProvider = {
+            MainActor.assumeIsolated {
+                MenuBarAndDockCoordinator.shared.currentStatusButtonRectOnScreen()
+            }
+        }
+        controller.onOpenOriginalWorkspace = { [weak self] in
+            MainActor.assumeIsolated {
+                self?.onOpenMainWindow?()
+            }
+        }
+        controller.onVisibilityChanged = { visible in
+            if visible {
+                MainPanelCoordinator.shared.noteAgentMonitorPanelPresented()
+            }
+        }
+        panelController = controller
+        return controller
+    }
+
+    // MARK: - Enable / Disable
+
+    func setMonitoringEnabled(_ enabled: Bool) {
+        guard isMonitoringEnabled != enabled else {
+            return
+        }
+        isMonitoringEnabled = enabled
+        preferences.monitoringEnabled = enabled
+        preferences.save(to: defaults)
+
+        if enabled {
+            activateMonitoringIfNeeded()
+        } else {
+            panelController?.stopMonitoring()
+            cancellables.removeAll()
+            runtimeCoordinator?.stop()
+            runtimeCoordinator = nil
+            codingModeDeviceID = nil
+            codingModePhase = .idle
+            panelModelStorage?.prepareForDisable()
+            actionableCount = 0
+            applyToCoordinator()
+        }
+    }
+
+    private func activateMonitoringIfNeeded() {
+        let model = panelModel
+        startProjectionObservationIfNeeded()
+        if runtimeCoordinator == nil {
+            guard let hostBridge else {
+                model.reportRuntimeIssue("无法启动 Agent 运行时：Host bridge 尚未配置。")
+                applyToCoordinator()
+                return
+            }
+            model.resetRuntimeState(now: Date())
+            let coordinator = AgentMonitorRuntimeCoordinator(
+                hostBridge: hostBridge,
+                model: model
+            )
+            coordinator.onCodingModePhaseChanged = { [weak self] deviceID, phase in
+                self?.applyCodingModeState(deviceID: deviceID, phase: phase)
+            }
+            runtimeCoordinator = coordinator
+            coordinator.start()
+        } else {
+            runtimeCoordinator?.refreshRuntimeState()
+        }
+        model.tick(now: Date())
+        let controller = ensurePanelController()
+        controller.startMonitoring()
+        actionableCount = AgentMonitorActionableBadge.count(
+            tasks: model.snapshot.tasks,
+            authorizations: model.snapshot.authorizations,
+            at: model.referenceTime
+        )
+        applyToCoordinator()
+    }
+
+    func setLeftClickOpensMenu(_ opensMenu: Bool) {
+        guard leftClickOpensMenu != opensMenu else {
+            return
+        }
+        leftClickOpensMenu = opensMenu
+        preferences.leftClickOpensMenu = opensMenu
+        preferences.save(to: defaults)
+        if let panelModelStorage,
+           panelModelStorage.leftClickOpensMenuPreference != opensMenu {
+            panelModelStorage.leftClickOpensMenuPreference = opensMenu
+        }
+        applyToCoordinator()
+    }
+
+    private func applyToCoordinator() {
+        MenuBarAndDockCoordinator.shared.updateAgentMonitorEntry(
+            enabled: isMonitoringEnabled,
+            leftClickOpensMenu: leftClickOpensMenu,
+            actionableCount: isMonitoringEnabled ? actionableCount : 0
+        )
+    }
+
+    // MARK: - Projection Updates
+
+    private func startProjectionObservationIfNeeded() {
+        guard cancellables.isEmpty else { return }
+        let model = panelModel
+        model.$snapshot
+            .combineLatest(model.$referenceTime)
+            .sink { [weak self] snapshot, referenceTime in
+                MainActor.assumeIsolated {
+                    self?.updateActionableCount(
+                        tasks: snapshot.tasks,
+                        authorizations: snapshot.authorizations,
+                        now: referenceTime
+                    )
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    private func updateActionableCount(
+        tasks: [AgentMonitorTask],
+        authorizations: [AgentMonitorAuthorization],
+        now: Date
+    ) {
+        let count = AgentMonitorActionableBadge.count(
+            tasks: tasks,
+            authorizations: authorizations,
+            at: now
+        )
+        if actionableCount != count {
+            actionableCount = count
+        }
+        applyToCoordinator()
+    }
+
+    /// Replay/backend ingestion entry points. They update the same sanitized
+    /// projection model used by the native panel and badge.
+    func apply(snapshot: AgentMonitorSnapshot, now: Date = Date()) {
+        _ = panelModel.apply(snapshot: snapshot, now: now)
+    }
+
+    func apply(delta: AgentMonitorDelta, now: Date = Date()) {
+        _ = panelModel.apply(delta: delta, now: now)
+    }
+
+    /// Launch-only QA entry point (`--open-agent-monitor-panel` or
+    /// `OPENUU_AGENT_MONITOR_OPEN_PANEL=1`). Presents the exact same anchored
+    /// panel as the status item click and is a no-op unless monitoring is
+    /// already enabled.
+    func presentPanelForLaunchVerification() {
+        guard isMonitoringEnabled else {
+            return
+        }
+        presentMonitoringPanel()
+    }
+
+    /// Presents the same anchored glass panel as the status item click.
+    func presentMonitoringPanel() {
+        guard isMonitoringEnabled else {
+            return
+        }
+        let controller = ensurePanelController()
+        controller.present(
+            anchorRectOnScreen: MenuBarAndDockCoordinator.shared.currentStatusButtonRectOnScreen(),
+            statusButtonWindow: nil
+        )
+    }
+
+    // MARK: - Coding Mode (Device List one-click monitor authorization)
+
+    func codingModePhase(for deviceID: String) -> AgentMonitorCodingModePhase {
+        guard codingModeDeviceID == deviceID else {
+            return .idle
+        }
+        return codingModePhase
+    }
+
+    /// Starts the Coding-mode Agent Observer for a device that already has a
+    /// successfully connected OpenUU remote-control session. The Host
+    /// auto-approves only when its active remote-control Viewer session belongs
+    /// to the same device identity (see `openuu_agent_approve_coding_grant`).
+    @discardableResult
+    func startCodingMode(
+        for device: ManagedRemoteDevice,
+        session: RemotePeerSession?
+    ) -> AgentMonitorRuntimeActionResult {
+        guard let session else {
+            return recordCodingModeFailure(
+                deviceID: device.id,
+                message: "该设备尚未建立原远控会话，请先连接后再启动 Coding 模式。"
+            )
+        }
+        guard session.phase.isConnected else {
+            return recordCodingModeFailure(
+                deviceID: device.id,
+                message: "原远控连接尚未成功，无法启动 Coding 模式。"
+            )
+        }
+        if case .revoked(let message) = codingModePhase(for: device.id) {
+            return .failure(message)
+        }
+        let sessionRemoteID = session.remoteDeviceID
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedRemoteID = device.remoteDeviceID
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let remoteIdentity = sessionRemoteID.isEmpty ? savedRemoteID : sessionRemoteID
+        guard !remoteIdentity.isEmpty else {
+            return recordCodingModeFailure(
+                deviceID: device.id,
+                message: AgentMonitorCodingModeError.missingDeviceIdentity.message
+            )
+        }
+        let sessionPIN = session.lastConnectPassword
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedPIN = device.savedPassword
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectivePIN = sessionPIN.isEmpty ? savedPIN : sessionPIN
+        let request: AgentMonitorObserverConnectionRequest
+        switch AgentMonitorCodingMode.makeRequest(
+            deviceID: remoteIdentity,
+            target: session.target,
+            port: session.port,
+            pin: effectivePIN,
+            subscriptionID: AgentMonitorCodingMode.makeSubscriptionID()
+        ) {
+        case .success(let value):
+            request = value
+        case .failure(let error):
+            return recordCodingModeFailure(deviceID: device.id, message: error.message)
+        }
+
+        if !isMonitoringEnabled {
+            setMonitoringEnabled(true)
+        }
+        guard isMonitoringEnabled, let runtimeCoordinator else {
+            return recordCodingModeFailure(
+                deviceID: device.id,
+                message: "无法启动 Agent 监控运行时。"
+            )
+        }
+        let result = runtimeCoordinator.startCodingObserver(
+            deviceID: device.id,
+            request: request
+        )
+        if !result.succeeded {
+            recordCodingModeFailure(deviceID: device.id, message: result.message)
+        }
+        return result
+    }
+
+    func remoteSessionDidDisconnect(deviceID: String) {
+        guard codingModeDeviceID == deviceID else {
+            return
+        }
+        runtimeCoordinator?.stopCodingObserverIfNeeded(deviceID: deviceID)
+        if codingModeDeviceID == deviceID {
+            applyCodingModeState(deviceID: nil, phase: .idle)
+        }
+    }
+
+    @discardableResult
+    private func recordCodingModeFailure(
+        deviceID: String,
+        message: String
+    ) -> AgentMonitorRuntimeActionResult {
+        applyCodingModeState(deviceID: deviceID, phase: .failed(message))
+        return .failure(message)
+    }
+
+    private func applyCodingModeState(
+        deviceID: String?,
+        phase: AgentMonitorCodingModePhase
+    ) {
+        if codingModeDeviceID != deviceID {
+            codingModeDeviceID = deviceID
+        }
+        if codingModePhase != phase {
+            codingModePhase = phase
+        }
+    }
+
+    // MARK: - Entry & Notification Actions
+
+    private func handleStatusItemToggle(_ button: NSStatusBarButton?) {
+        guard isMonitoringEnabled else {
+            return
+        }
+        let controller = ensurePanelController()
+        let anchor = Self.anchorRectOnScreen(for: button)
+            ?? MenuBarAndDockCoordinator.shared.currentStatusButtonRectOnScreen()
+        controller.toggle(
+            anchorRectOnScreen: anchor,
+            statusButtonWindow: button?.window
+        )
+    }
+
+    private func showPanelFromMenu(_ button: NSStatusBarButton?) {
+        guard isMonitoringEnabled else {
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self, self.isMonitoringEnabled else { return }
+            let controller = self.ensurePanelController()
+            let anchor = Self.anchorRectOnScreen(for: button)
+                ?? MenuBarAndDockCoordinator.shared.currentStatusButtonRectOnScreen()
+            controller.present(
+                anchorRectOnScreen: anchor,
+                statusButtonWindow: button?.window
+            )
+        }
+    }
+
+    /// Notification click entry: validates the notification against current
+    /// task + authorization revision before opening. Invalidated references
+    /// may open the panel only to show the safe expired notice, never the old
+    /// request or old actions.
+    @discardableResult
+    func openNotification(
+        _ reference: AgentMonitorNotificationReference,
+        now: Date = Date()
+    ) -> AgentMonitorNotificationOpenOutcome {
+        guard isMonitoringEnabled else {
+            return .invalidated(reason: .monitoringDisabled)
+        }
+        let outcome = panelModel.openNotification(reference, now: now)
+        let controller = ensurePanelController()
+        controller.present(
+            anchorRectOnScreen: MenuBarAndDockCoordinator.shared.currentStatusButtonRectOnScreen(),
+            statusButtonWindow: nil
+        )
+        return outcome
+    }
+
+    /// Future Settings UI can call this to expose the same persisted preference.
+    var leftClickOpensMenuPreference: Bool {
+        leftClickOpensMenu
+    }
+
+    static func anchorRectOnScreen(for button: NSStatusBarButton?) -> CGRect? {
+        guard let button, let window = button.window else {
+            return nil
+        }
+        let rectInWindow = button.convert(button.bounds, to: nil)
+        return window.convertToScreen(rectInWindow)
+    }
+}

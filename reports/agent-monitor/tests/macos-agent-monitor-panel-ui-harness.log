@@ -1,0 +1,7 @@
+focus modality: all assertions passed
+initial: frame=(1292.0, 362.0, 620.0, 680.0) content=(0.0, 0.0, 620.0, 680.0) visible=true key=true
+settings: frame=(1292.0, 362.0, 620.0, 680.0) content=(0.0, 0.0, 620.0, 680.0) visible=true key=true
+source detail: frame=(1292.0, 362.0, 620.0, 680.0) content=(0.0, 0.0, 620.0, 680.0) visible=true key=true
+confirmation: frame=(1292.0, 362.0, 620.0, 680.0) content=(0.0, 0.0, 620.0, 680.0) visible=true key=true
+AgentMonitorPanelUIHarness: all assertions passed
+snapshots: /private/tmp/openuu-agent-monitor-panel-ui-harness-r5-new

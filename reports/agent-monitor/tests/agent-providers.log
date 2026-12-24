@@ -1,0 +1,84 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.07s
+     Running unittests src/lib.rs (target/debug/deps/agent_providers-fd2c36f69b2e6bce)
+
+running 55 tests
+test antigravity::tests::inner_truncated_conversations_degrade_health ... ok
+test antigravity::tests::active_flag_alone_is_loaded_not_running ... ok
+test antigravity::tests::root_and_child_entries_merge_across_turns ... ok
+test antigravity::tests::invisible_entries_and_hosts_are_recorded_without_guessing ... ok
+test antigravity::tests::repeated_preinvocation_hooks_collapse_to_one_event ... ok
+test antigravity::tests::root_conversation_merges_children_and_background_wins ... ok
+test antigravity::tests::old_version_without_root_id_does_not_merge_children ... ok
+test antigravity::tests::missing_version_disables_root_merge_and_records_gap ... ok
+test antigravity::tests::stale_termination_reason_does_not_override_live_status ... ok
+test antigravity::tests::repeated_stop_hooks_confirm_terminal_once ... ok
+test antigravity::tests::stop_only_completes_when_fully_idle_is_confirmed ... ok
+test claude::tests::done_without_background_status_stays_unconfirmed ... ok
+test antigravity::tests::unknown_version_degrades_to_unknown ... ok
+test claude::tests::approval_is_waiting_approval_not_completion ... ok
+test claude::tests::question_state_and_invisible_host_are_explicit ... ok
+test claude::tests::failed_cancelled_and_limited_are_distinct ... ok
+test claude::tests::hooks_cover_approval_stop_and_interrupt_without_history_spam ... ok
+test claude::tests::inner_truncated_agents_response_degrades_health ... ok
+test antigravity::tests::failure_cancel_and_limit_are_distinct_and_unknown_reason_is_unconfirmed ... ok
+test claude::tests::idle_is_loaded_and_background_stays_background ... ok
+test claude::tests::stale_latest_turn_does_not_complete_new_active_turn ... ok
+test claude::tests::underscored_user_message_hook_is_running ... ok
+test claude::tests::unknown_version_degrades_to_unknown ... ok
+test codex::tests::completed_thread_without_turn_or_background_evidence_stays_unconfirmed ... ok
+test antigravity::tests::stop_failure_preserves_limit_and_cancel_phases ... ok
+test claude::tests::done_turn_limit_and_unknown_turn_status_are_not_completed ... ok
+test codex::tests::approval_preserves_separate_attention_flags_and_request_ref ... ok
+test codex::tests::failure_is_an_explicit_terminal_state ... ok
+test codex::tests::inner_truncated_loaded_list_degrades_health ... ok
+test codex::tests::completion_without_background_evidence_stays_unconfirmed ... ok
+test codex::tests::loaded_without_state_is_not_inferred_running ... ok
+test codex::tests::no_trusted_source_reports_gap_and_no_observations ... ok
+test codex::tests::main_reply_complete_with_background_is_not_completed ... ok
+test codex::tests::distinct_pending_requests_are_not_collapsed_by_dedupe ... ok
+test codex::tests::historical_unmarked_turn_cannot_complete_running_thread ... ok
+test codex::tests::hooks_emit_sanitized_terminal_event_once ... ok
+test codex::tests::normal_replay_distinguishes_loaded_from_running ... ok
+test codex::tests::unknown_version_degrades_without_claiming_completion ... ok
+test codex::tests::read_state_terminal_branches_carry_host_evidence ... ok
+test orca::tests::inner_truncated_list_degrades_probe_and_snapshot_health ... ok
+test codex::tests::stale_turn_is_not_applied_to_different_active_turn ... ok
+test orca::tests::invisible_host_and_unverified_mapping_do_not_invent_state ... ok
+test orca::tests::bare_done_is_stopped_unconfirmed ... ok
+test orca::tests::explicit_unconfirmed_show_and_missing_turn_id_stay_unconfirmed ... ok
+test orca::tests::truncated_list_is_partial_and_never_infers_missing_sessions_done ... ok
+test redact::tests::opaque_ids_are_domain_separated_and_deterministic ... ok
+test redact::tests::safe_label_rejects_paths_and_control_text ... ok
+test registry::tests::replacing_an_adapter_is_scoped_to_its_source ... ok
+test orca::tests::working_state_without_terminal_outcome_stays_running ... ok
+test registry::tests::unavailable_sources_do_not_suppress_healthy_sources ... ok
+test orca::tests::normal_covers_chat_and_terminal_with_shapless_runtime ... ok
+test orca::tests::terminal_plugin_event_can_confirm_a_new_turn ... ok
+test orca::tests::unknown_version_degrades_to_unknown ... ok
+test orca::tests::show_response_confirms_terminal_without_retaining_reply_text ... ok
+test orca::tests::explicit_mapping_merges_with_native_correlation_but_same_cwd_does_not ... ok
+
+test result: ok. 55 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/privacy_and_registry.rs (target/debug/deps/privacy_and_registry-7ecd5c382ec8782b)
+
+running 10 tests
+test registry_accepts_trait_objects_and_preserves_stable_order ... ok
+test s02_only_verified_mapping_merges_native_and_orca_turns ... ok
+test not_installed_and_no_trusted_source_do_not_clear_other_records ... ok
+test source_failure_is_isolated_and_other_sources_remain_available ... ok
+test unknown_versions_degrade_to_unknown_across_all_four_sources ... ok
+test s03_background_is_not_completed_and_terminal_outcomes_stay_distinct ... ok
+test all_antigravity_fixtures_are_private_and_read_only ... ok
+test all_orca_fixtures_are_private_and_read_only ... ok
+test all_codex_fixtures_are_private_and_read_only ... ok
+test all_claude_fixtures_are_private_and_read_only ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests agent_providers
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

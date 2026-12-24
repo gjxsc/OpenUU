@@ -1,0 +1,19 @@
+{
+  "version": "1.4.0",
+  "truncated": true,
+  "observedAtMs": 1700000101000,
+  "runtime": "macos",
+  "listResponse": {
+    "truncated": true,
+    "agents": [
+      {
+        "orcaSessionId": "orca-truncated-1",
+        "kind": "chat",
+        "state": "working",
+        "activeTurnId": "turn-truncated-1",
+        "safeAlias": "truncated task",
+        "reply": "SECRET_ORCA_TRUNCATED_REPLY"
+      }
+    ]
+  }
+}

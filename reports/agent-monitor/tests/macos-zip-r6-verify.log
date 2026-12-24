@@ -1,0 +1,22 @@
+=== ZIP 2026-12-24T04:15:47Z ===
+b4a5ee9c2b38faf87e9ed9a75ce92505c43f671d0f1ff1a21f1f6faedeaccf0b  build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r6.zip
+=== ZIP contents ===
+    testing: OpenUU.app/Contents/Resources/AppIcon.png   OK
+    testing: OpenUU.app/Contents/Resources/fr.lproj/   OK
+    testing: OpenUU.app/Contents/Resources/fr.lproj/InfoPlist.strings   OK
+    testing: OpenUU.app/Contents/Info.plist   OK
+No errors detected in compressed data of build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r6.zip.
+total 0
+drwxr-xr-x    3 gjxsc  wheel     96 Dec 24 04:15 .
+drwxrwxrwt  331 root   wheel  10592 Dec 24 04:15 ..
+drwxr-xr-x    3 gjxsc  staff     96 Dec 24 04:14 OpenUU.app
+=== ZIP app binary ===
+1bd681aef847532017a7b425cb8ed8346cefe58c35dafca9016de6c75bbc0719  /private/tmp/openuu-r6-zip-check/OpenUU.app/Contents/MacOS/OpenUU
+/private/tmp/openuu-r6-zip-check/OpenUU.app: valid on disk
+/private/tmp/openuu-r6-zip-check/OpenUU.app: satisfies its Designated Requirement
+=== arch ===
+/private/tmp/openuu-r6-zip-check/OpenUU.app/Contents/MacOS/OpenUU: Mach-O 64-bit executable arm64
+=== symbols ===
+00000001004b0ca4 T _openuu_agent_approve_coding_grant
+00000001004b12bc T _openuu_agent_decode_projection_frame_json
+00000001004b48ec T _openuu_agent_send_projection_snapshot_json

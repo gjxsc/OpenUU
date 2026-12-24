@@ -1269,6 +1269,7 @@ final class AppState: ObservableObject {
     func disconnectSession(id: String) {
         guard let sess = sessions[id] else { return }
         sess.disconnect()
+        AgentMonitorEntryController.shared.remoteSessionDidDisconnect(deviceID: id)
         if selectedSessionID == id {
             selectedSessionID = connectedSessions.first?.id
         }
@@ -1279,6 +1280,7 @@ final class AppState: ObservableObject {
     func disconnectAllClientSessions() {
         for sess in sessions.values where sess.phase.isConnected || sess.phase.isConnecting {
             sess.disconnect()
+            AgentMonitorEntryController.shared.remoteSessionDidDisconnect(deviceID: sess.id)
         }
         selectedSessionID = nil
         reconcileClipboardSyncState()
@@ -1289,6 +1291,7 @@ final class AppState: ObservableObject {
     func deleteManagedDevice(_ device: ManagedRemoteDevice) {
         if let sess = sessions.removeValue(forKey: device.id) {
             sess.disconnect()
+            AgentMonitorEntryController.shared.remoteSessionDidDisconnect(deviceID: device.id)
         }
         activeSessionOrder.removeAll { $0 == device.id }
         if !device.remoteDeviceID.isEmpty {
@@ -1323,9 +1326,12 @@ final class AppState: ObservableObject {
         sess.showDebugHUD = showDebugHUD
         sess.qualityMode = defaultQualityMode
         sess.bridge.invertRemoteScroll = invertRemoteScroll
-        sess.onStateMutated = { [weak self] in
+        sess.onStateMutated = { [weak self, weak sess] in
             guard let self else { return }
             self.reconcileClipboardSyncState()
+            if let sess, !sess.phase.isConnected {
+                AgentMonitorEntryController.shared.remoteSessionDidDisconnect(deviceID: sess.id)
+            }
             self.objectWillChange.send()
         }
         sess.onStatusLog = { [weak self] msg in
@@ -2583,6 +2589,7 @@ final class MainPanelCoordinator {
     var onApplicationBecameActiveForPendingTransfer: (() -> Bool)?
     var onExplicitMainPanelRequested: (() -> Void)?
     var onApplicationResignedActive: (() -> Void)?
+    var isAgentMonitorPanelVisible: (() -> Bool)?
 
     private var lastRemoteFocusRequestAt: CFAbsoluteTime = 0
     private var lastBecameActiveAt: CFAbsoluteTime = 0
@@ -2612,6 +2619,11 @@ final class MainPanelCoordinator {
 
     func markRemoteWindowFocusRequested() {
         lastRemoteFocusRequestAt = CFAbsoluteTimeGetCurrent()
+        pendingAutoShowTask?.cancel()
+        pendingAutoShowTask = nil
+    }
+
+    func noteAgentMonitorPanelPresented() {
         pendingAutoShowTask?.cancel()
         pendingAutoShowTask = nil
     }
@@ -2756,6 +2768,9 @@ final class MainPanelCoordinator {
             guard let self, !Task.isCancelled else { return }
             self.pendingAutoShowTask = nil
             guard NSApp.isActive else { return }
+            if self.isAgentMonitorPanelVisible?() == true {
+                return
+            }
             if self.onApplicationBecameActiveForPendingTransfer?() == true {
                 self.cancelPendingAutoShowAndSuppressMainPanel(forNotificationClick: true)
                 return
@@ -2787,6 +2802,9 @@ final class MainPanelCoordinator {
             || isUserClickingRemoteProxyWindow() {
             return
         }
+        if isAgentMonitorPanelVisible?() == true {
+            return
+        }
         // Respect macOS native Cmd+Tab window restoration: if any OpenUU window (remote proxy
         // or main panel) is already visible, let macOS surface the most recently used one.
         // Clicking the OpenUU Dock icon still explicitly opens/surfaces the main panel via
@@ -2794,6 +2812,7 @@ final class MainPanelCoordinator {
         let hasVisibleWindow = NSApp.windows.contains { win in
             win.isVisible && !win.isMiniaturized && (
                 (win is RemoteProxyNSWindow) ||
+                (win is AgentMonitorPanel) ||
                 win.identifier == Self.mainPanelWindowIdentifier
             )
         }
@@ -2820,6 +2839,9 @@ final class MainPanelCoordinator {
             showMainPanel(isAutoTriggered: false)
             return
         }
+        if isAgentMonitorPanelVisible?() == true {
+            return
+        }
         scheduleDeferredAutoShowMainPanel(delayMilliseconds: 180)
     }
 
@@ -2836,6 +2858,11 @@ final class MainPanelCoordinator {
     }
 
     func showMainPanel(isAutoTriggered: Bool = false) {
+        if isAutoTriggered, isAgentMonitorPanelVisible?() == true {
+            pendingAutoShowTask?.cancel()
+            pendingAutoShowTask = nil
+            return
+        }
         pendingAutoShowTask?.cancel()
         pendingAutoShowTask = nil
         showMainPanelGeneration &+= 1
@@ -2930,6 +2957,15 @@ final class OpenUUAppDelegate: NSObject, NSApplicationDelegate {
 
         MainPanelCoordinator.shared.configure(state: state)
         MenuBarAndDockCoordinator.shared.configure(state: state)
+        AgentMonitorEntryController.shared.configure(
+            hostBridge: state.hostBridge,
+            onOpenMainWindow: {
+                MainPanelCoordinator.shared.showMainPanel(isAutoTriggered: false)
+            }
+        )
+        MainPanelCoordinator.shared.isAgentMonitorPanelVisible = {
+            AgentMonitorEntryController.shared.isPanelVisible
+        }
         state.startBackgroundServicesIfNeeded()
 
         let startSilently = LaunchOriginDetector.shouldStartSilentlyInBackground(
@@ -2940,6 +2976,15 @@ final class OpenUUAppDelegate: NSObject, NSApplicationDelegate {
             MenuBarAndDockCoordinator.shared.reconcileActivationPolicy()
         } else {
             MainPanelCoordinator.shared.showMainPanel(isAutoTriggered: false)
+        }
+
+        if AgentMonitorEntryController.shared.isMonitoringEnabled,
+           AgentMonitorEntryPreferences.launchRequestsOpenPanel() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(450)) {
+                MainActor.assumeIsolated {
+                    AgentMonitorEntryController.shared.presentPanelForLaunchVerification()
+                }
+            }
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300)) {
