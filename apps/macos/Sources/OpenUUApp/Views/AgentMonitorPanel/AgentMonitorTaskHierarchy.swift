@@ -59,6 +59,45 @@ enum AgentMonitorRunningAppClassifier {
         }
         return nil
     }
+
+    static func preferredApp(
+        for source: AgentMonitorSource,
+        among apps: [AgentMonitorRunningApp]
+    ) -> AgentMonitorRunningApp? {
+        let matches = apps.filter { self.source(for: $0) == source }
+        guard !matches.isEmpty else {
+            return nil
+        }
+        let canonicalBundleIDs: [String]
+        switch source {
+        case .codex:
+            canonicalBundleIDs = ["com.openai.codex"]
+        case .antigravity:
+            canonicalBundleIDs = ["com.google.antigravity"]
+        case .orca:
+            canonicalBundleIDs = ["com.stablyai.orca"]
+        case .claudeCode:
+            canonicalBundleIDs = [
+                "com.anthropic.claudefordesktop",
+                "ai.usemagpie.claude-desktop",
+            ]
+        }
+        for bundleID in canonicalBundleIDs {
+            if let preferred = matches.first(where: {
+                $0.bundleID.caseInsensitiveCompare(bundleID) == .orderedSame
+            }) {
+                return preferred
+            }
+        }
+        return matches.sorted { lhs, rhs in
+            let leftName = lhs.name.lowercased()
+            let rightName = rhs.name.lowercased()
+            if leftName != rightName {
+                return leftName < rightName
+            }
+            return lhs.bundleID.lowercased() < rhs.bundleID.lowercased()
+        }.first
+    }
 }
 
 enum AgentMonitorTaskHighlight: String, CaseIterable, Sendable {
@@ -140,6 +179,7 @@ struct AgentMonitorAgentSummary: Identifiable, Equatable, Sendable {
 
 struct AgentMonitorHostSummary: Identifiable, Equatable, Sendable {
     let hostKey: String
+    let hostDeviceID: String?
     let displayName: String
     let agents: [AgentMonitorAgentSummary]
     let highlights: AgentMonitorHighlightCounts

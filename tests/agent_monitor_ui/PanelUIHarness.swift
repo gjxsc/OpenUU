@@ -282,6 +282,7 @@ struct AgentMonitorPanelUIHarness {
             phase: AgentMonitorPhase,
             project: String,
             task: String,
+            sessionAlias: String,
             secondsAgo: TimeInterval
         ) -> AgentMonitorTask {
             let updated = fixtureNow.addingTimeInterval(-secondsAgo)
@@ -290,7 +291,7 @@ struct AgentMonitorPanelUIHarness {
                 source: source,
                 hostAlias: host,
                 projectAlias: "项目别名",
-                sessionAlias: "会话别名",
+                sessionAlias: sessionAlias,
                 phase: phase,
                 waitReason: phase == .waitingApproval ? .approval : nil,
                 confidence: .reported,
@@ -342,7 +343,8 @@ struct AgentMonitorPanelUIHarness {
                 isMuted: false,
                 revokedAt: nil,
                 revokedReason: nil,
-                runtimeRole: .observer
+                runtimeRole: .observer,
+                hostDeviceID: "device-study-12345678"
             ),
             AgentMonitorAuthorization(
                 id: "grant-ui-living",
@@ -357,7 +359,8 @@ struct AgentMonitorPanelUIHarness {
                 isMuted: false,
                 revokedAt: nil,
                 revokedReason: nil,
-                runtimeRole: .observer
+                runtimeRole: .observer,
+                hostDeviceID: "device-living-87654321"
             ),
         ]
         fixture.tasks = [
@@ -368,7 +371,18 @@ struct AgentMonitorPanelUIHarness {
                 phase: .waitingApproval,
                 project: "OpenUU",
                 task: "审批层级面板",
+                sessionAlias: "会话-审批",
                 secondsAgo: 12
+            ),
+            fixtureTask(
+                id: "task-ui-pending-secondary",
+                source: .codex,
+                host: "书房 Mac",
+                phase: .waitingApproval,
+                project: "OpenUU",
+                task: "审批结果回传",
+                sessionAlias: "会话-回传",
+                secondsAgo: 20
             ),
             fixtureTask(
                 id: "task-ui-running",
@@ -377,7 +391,18 @@ struct AgentMonitorPanelUIHarness {
                 phase: .running,
                 project: "OpenUU",
                 task: "层级导航实现",
+                sessionAlias: "会话-导航",
                 secondsAgo: 30
+            ),
+            fixtureTask(
+                id: "task-ui-running-secondary",
+                source: .codex,
+                host: "书房 Mac",
+                phase: .running,
+                project: "OpenUU",
+                task: "层级导航实现",
+                sessionAlias: "会话-导航",
+                secondsAgo: 36
             ),
             fixtureTask(
                 id: "task-ui-ended",
@@ -386,6 +411,7 @@ struct AgentMonitorPanelUIHarness {
                 phase: .completed,
                 project: "OpenUU",
                 task: "状态亮点验收",
+                sessionAlias: "会话-验收",
                 secondsAgo: 50
             ),
             fixtureTask(
@@ -395,6 +421,7 @@ struct AgentMonitorPanelUIHarness {
                 phase: .running,
                 project: "OpenUU",
                 task: "文档整理",
+                sessionAlias: "会话-文档",
                 secondsAgo: 80
             ),
             fixtureTask(
@@ -404,6 +431,7 @@ struct AgentMonitorPanelUIHarness {
                 phase: .completed,
                 project: "客厅项目",
                 task: "周末脚本",
+                sessionAlias: "会话-脚本",
                 secondsAgo: 120
             ),
         ]
@@ -438,9 +466,23 @@ struct AgentMonitorPanelUIHarness {
                 == [.claudeCode, .codex].sorted(by: { $0.rawValue < $1.rawValue }),
             "only started coding agents may appear under a host"
         )
-        require(studyHost?.highlights.pending == 1, "pending highlight must bubble to host row")
-        require(studyHost?.highlights.running == 2, "running highlights must bubble to host row")
+        require(studyHost?.highlights.pending == 2, "pending highlight must bubble to host row")
+        require(studyHost?.highlights.running == 3, "running highlights must bubble to host row")
         require(studyHost?.highlights.ended == 1, "unseen ended highlight must bubble to host row")
+
+        let codexTree = AgentMonitorTaskTreeBuilder.build(
+            tasks: fixture.tasks.filter {
+                $0.source == .codex && $0.hostAlias == "书房 Mac"
+            },
+            hostKey: "书房 Mac",
+            source: .codex
+        )
+        require(codexTree.count == 1, "same project label must group into one project")
+        require(codexTree.first?.title == "OpenUU", "project group title must use the safe project label")
+        require(codexTree.first?.sessions.count == 4, "project must group sessions by session alias")
+        let navSession = codexTree.first?.sessions.first(where: { $0.sessionAlias == "会话-导航" })
+        require(navSession?.tasks.count == 2, "multiple tasks in one session must stay nested under that session")
+        require(navSession?.title == "层级导航实现", "session title must use the safe task/session label")
         requireFixedSize(panel, expected: expectedSize, label: "hierarchy hosts")
         snapshot(
             contentView,
@@ -470,6 +512,15 @@ struct AgentMonitorPanelUIHarness {
             contentView,
             to: outputDirectory.appendingPathComponent("harness-hierarchy-tasks.png"),
             label: "hierarchy tasks"
+        )
+
+        model.selectGroup(.running)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        requireFixedSize(panel, expected: expectedSize, label: "hierarchy tasks running")
+        snapshot(
+            contentView,
+            to: outputDirectory.appendingPathComponent("harness-hierarchy-tasks-running.png"),
+            label: "hierarchy tasks running"
         )
 
         model.selectGroup(.ended)
@@ -506,6 +557,10 @@ struct AgentMonitorPanelUIHarness {
         model.markPendingTaskHandled("task-ui-pending")
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))
         require(!model.hasPendingHighlight(model.selectedTask!), "handling pending task must clear yellow dot")
+        require(
+            model.agentSummary(hostKey: "书房 Mac", source: .codex)?.highlights.pending == 1,
+            "handling one pending task must clear its yellow dot without hiding other pending tasks"
+        )
 
         model.selectSection(.sources)
         RunLoop.main.run(until: Date().addingTimeInterval(0.4))
@@ -518,6 +573,43 @@ struct AgentMonitorPanelUIHarness {
             label: "controlled hosts sources"
         )
         controller.stopMonitoring()
+
+        // MARK: - Remote open actions (fixture handlers; real OpenUU windows are E2E-only)
+
+        var desktopCalls: [(String, String?)] = []
+        model.openRemoteDesktopHandler = { hostKey, hostDeviceID in
+            desktopCalls.append((hostKey, hostDeviceID))
+            return .success("已打开整台桌面")
+        }
+        let actionHost = model.controlledHostSummaries.first(where: { $0.hostKey == "书房 Mac" })
+        require(actionHost != nil, "fixture host must exist for remote-open checks")
+        let desktopResult = model.openRemoteDesktop(for: actionHost!)
+        require(desktopResult.succeeded, "desktop handler success must propagate")
+        require(
+            desktopCalls.count == 1
+                && desktopCalls[0].0 == "书房 Mac"
+                && desktopCalls[0].1 == "device-study-12345678",
+            "desktop action must forward host key and stable host device id"
+        )
+
+        var appCalls: [(String, String?, AgentMonitorSource, String, String)] = []
+        model.openRemoteAppHandler = { hostKey, hostDeviceID, source, bundleID, appName in
+            appCalls.append((hostKey, hostDeviceID, source, bundleID, appName))
+            return .success("已打开应用")
+        }
+        let codexAgent = actionHost!.agents.first(where: { $0.source == .codex })
+        require(codexAgent != nil, "running Codex agent must exist")
+        let appResult = model.openRemoteApp(for: codexAgent!, host: actionHost!)
+        require(appResult.succeeded, "app handler success must propagate")
+        require(
+            appCalls.count == 1
+                && appCalls[0].0 == "书房 Mac"
+                && appCalls[0].1 == "device-study-12345678"
+                && appCalls[0].2 == .codex
+                && appCalls[0].3 == "com.openai.codex"
+                && appCalls[0].4 == "Codex",
+            "app action must forward exact running bundle id and app name from list_apps_resp"
+        )
 
         print("AgentMonitorPanelUIHarness: all assertions passed")
     }

@@ -1,0 +1,16 @@
+focus modality: all assertions passed
+initial: frame=(0.0, 0.0, 620.0, 680.0) content=(0.0, 0.0, 620.0, 680.0) visible=true key=false
+settings: frame=(0.0, 0.0, 620.0, 680.0) content=(0.0, 0.0, 620.0, 680.0) visible=true key=false
+source detail: frame=(0.0, 0.0, 620.0, 680.0) content=(0.0, 0.0, 620.0, 680.0) visible=true key=false
+confirmation: frame=(0.0, 0.0, 620.0, 680.0) content=(0.0, 0.0, 620.0, 680.0) visible=true key=false
+observer ready empty: frame=(0.0, 0.0, 620.0, 680.0) content=(0.0, 0.0, 620.0, 680.0) visible=true key=false
+approval pending: frame=(0.0, 0.0, 620.0, 680.0) content=(0.0, 0.0, 620.0, 680.0) visible=true key=false
+approval confirming: frame=(0.0, 0.0, 620.0, 680.0) content=(0.0, 0.0, 620.0, 680.0) visible=true key=false
+hierarchy hosts: frame=(0.0, 0.0, 620.0, 680.0) content=(0.0, 0.0, 620.0, 680.0) visible=true key=false
+hierarchy agents: frame=(0.0, 0.0, 620.0, 680.0) content=(0.0, 0.0, 620.0, 680.0) visible=true key=false
+hierarchy tasks: frame=(0.0, 0.0, 620.0, 680.0) content=(0.0, 0.0, 620.0, 680.0) visible=true key=false
+hierarchy tasks running: frame=(0.0, 0.0, 620.0, 680.0) content=(0.0, 0.0, 620.0, 680.0) visible=true key=false
+hierarchy ended viewed: frame=(0.0, 0.0, 620.0, 680.0) content=(0.0, 0.0, 620.0, 680.0) visible=true key=false
+controlled hosts sources: frame=(0.0, 0.0, 620.0, 680.0) content=(0.0, 0.0, 620.0, 680.0) visible=true key=false
+AgentMonitorPanelUIHarness: all assertions passed
+snapshots: /private/tmp/openuu-r9-ui-final

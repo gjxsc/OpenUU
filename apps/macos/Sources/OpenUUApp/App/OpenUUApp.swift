@@ -1134,6 +1134,180 @@ final class AppState: ObservableObject {
         )
     }
 
+    // MARK: - Agent Monitor Remote Window Actions
+
+    private func remoteSession(
+        hostKey: String,
+        hostDeviceID: String?
+    ) -> RemotePeerSession? {
+        let targetID = hostDeviceID?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !targetID.isEmpty {
+            let exact = sessions.values.filter {
+                $0.remoteDeviceID == targetID
+            }
+            if let connected = exact.first(where: { $0.phase.isConnected }) {
+                return connected
+            }
+            if let any = exact.first {
+                return any
+            }
+            let insensitive = sessions.values.filter {
+                !$0.remoteDeviceID.isEmpty
+                    && $0.remoteDeviceID.caseInsensitiveCompare(targetID) == .orderedSame
+            }
+            if let connected = insensitive.first(where: { $0.phase.isConnected }) {
+                return connected
+            }
+            if let any = insensitive.first {
+                return any
+            }
+        }
+        let candidateDeviceIDs = Set(deviceBook.devices.compactMap { device -> String? in
+            let savedRemoteID = device.remoteDeviceID
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !targetID.isEmpty, !savedRemoteID.isEmpty,
+               savedRemoteID.caseInsensitiveCompare(targetID) == .orderedSame {
+                return device.id
+            }
+            if !savedRemoteID.isEmpty,
+               AgentMonitorRuntimeAlias.host(savedRemoteID) == hostKey {
+                return device.id
+            }
+            return nil
+        })
+        let mappedSessions = sessions.values.filter {
+            candidateDeviceIDs.contains($0.id)
+        }
+        if let connected = mappedSessions.first(where: { $0.phase.isConnected }) {
+            return connected
+        }
+        if let any = mappedSessions.first {
+            return any
+        }
+        let aliased = sessions.values.filter {
+            !$0.remoteDeviceID.isEmpty
+                && AgentMonitorRuntimeAlias.host($0.remoteDeviceID) == hostKey
+        }
+        return aliased.first(where: { $0.phase.isConnected }) ?? aliased.first
+    }
+
+    private func managedDevice(
+        matching hostKey: String,
+        hostDeviceID: String?,
+        session: RemotePeerSession?
+    ) -> ManagedRemoteDevice? {
+        if let session,
+           let saved = deviceBook.devices.first(where: { $0.id == session.id }) {
+            return saved
+        }
+        let targetID = hostDeviceID?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !targetID.isEmpty {
+            if let exact = deviceBook.devices.first(where: {
+                $0.remoteDeviceID == targetID
+            }) {
+                return exact
+            }
+            if let insensitive = deviceBook.devices.first(where: {
+                !$0.remoteDeviceID.isEmpty
+                    && $0.remoteDeviceID.caseInsensitiveCompare(targetID) == .orderedSame
+            }) {
+                return insensitive
+            }
+        }
+        if let aliased = deviceBook.devices.first(where: {
+            !$0.remoteDeviceID.isEmpty
+                && AgentMonitorRuntimeAlias.host($0.remoteDeviceID) == hostKey
+        }) {
+            return aliased
+        }
+        guard let session else {
+            return nil
+        }
+        let sessionPassword = session.lastConnectPassword
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return ManagedRemoteDevice(
+            id: session.id,
+            alias: session.alias,
+            target: session.target,
+            port: session.port,
+            savedPassword: sessionPassword,
+            groupTag: "常用",
+            isFavorite: false,
+            remoteDeviceID: session.remoteDeviceID.isEmpty
+                ? targetID
+                : session.remoteDeviceID,
+            deviceCode: "",
+            notes: "",
+            lastConnectedMs: 0
+        )
+    }
+
+    @discardableResult
+    func openRemoteDesktop(
+        hostKey: String,
+        hostDeviceID: String?
+    ) -> AgentMonitorRuntimeActionResult {
+        let session = remoteSession(hostKey: hostKey, hostDeviceID: hostDeviceID)
+        if let session, session.phase.isConnected {
+            session.openFullDesktop()
+            return .success("已在远端打开整台桌面。")
+        }
+        if let session, session.phase.isConnecting {
+            return .failure("远端连接正在建立，请稍候再点击连接整台桌面。")
+        }
+        guard let device = managedDevice(
+            matching: hostKey,
+            hostDeviceID: hostDeviceID,
+            session: session
+        ) else {
+            return .failure("未找到该被控端的设备记录，无法连接整台桌面。")
+        }
+        connectDevice(device, autoOpenDesktop: true)
+        if let prompt = pendingPasswordPrompt, prompt.device.id == device.id {
+            MainPanelCoordinator.shared.showMainPanel(isAutoTriggered: false)
+            return .success("已打开主窗口，请输入访问密码；连接成功后将自动打开整台桌面。")
+        }
+        let alias = device.alias.trimmingCharacters(in: .whitespacesAndNewlines)
+        return .success("正在连接 \(alias.isEmpty ? "远端" : alias)，连接成功后将自动打开整台桌面。")
+    }
+
+    @discardableResult
+    func openRemoteApp(
+        hostKey: String,
+        hostDeviceID: String?,
+        source: AgentMonitorSource,
+        bundleID: String,
+        appName: String
+    ) -> AgentMonitorRuntimeActionResult {
+        let cleanBundleID = bundleID
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanBundleID.isEmpty else {
+            return .failure("未找到该 Coding Agent 的运行应用标识。")
+        }
+        guard let session = remoteSession(
+            hostKey: hostKey,
+            hostDeviceID: hostDeviceID
+        ) else {
+            return .failure("远端连接尚未建立，请先连接整台电脑后再打开 \(source.displayName)。")
+        }
+        guard session.phase.isConnected else {
+            return .failure("远端连接尚未就绪，暂时无法打开 \(source.displayName)。")
+        }
+        if let existing = session.findRemoteApp(bundleID: cleanBundleID) {
+            if existing.is_installed_only {
+                return .failure("该应用当前未在远端运行，未执行打开。")
+            }
+            session.openApp(existing)
+        } else {
+            session.openAppByBundleID(cleanBundleID, fallbackName: appName)
+        }
+        let cleanName = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = cleanName.isEmpty ? source.displayName : cleanName
+        return .success("已请求在远端打开 \(displayName)。")
+    }
+
     func submitPasswordPrompt(password: String, savePassword: Bool) {
         guard let prompt = pendingPasswordPrompt else { return }
         pendingPasswordPrompt = nil
@@ -3001,6 +3175,27 @@ final class OpenUUAppDelegate: NSObject, NSApplicationDelegate {
             hostBridge: state.hostBridge,
             onOpenMainWindow: {
                 MainPanelCoordinator.shared.showMainPanel(isAutoTriggered: false)
+            },
+            openRemoteDesktop: { [weak state] hostKey, hostDeviceID in
+                guard let state else {
+                    return .failure("OpenUU 主状态尚未就绪，无法连接整台桌面。")
+                }
+                return state.openRemoteDesktop(
+                    hostKey: hostKey,
+                    hostDeviceID: hostDeviceID
+                )
+            },
+            openRemoteApp: { [weak state] hostKey, hostDeviceID, source, bundleID, appName in
+                guard let state else {
+                    return .failure("OpenUU 主状态尚未就绪，无法打开远端应用。")
+                }
+                return state.openRemoteApp(
+                    hostKey: hostKey,
+                    hostDeviceID: hostDeviceID,
+                    source: source,
+                    bundleID: bundleID,
+                    appName: appName
+                )
             }
         )
         MainPanelCoordinator.shared.isAgentMonitorPanelVisible = {

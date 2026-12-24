@@ -46,6 +46,8 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
     private var panelController: AgentMonitorPanelController?
     private var cancellables: Set<AnyCancellable> = []
     private var onOpenMainWindow: (@MainActor () -> Void)?
+    private var openRemoteDesktopAction: (@MainActor (String, String?) -> AgentMonitorRuntimeActionResult)?
+    private var openRemoteAppAction: (@MainActor (String, String?, AgentMonitorSource, String, String) -> AgentMonitorRuntimeActionResult)?
     private var didInstallCoordinatorHooks = false
 
     private override init() {
@@ -135,6 +137,27 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
             }
             return runtimeCoordinator.refreshRuntimeState(updateBannerOnFailure: true)
         }
+        model.openRemoteDesktopHandler = { [weak self] hostKey, hostDeviceID in
+            guard let self else {
+                return .failure("Agent 监控入口尚未就绪，无法连接整台桌面。")
+            }
+            return self.performOpenRemoteDesktop(
+                hostKey: hostKey,
+                hostDeviceID: hostDeviceID
+            )
+        }
+        model.openRemoteAppHandler = { [weak self] hostKey, hostDeviceID, source, bundleID, appName in
+            guard let self else {
+                return .failure("Agent 监控入口尚未就绪，无法打开远端应用。")
+            }
+            return self.performOpenRemoteApp(
+                hostKey: hostKey,
+                hostDeviceID: hostDeviceID,
+                source: source,
+                bundleID: bundleID,
+                appName: appName
+            )
+        }
         return model
     }
 
@@ -145,10 +168,14 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
     /// `MainPanelCoordinator.shared.showMainPanel(isAutoTriggered: false)`.
     func configure(
         hostBridge: OpenUUBridge,
-        onOpenMainWindow: @escaping @MainActor () -> Void
+        onOpenMainWindow: @escaping @MainActor () -> Void,
+        openRemoteDesktop: (@MainActor (String, String?) -> AgentMonitorRuntimeActionResult)? = nil,
+        openRemoteApp: (@MainActor (String, String?, AgentMonitorSource, String, String) -> AgentMonitorRuntimeActionResult)? = nil
     ) {
         self.hostBridge = hostBridge
         self.onOpenMainWindow = onOpenMainWindow
+        self.openRemoteDesktopAction = openRemoteDesktop
+        self.openRemoteAppAction = openRemoteApp
         installCoordinatorHooksIfNeeded()
         if AgentMonitorEntryPreferences.launchRequestsEnable(),
            !isMonitoringEnabled {
@@ -368,6 +395,72 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
     }
 
     // MARK: - Coding Mode (Device List one-click monitor authorization)
+
+    private func resolveRemoteDeviceID(
+        hostKey: String,
+        hostDeviceID: String?
+    ) -> String? {
+        if let direct = hostDeviceID?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !direct.isEmpty {
+            return direct
+        }
+        if let matched = remoteDeviceIDBySessionID.values.first(where: {
+            AgentMonitorRuntimeAlias.host($0) == hostKey
+        }) {
+            return matched
+        }
+        return runningAppsByRemoteDeviceID.keys.first(where: {
+            AgentMonitorRuntimeAlias.host($0) == hostKey
+        })
+    }
+
+    private func dismissPanelAfterOpeningRemoteWindow() {
+        panelController?.requestDismiss(
+            reason: .remoteWindowOpened,
+            allowBusy: true
+        )
+    }
+
+    private func performOpenRemoteDesktop(
+        hostKey: String,
+        hostDeviceID: String?
+    ) -> AgentMonitorRuntimeActionResult {
+        guard let action = openRemoteDesktopAction else {
+            return .failure("OpenUU 远控动作尚未配置，未执行整台桌面连接。")
+        }
+        let result = action(
+            hostKey,
+            resolveRemoteDeviceID(hostKey: hostKey, hostDeviceID: hostDeviceID)
+        )
+        if result.succeeded {
+            dismissPanelAfterOpeningRemoteWindow()
+        }
+        return result
+    }
+
+    private func performOpenRemoteApp(
+        hostKey: String,
+        hostDeviceID: String?,
+        source: AgentMonitorSource,
+        bundleID: String,
+        appName: String
+    ) -> AgentMonitorRuntimeActionResult {
+        guard let action = openRemoteAppAction else {
+            return .failure("OpenUU 远控动作尚未配置，未执行远端应用打开。")
+        }
+        let result = action(
+            hostKey,
+            resolveRemoteDeviceID(hostKey: hostKey, hostDeviceID: hostDeviceID),
+            source,
+            bundleID,
+            appName
+        )
+        if result.succeeded {
+            dismissPanelAfterOpeningRemoteWindow()
+        }
+        return result
+    }
 
     func codingModePhase(for deviceID: String) -> AgentMonitorCodingModePhase {
         guard codingModeDeviceID == deviceID else {

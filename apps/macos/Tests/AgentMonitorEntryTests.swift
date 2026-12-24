@@ -3871,6 +3871,180 @@ struct AgentMonitorEntryTests {
         )
     }
 
+    static func testRemoteOpenActions() {
+        let remoteDeviceID = "a83e2bee12345678"
+        let hostKey = AgentMonitorRuntimeAlias.host(remoteDeviceID)
+        let authorization = AgentMonitorAuthorization(
+            id: "grant-remote-open",
+            deviceAlias: "本机观察端",
+            hostAlias: hostKey,
+            direction: .hostToObserver,
+            purpose: .statusProjection,
+            revision: 1,
+            issuedAt: now,
+            expiresAt: now.addingTimeInterval(3_600),
+            scopes: ["status.read", "metadata.read", "codex", "claude", "orca"],
+            isMuted: false,
+            revokedAt: nil,
+            revokedReason: nil,
+            runtimeRole: .observer,
+            hostDeviceID: remoteDeviceID
+        )
+        var snapshot = AgentMonitorSnapshot.waitingForRuntime(now: now)
+        snapshot.authorizations = [authorization]
+        let model = AgentMonitorPanelModel(snapshot: snapshot, now: now)
+        model.updateRunningApps(
+            hostKey: hostKey,
+            apps: [
+                AgentMonitorRunningApp(
+                    bundleID: "ai.usemagpie.claude-desktop",
+                    name: "Claude Magpie"
+                ),
+                AgentMonitorRunningApp(
+                    bundleID: "com.anthropic.claudefordesktop",
+                    name: "Claude"
+                ),
+                AgentMonitorRunningApp(
+                    bundleID: "com.openai.codex.helper",
+                    name: "Codex Helper"
+                ),
+                AgentMonitorRunningApp(
+                    bundleID: "com.openai.codex",
+                    name: "Codex"
+                ),
+                AgentMonitorRunningApp(
+                    bundleID: "com.stablyai.orca",
+                    name: "Orca",
+                    isInstalledOnly: true
+                ),
+            ]
+        )
+
+        let host = model.controlledHostSummaries.first(where: { $0.hostKey == hostKey })
+        require(host?.hostDeviceID == remoteDeviceID, "host summary must expose observer issuer device id")
+        require(host?.agents.count == 2, "only installed-only apps are excluded from started agents")
+        require(
+            model.runningApp(hostKey: hostKey, source: .claudeCode)?.bundleID
+                == "com.anthropic.claudefordesktop",
+            "native Claude Desktop must win over Claude Magpie when both are running"
+        )
+        require(
+            model.runningApp(hostKey: hostKey, source: .codex)?.bundleID == "com.openai.codex",
+            "exact canonical Codex bundle must win over helper bundles"
+        )
+        require(
+            model.runningApp(hostKey: hostKey, source: .orca) == nil,
+            "installed-only Orca must not expose an open-app action"
+        )
+        require(host != nil)
+        let currentHost = host!
+
+        // Missing handler fails closed and shows a banner instead of pretending success.
+        let missingHandler = model.openRemoteDesktop(for: currentHost)
+        require(!missingHandler.succeeded)
+        require(model.banner?.style == .error)
+        require(model.banner?.message.contains("尚未就绪") == true)
+
+        var desktopCalls: [(String, String?)] = []
+        model.openRemoteDesktopHandler = { key, deviceID in
+            desktopCalls.append((key, deviceID))
+            return .success("已在远端打开整台桌面。")
+        }
+        let desktopResult = model.openRemoteDesktop(for: currentHost)
+        require(desktopResult.succeeded)
+        require(desktopCalls.count == 1)
+        require(desktopCalls[0].0 == hostKey)
+        require(desktopCalls[0].1 == remoteDeviceID)
+        require(model.banner?.style == .info)
+
+        let claude = model.agentSummary(hostKey: hostKey, source: .claudeCode)
+        require(claude != nil)
+        var appCalls: [(String, String?, AgentMonitorSource, String, String)] = []
+        model.openRemoteAppHandler = { key, deviceID, source, bundleID, appName in
+            appCalls.append((key, deviceID, source, bundleID, appName))
+            return .success("已请求在远端打开 \(appName)。")
+        }
+        let appResult = model.openRemoteApp(for: claude!, host: currentHost)
+        require(appResult.succeeded)
+        require(appCalls.count == 1)
+        require(appCalls[0].0 == hostKey)
+        require(appCalls[0].1 == remoteDeviceID)
+        require(appCalls[0].2 == .claudeCode)
+        require(appCalls[0].3 == "com.anthropic.claudefordesktop")
+        require(appCalls[0].4 == "Claude")
+
+        let notRunning = AgentMonitorAgentSummary(
+            hostKey: hostKey,
+            hostDisplayName: currentHost.displayName,
+            source: .orca,
+            taskCount: 0,
+            highlights: AgentMonitorHighlightCounts(),
+            latestUpdatedAt: now
+        )
+        let missingApp = model.openRemoteApp(for: notRunning, host: currentHost)
+        require(!missingApp.succeeded)
+        require(appCalls.count == 1, "missing running app must not call the remote opener")
+        require(model.banner?.style == .error)
+
+        model.openRemoteAppHandler = { _, _, _, _, _ in
+            .failure("远端连接尚未建立。")
+        }
+        let failedApp = model.openRemoteApp(for: claude!, host: currentHost)
+        require(!failedApp.succeeded)
+        require(model.banner?.message == "远端连接尚未建立。")
+
+        model.clearRunningApps(deviceID: remoteDeviceID)
+        require(model.runningApp(hostKey: hostKey, source: .claudeCode) == nil)
+        require(
+            model.controlledHostSummaries.first(where: { $0.hostKey == hostKey })?
+                .agents.isEmpty == true,
+            "disconnect must clear started apps while authorization host remains listed"
+        )
+
+        let macosAppRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let entrySource = try? String(
+            contentsOfFile: macosAppRoot
+                .appendingPathComponent("Sources/OpenUUApp/App/AgentMonitorEntryController.swift")
+                .path,
+            encoding: .utf8
+        )
+        require(entrySource?.contains("model.openRemoteDesktopHandler =") == true)
+        require(entrySource?.contains("model.openRemoteAppHandler =") == true)
+        require(entrySource?.contains("performOpenRemoteDesktop(") == true)
+        require(entrySource?.contains("performOpenRemoteApp(") == true)
+        require(entrySource?.contains("resolveRemoteDeviceID(") == true)
+        require(entrySource?.contains("reason: .remoteWindowOpened") == true)
+        require(entrySource?.contains("openRemoteDesktopAction = openRemoteDesktop") == true)
+        require(entrySource?.contains("openRemoteAppAction = openRemoteApp") == true)
+
+        let appSource = try? String(
+            contentsOfFile: macosAppRoot
+                .appendingPathComponent("Sources/OpenUUApp/App/OpenUUApp.swift")
+                .path,
+            encoding: .utf8
+        )
+        require(appSource?.contains("openRemoteDesktop: { [weak state] hostKey, hostDeviceID in") == true)
+        require(appSource?.contains("openRemoteApp: { [weak state] hostKey, hostDeviceID, source, bundleID, appName in") == true)
+        require(appSource?.contains("state.openRemoteDesktop(") == true)
+        require(appSource?.contains("state.openRemoteApp(") == true)
+        require(appSource?.contains("session.openFullDesktop()") == true)
+        require(appSource?.contains("connectDevice(device, autoOpenDesktop: true)") == true)
+        require(appSource?.contains("session.openApp(existing)") == true)
+        require(appSource?.contains("session.openAppByBundleID(cleanBundleID, fallbackName: appName)") == true)
+
+        let controllerSource = try? String(
+            contentsOfFile: macosAppRoot
+                .appendingPathComponent(
+                    "Sources/OpenUUApp/Views/AgentMonitorPanel/AgentMonitorPanelController.swift"
+                )
+                .path,
+            encoding: .utf8
+        )
+        require(controllerSource?.contains("case remoteWindowOpened") == true)
+    }
+
     static func main() {
         run("entry preferences", testEntryPreferences)
         run("menu bar routing", testMenuBarRouting)
@@ -3897,6 +4071,10 @@ struct AgentMonitorEntryTests {
         run(
             "task hierarchy highlights & navigation",
             testTaskHierarchyHighlightsAndNavigation
+        )
+        run(
+            "remote open actions for desktop and running app",
+            testRemoteOpenActions
         )
         run("bundle freshness & projection copy", testBundleFreshnessAndProjectionCopy)
         do {

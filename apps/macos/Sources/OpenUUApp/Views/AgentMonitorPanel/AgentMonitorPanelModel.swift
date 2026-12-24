@@ -78,6 +78,7 @@ final class AgentMonitorPanelModel: ObservableObject {
     @Published private(set) var viewedEndedTaskKeys: Set<String> = []
     @Published private(set) var handledPendingTaskKeys: Set<String> = []
     @Published private(set) var runningHostSources: [String: Set<AgentMonitorSource>] = [:]
+    @Published private(set) var runningAppsByHostSource: [String: [AgentMonitorSource: AgentMonitorRunningApp]] = [:]
     @Published private(set) var selectedHostKey: String?
     @Published private(set) var selectedAgentSource: AgentMonitorSource?
     @Published private(set) var pendingApprovalGrant: AgentMonitorPendingApprovalGrant?
@@ -108,6 +109,8 @@ final class AgentMonitorPanelModel: ObservableObject {
     var rejectApprovalGrantHandler: (() -> AgentMonitorRuntimeActionResult)?
     var requestObserverApprovalGrantHandler: ((UInt64) -> AgentMonitorRuntimeActionResult)?
     var sendApprovalDecisionHandler: ((AgentMonitorApprovalDecisionPayload) -> AgentMonitorRuntimeActionResult)?
+    var openRemoteDesktopHandler: ((String, String?) -> AgentMonitorRuntimeActionResult)?
+    var openRemoteAppHandler: ((String, String?, AgentMonitorSource, String, String) -> AgentMonitorRuntimeActionResult)?
 
     private var hasAppliedDelta = false
     private var hostAuthorizationIDs: Set<String> = []
@@ -323,16 +326,28 @@ final class AgentMonitorPanelModel: ObservableObject {
             }
             return task.resolution == .active
         }
-        let authorizedHostKeys = Set(
-            snapshot.authorizations.compactMap { authorization -> String? in
-                guard authorization.runtimeRole == .observer,
-                      authorization.isValid(at: referenceTime),
-                      !authorization.hostAlias.isEmpty else {
-                    return nil
-                }
-                return authorization.hostAlias
+        var authorizedHostKeys = Set<String>()
+        var authorizedHostDeviceIDs: [String: String] = [:]
+        var authorizedIssuedAtByHostKey: [String: Date] = [:]
+        for authorization in snapshot.authorizations {
+            guard authorization.runtimeRole == .observer,
+                  authorization.isValid(at: referenceTime),
+                  !authorization.hostAlias.isEmpty else {
+                continue
             }
-        )
+            authorizedHostKeys.insert(authorization.hostAlias)
+            guard let deviceID = authorization.hostDeviceID?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                !deviceID.isEmpty else {
+                continue
+            }
+            if let existing = authorizedIssuedAtByHostKey[authorization.hostAlias],
+               existing >= authorization.issuedAt {
+                continue
+            }
+            authorizedHostDeviceIDs[authorization.hostAlias] = deviceID
+            authorizedIssuedAtByHostKey[authorization.hostAlias] = authorization.issuedAt
+        }
         var hostKeys = authorizedHostKeys
         hostKeys.formUnion(runningHostSources.keys)
         for task in tasks where !task.hostAlias.isEmpty {
@@ -387,6 +402,7 @@ final class AgentMonitorPanelModel: ObservableObject {
             summaries.append(
                 AgentMonitorHostSummary(
                     hostKey: hostKey,
+                    hostDeviceID: authorizedHostDeviceIDs[hostKey],
                     displayName: displayName,
                     agents: agents,
                     highlights: totals,
@@ -429,16 +445,26 @@ final class AgentMonitorPanelModel: ObservableObject {
         hostKey: String,
         apps: [AgentMonitorRunningApp]
     ) {
-        let sources = Set(
-            apps.compactMap(AgentMonitorRunningAppClassifier.source(for:))
-        )
-        guard runningHostSources[hostKey] != sources else {
+        var nextApps: [AgentMonitorSource: AgentMonitorRunningApp] = [:]
+        for source in AgentMonitorSource.allCases {
+            if let app = AgentMonitorRunningAppClassifier.preferredApp(
+                for: source,
+                among: apps
+            ) {
+                nextApps[source] = app
+            }
+        }
+        let sources = Set(nextApps.keys)
+        guard runningHostSources[hostKey] != sources
+            || runningAppsByHostSource[hostKey] != nextApps else {
             return
         }
         if sources.isEmpty {
             runningHostSources.removeValue(forKey: hostKey)
+            runningAppsByHostSource.removeValue(forKey: hostKey)
         } else {
             runningHostSources[hostKey] = sources
+            runningAppsByHostSource[hostKey] = nextApps
         }
         reconcileHierarchyNavigation(tasks: snapshot.tasks)
     }
@@ -449,10 +475,26 @@ final class AgentMonitorPanelModel: ObservableObject {
             return
         }
         let hostKey = AgentMonitorRuntimeAlias.host(trimmed)
-        guard runningHostSources.removeValue(forKey: hostKey) != nil else {
+        let removedSources = runningHostSources.removeValue(forKey: hostKey) != nil
+        let removedApps = runningAppsByHostSource.removeValue(forKey: hostKey) != nil
+        guard removedSources || removedApps else {
             return
         }
         reconcileHierarchyNavigation(tasks: snapshot.tasks)
+    }
+
+    func runningApp(
+        hostKey: String,
+        source: AgentMonitorSource
+    ) -> AgentMonitorRunningApp? {
+        runningAppsByHostSource[hostKey]?[source]
+    }
+
+    func runningApp(
+        for agent: AgentMonitorAgentSummary,
+        host: AgentMonitorHostSummary
+    ) -> AgentMonitorRunningApp? {
+        runningApp(hostKey: host.hostKey, source: agent.source)
     }
 
     var controlledHostSummaries: [AgentMonitorHostSummary] {
@@ -558,6 +600,71 @@ final class AgentMonitorPanelModel: ObservableObject {
         selectedAgentSource = source
         selectedTaskID = nil
         selectPreferredGroupForSelectedAgent()
+    }
+
+    @discardableResult
+    func openRemoteDesktop(
+        for host: AgentMonitorHostSummary
+    ) -> AgentMonitorRuntimeActionResult {
+        guard let currentHost = controlledHostSummaries.first(where: {
+            $0.hostKey == host.hostKey
+        }) else {
+            let message = "该被控端当前不在主机列表中，未执行整台桌面连接。"
+            setBanner(.error, message)
+            return .failure(message)
+        }
+        guard let handler = openRemoteDesktopHandler else {
+            let message = "OpenUU 远控尚未就绪，无法连接整台桌面。"
+            setBanner(.error, message)
+            return .failure(message)
+        }
+        let result = handler(currentHost.hostKey, currentHost.hostDeviceID)
+        if result.succeeded {
+            setBanner(.info, result.message)
+        } else {
+            setBanner(.error, result.message)
+        }
+        return result
+    }
+
+    @discardableResult
+    func openRemoteApp(
+        for agent: AgentMonitorAgentSummary,
+        host: AgentMonitorHostSummary
+    ) -> AgentMonitorRuntimeActionResult {
+        guard let currentHost = controlledHostSummaries.first(where: {
+            $0.hostKey == host.hostKey
+        }) else {
+            let message = "该被控端当前不在主机列表中，未执行应用打开。"
+            setBanner(.error, message)
+            return .failure(message)
+        }
+        guard let app = runningApp(
+            hostKey: currentHost.hostKey,
+            source: agent.source
+        ) else {
+            let message = "\(agent.displayName) 当前没有在远端运行的应用。"
+            setBanner(.error, message)
+            return .failure(message)
+        }
+        guard let handler = openRemoteAppHandler else {
+            let message = "OpenUU 远控尚未就绪，无法打开远端应用。"
+            setBanner(.error, message)
+            return .failure(message)
+        }
+        let result = handler(
+            currentHost.hostKey,
+            currentHost.hostDeviceID,
+            agent.source,
+            app.bundleID,
+            app.name
+        )
+        if result.succeeded {
+            setBanner(.info, result.message)
+        } else {
+            setBanner(.error, result.message)
+        }
+        return result
     }
 
     func navigateToControlledHosts() {

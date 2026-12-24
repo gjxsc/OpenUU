@@ -80,7 +80,11 @@ private let standardSchema = """
         title TEXT NOT NULL DEFAULT '',
         name TEXT,
         first_user_message TEXT NOT NULL DEFAULT '',
-        preview TEXT NOT NULL DEFAULT ''
+        preview TEXT NOT NULL DEFAULT '',
+        thread_source TEXT NOT NULL DEFAULT '',
+        agent_nickname TEXT,
+        agent_role TEXT,
+        project_id TEXT
     );
     CREATE TABLE projects (
         id TEXT PRIMARY KEY,
@@ -109,12 +113,20 @@ private func threadInsert(
     title: String,
     name: String?,
     firstUserMessage: String = "SECRET_PROMPT_MUST_NOT_LEAK",
-    preview: String = "SECRET_PREVIEW_MUST_NOT_LEAK"
+    preview: String = "SECRET_PREVIEW_MUST_NOT_LEAK",
+    threadSource: String = "",
+    agentNickname: String? = nil,
+    agentRole: String? = nil,
+    projectID: String? = nil
 ) -> String {
     let nameSQL = name.map(sqlString) ?? "NULL"
+    let nicknameSQL = agentNickname.map(sqlString) ?? "NULL"
+    let roleSQL = agentRole.map(sqlString) ?? "NULL"
+    let projectSQL = projectID.map(sqlString) ?? "NULL"
     return """
         INSERT INTO threads
-            (id, rollout_path, cwd, title, name, first_user_message, preview)
+            (id, rollout_path, cwd, title, name, first_user_message, preview,
+             thread_source, agent_nickname, agent_role, project_id)
         VALUES (
             \(sqlString(id)),
             \(sqlString(rolloutPath)),
@@ -122,7 +134,11 @@ private func threadInsert(
             \(sqlString(title)),
             \(nameSQL),
             \(sqlString(firstUserMessage)),
-            \(sqlString(preview))
+            \(sqlString(preview)),
+            \(sqlString(threadSource)),
+            \(nicknameSQL),
+            \(roleSQL),
+            \(projectSQL)
         );
         """
 }
@@ -153,7 +169,8 @@ private func testNameTitlePriorityAndNoContentFallback() throws {
                 rolloutPath: "/private/rollout-title-only.jsonl",
                 cwd: "/Users/demo/workspace/alpha",
                 title: "  Add\tsearch\nand filters  ",
-                name: "   "
+                name: "   ",
+                firstUserMessage: "  Add\tsearch\nand filters  "
             ),
             threadInsert(
                 id: "no-name-title",
@@ -161,6 +178,13 @@ private func testNameTitlePriorityAndNoContentFallback() throws {
                 cwd: "/Users/demo/workspace/alpha",
                 title: "   ",
                 name: nil
+            ),
+            threadInsert(
+                id: "punctuated-name",
+                rolloutPath: "/private/rollout-punctuated.jsonl",
+                cwd: "/Users/demo/workspace/alpha",
+                title: "ignored title",
+                name: "Fix <login> \"now\" 'and' `retry`"
             ),
         ]
     )
@@ -188,11 +212,28 @@ private func testNameTitlePriorityAndNoContentFallback() throws {
     try requireEqual(byFilename, byCanonical, "rollout filename lookup")
 
     let byTitle = store.metadata(forSessionIdentifier: "title-only")
-    try requireEqual(byTitle?.taskName, "Add search and filters", "title fallback normalized")
+    try requireEqual(byTitle?.projectName, "Alpha 项目", "project remains available without explicit name")
+    try check(byTitle?.taskName == nil, "title matching first user message must never become task name")
+    try check(
+        !String(describing: byTitle).contains("Add search and filters"),
+        "first user message must not leak through title"
+    )
 
     let noTitle = store.metadata(forSessionIdentifier: "no-name-title")
     try requireEqual(noTitle?.projectName, "Alpha 项目", "project remains available without task title")
     try check(noTitle?.taskName == nil, "empty name/title must not fall back to prompt or preview")
+
+    let punctuated = store.metadata(forSessionIdentifier: "punctuated-name")
+    try requireEqual(
+        punctuated?.taskName,
+        "Fix login now and retry",
+        "forbidden label punctuation is sanitized consistently"
+    )
+    try requireEqual(
+        AgentMonitorCodexMetadataStore.validateDisplayLabel(punctuated?.taskName),
+        .valid("Fix login now and retry"),
+        "sanitized task label must pass projection validation"
+    )
 
     let batch = store.metadata(
         forSessionIdentifiers: [canonical, "title-only", "absent", "  "]
@@ -241,6 +282,25 @@ private func testSanitizationAndUTF8Truncation() throws {
     }
     let family = AgentMonitorCodexMetadataStore.sanitizeLabel("发布 👨‍👩‍👧‍👦 版本")
     try requireEqual(family, "发布 👨‍👩‍👧‍👦 版本", "emoji grapheme sequence remains intact")
+    let heart = AgentMonitorCodexMetadataStore.sanitizeLabel("修复 ❤️ 任务")
+    try requireEqual(heart, "修复 ❤️ 任务", "emoji variation selector remains intact")
+    try requireEqual(
+        AgentMonitorCodexMetadataStore.validateDisplayLabel(heart),
+        .valid("修复 ❤️ 任务"),
+        "emoji variation selector must pass validation"
+    )
+    let punctuation = AgentMonitorCodexMetadataStore.sanitizeLabel(
+        "Fix <login> \"now\" 'and' `retry`"
+    )
+    try requireEqual(
+        punctuation,
+        "Fix login now and retry",
+        "forbidden punctuation is normalized to separators"
+    )
+    try check(
+        AgentMonitorCodexMetadataStore.sanitizeLabel("<>\"'`") == nil,
+        "punctuation-only label must become empty"
+    )
 
     let long = "修复登录流程🚀" + String(repeating: "后续任务说明", count: 30)
     let truncated = AgentMonitorCodexMetadataStore.sanitizeLabel(
@@ -256,12 +316,41 @@ private func testSanitizationAndUTF8Truncation() throws {
     try check(value.utf8.count <= 60, "truncation must respect UTF-8 byte budget")
     try check(value.hasSuffix("…"), "truncation must be explicit")
     try check(value.hasPrefix("修复登录流程"), "truncation keeps readable prefix")
+    try requireEqual(
+        AgentMonitorCodexMetadataStore.validateDisplayLabel(value, maxUTF8Bytes: 60),
+        .valid(value),
+        "truncated label must still pass projection validation"
+    )
 
     let tiny = AgentMonitorCodexMetadataStore.sanitizeLabel(
         "abcdef",
         maxUTF8Bytes: 2
     )
     try requireEqual(tiny, "ab", "tiny byte budget without overshoot")
+
+    let consistencySamples: [(String, Int)] = [
+        ("fix: login/logout\\retry\u{202E} now", 120),
+        ("Fix <login> \"now\" 'and' `retry`", 120),
+        ("发布 👨‍👩‍👧‍👦 版本", 120),
+        ("修复登录流程🚀" + String(repeating: "后续任务说明", count: 30), 60),
+        ("abcdef", 2),
+    ]
+    for (raw, limit) in consistencySamples {
+        guard let sanitized = AgentMonitorCodexMetadataStore.sanitizeLabel(
+            raw,
+            maxUTF8Bytes: limit
+        ) else {
+            throw TestFailure(description: "expected sanitized label for \(raw)")
+        }
+        try requireEqual(
+            AgentMonitorCodexMetadataStore.validateDisplayLabel(
+                sanitized,
+                maxUTF8Bytes: limit
+            ),
+            .valid(sanitized),
+            "sanitized label must satisfy projection validation: \(raw)"
+        )
+    }
 }
 
 private func testProjectLongestPrefixAndFallback() throws {
@@ -367,6 +456,163 @@ private func testProjectLongestPrefixAndFallback() throws {
     )
 }
 
+private func testExplicitProjectAssociationAndSubagentNames() throws {
+    let fixture = try FixtureDatabase(
+        label: "associations",
+        schema: standardSchema,
+        statements: [
+            "INSERT INTO projects VALUES ('p-base','Base Workspace','{}',0,1,1);",
+            "INSERT INTO projects VALUES ('p-web','Web Client','{}',1,1,1);",
+            "INSERT INTO projects VALUES ('p-explicit','Explicit Project','{}',2,1,1);",
+            "INSERT INTO project_roots VALUES ('p-base',0,'/Users/demo/workspace');",
+            "INSERT INTO project_roots VALUES ('p-web',0,'/Users/demo/workspace/web');",
+            threadInsert(
+                id: "project-linked",
+                rolloutPath: "/private/linked.jsonl",
+                cwd: "/Users/demo/workspace/web/apps",
+                title: "ignored linked title",
+                name: "Linked task",
+                projectID: "p-explicit"
+            ),
+            threadInsert(
+                id: "missing-project",
+                rolloutPath: "/private/missing-link.jsonl",
+                cwd: "/Users/demo/workspace/web/apps",
+                title: "ignored missing title",
+                name: "Missing link",
+                projectID: "p-missing"
+            ),
+            threadInsert(
+                id: "sub-nickname",
+                rolloutPath: "/private/sub-nickname.jsonl",
+                cwd: "/Users/demo/workspace/web",
+                title: "SECRET_SUB_PROMPT",
+                name: nil,
+                firstUserMessage: "SECRET_SUB_PROMPT",
+                threadSource: "subagent",
+                agentNickname: "Pascal",
+                agentRole: "worker"
+            ),
+            threadInsert(
+                id: "sub-role",
+                rolloutPath: "/private/sub-role.jsonl",
+                cwd: "/Users/demo/workspace/web",
+                title: "SECRET_ROLE_PROMPT",
+                name: "",
+                firstUserMessage: "SECRET_ROLE_PROMPT",
+                threadSource: " SubAgent ",
+                agentNickname: "   ",
+                agentRole: "explorer"
+            ),
+            threadInsert(
+                id: "sub-unsafe-nickname",
+                rolloutPath: "/private/sub-unsafe.jsonl",
+                cwd: "/Users/demo/workspace/web",
+                title: "ignored unsafe title",
+                name: nil,
+                threadSource: "subagent",
+                agentNickname: "/Users/demo/secret/nickname",
+                agentRole: "reviewer"
+            ),
+            threadInsert(
+                id: "sub-none",
+                rolloutPath: "/private/sub-none.jsonl",
+                cwd: "/Users/demo/workspace/web",
+                title: "SECRET_NONE_PROMPT",
+                name: nil,
+                firstUserMessage: "SECRET_NONE_PROMPT",
+                threadSource: "subagent"
+            ),
+            threadInsert(
+                id: "sub-explicit-name",
+                rolloutPath: "/private/sub-explicit.jsonl",
+                cwd: "/Users/demo/workspace/web",
+                title: "ignored title",
+                name: "Custom Name",
+                threadSource: "subagent",
+                agentNickname: "Pascal",
+                agentRole: "worker"
+            ),
+            threadInsert(
+                id: "user-nickname-only",
+                rolloutPath: "/private/user-nickname.jsonl",
+                cwd: "/Users/demo/workspace/web",
+                title: "SECRET_USER_PROMPT",
+                name: nil,
+                firstUserMessage: "SECRET_USER_PROMPT",
+                threadSource: "user",
+                agentNickname: "Pascal",
+                agentRole: "worker"
+            ),
+        ]
+    )
+    defer {
+        fixture.remove()
+    }
+
+    let store = AgentMonitorCodexMetadataStore(databaseURL: fixture.url)
+
+    let linked = store.metadata(forSessionIdentifier: "project-linked")
+    try requireEqual(linked?.projectName, "Explicit Project", "project_id association beats root/cwd inference")
+    try requireEqual(linked?.taskName, "Linked task", "explicit thread name remains")
+
+    let missing = store.metadata(forSessionIdentifier: "missing-project")
+    try requireEqual(missing?.projectName, "Web Client", "missing project association falls back to root")
+
+    try requireEqual(
+        store.metadata(forSessionIdentifier: "sub-nickname")?.taskName,
+        "Pascal",
+        "subagent nickname is used when name is absent"
+    )
+    try requireEqual(
+        store.metadata(forSessionIdentifier: "sub-role")?.taskName,
+        "explorer",
+        "subagent role is used when nickname is absent"
+    )
+    try requireEqual(
+        store.metadata(forSessionIdentifier: "sub-unsafe-nickname")?.taskName,
+        "reviewer",
+        "unsafe nickname falls back to safe role"
+    )
+    try check(
+        store.metadata(forSessionIdentifier: "sub-none")?.taskName == nil,
+        "subagent without name/nickname/role must stay on alias"
+    )
+    try requireEqual(
+        store.metadata(forSessionIdentifier: "sub-explicit-name")?.taskName,
+        "Custom Name",
+        "explicit thread name beats subagent nickname"
+    )
+    try check(
+        store.metadata(forSessionIdentifier: "user-nickname-only")?.taskName == nil,
+        "non-subagent rows must not borrow subagent nickname"
+    )
+
+    let allMetadata = [
+        linked,
+        missing,
+        store.metadata(forSessionIdentifier: "sub-nickname"),
+        store.metadata(forSessionIdentifier: "sub-role"),
+        store.metadata(forSessionIdentifier: "sub-unsafe-nickname"),
+        store.metadata(forSessionIdentifier: "sub-none"),
+        store.metadata(forSessionIdentifier: "sub-explicit-name"),
+        store.metadata(forSessionIdentifier: "user-nickname-only"),
+    ]
+    let serialized = String(describing: allMetadata)
+    for forbidden in [
+        "/Users/demo",
+        "/private/",
+        "SECRET_SUB_PROMPT",
+        "SECRET_ROLE_PROMPT",
+        "SECRET_NONE_PROMPT",
+        "SECRET_USER_PROMPT",
+        "ignored linked title",
+        "ignored unsafe title",
+    ] {
+        try check(!serialized.contains(forbidden), "metadata leaked \(forbidden)")
+    }
+}
+
 private func testMissingCorruptAndLegacySchema() throws {
     let missingURL = URL(
         fileURLWithPath: "/private/tmp/openuu-codex-metadata-missing-\(UUID().uuidString).sqlite"
@@ -426,7 +672,10 @@ private func testMissingCorruptAndLegacySchema() throws {
     let legacyStore = AgentMonitorCodexMetadataStore(databaseURL: legacyFixture.url)
     let legacy = legacyStore.metadata(forSessionIdentifier: "legacy")
     try requireEqual(legacy?.projectName, "Legacy Project", "legacy project basename")
-    try requireEqual(legacy?.taskName, "Legacy task", "legacy title without name/project tables")
+    try check(
+        legacy?.taskName == nil,
+        "legacy title must not become a task label without an explicit name"
+    )
     let legacyBytesAfter = try Data(contentsOf: legacyFixture.url)
     try check(legacyBytesBefore == legacyBytesAfter, "read-only lookup must not modify sqlite file")
 }
@@ -486,9 +735,10 @@ private func testProjectionLabelValidation() throws {
 private struct AgentMonitorCodexMetadataTestMain {
     static func main() {
         let tests: [(String, () throws -> Void)] = [
-            ("name/title priority, lookup keys, and no content fallback", testNameTitlePriorityAndNoContentFallback),
+            ("explicit name only, lookup keys, and no prompt/title fallback", testNameTitlePriorityAndNoContentFallback),
             ("path rejection, sanitization, and UTF-8 byte truncation", testSanitizationAndUTF8Truncation),
             ("project longest-prefix matching and basename fallback", testProjectLongestPrefixAndFallback),
+            ("explicit project association and subagent label fallbacks", testExplicitProjectAssociationAndSubagentNames),
             ("missing, corrupt, legacy schema, and read-only behavior", testMissingCorruptAndLegacySchema),
             ("projection label validation rejects unsafe values", testProjectionLabelValidation),
         ]

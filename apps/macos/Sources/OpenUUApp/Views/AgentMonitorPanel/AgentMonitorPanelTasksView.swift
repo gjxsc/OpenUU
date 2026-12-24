@@ -150,9 +150,22 @@ struct AgentMonitorHierarchyHeader: View {
                 .buttonStyle(.plain)
                 .disabled(agent == nil)
                 .accessibilityLabel("\(host.displayName) 的 Coding Agent 列表")
+
+                if agent == nil {
+                    AgentMonitorCompactActionButton(
+                        title: "连接整台电脑",
+                        systemImage: "desktopcomputer",
+                        palette: palette,
+                        accessibilityLabel: "连接整台电脑：\(host.displayName)",
+                        help: "通过 OpenUU 连接 \(host.displayName) 并打开整台电脑桌面"
+                    ) {
+                        _ = model.openRemoteDesktop(for: host)
+                    }
+                    .padding(.leading, 2)
+                }
             }
 
-            if let agent {
+            if let host, let agent {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 8, weight: .bold))
                     .foregroundStyle(.secondary)
@@ -161,6 +174,17 @@ struct AgentMonitorHierarchyHeader: View {
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
+
+                AgentMonitorCompactActionButton(
+                    title: "打开此应用",
+                    systemImage: "arrow.up.forward.app",
+                    palette: palette,
+                    accessibilityLabel: "打开此应用：\(agent.displayName) @ \(host.displayName)",
+                    help: "通过 OpenUU 直接打开 \(host.displayName) 上正在运行的 \(agent.displayName)"
+                ) {
+                    _ = model.openRemoteApp(for: agent, host: host)
+                }
+                .padding(.leading, 2)
             }
 
             Spacer(minLength: 4)
@@ -326,6 +350,65 @@ struct AgentMonitorHierarchyHostList: View {
     }
 }
 
+struct AgentMonitorCompactActionButton: View {
+    let title: String
+    let systemImage: String
+    let palette: AgentMonitorSurfacePalette
+    var accessibilityLabel: String? = nil
+    var help: String? = nil
+    var expandsWidth: Bool = false
+    let action: () -> Void
+
+    @FocusState private var isFocused: Bool
+    @State private var isHovered = false
+    @Environment(\.agentMonitorShowsKeyboardFocus) private var showsKeyboardFocus
+
+    private var showsFocusRing: Bool {
+        showsKeyboardFocus && isFocused
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .frame(
+                maxWidth: expandsWidth ? .infinity : nil,
+                alignment: expandsWidth ? .center : .leading
+            )
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isHovered ? palette.selectedFill : palette.subtleFill)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(
+                        showsFocusRing ? palette.accent : palette.border,
+                        lineWidth: showsFocusRing
+                            ? (palette.increaseContrast ? 2.5 : 1.5)
+                            : palette.borderWidth
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .focusable()
+        .focused($isFocused)
+        .onHover { isHovered = $0 }
+        .accessibilityLabel(Text(accessibilityLabel ?? title))
+        .help(help ?? title)
+    }
+}
+
 struct AgentMonitorHostRow: View {
     @ObservedObject var model: AgentMonitorPanelModel
     let host: AgentMonitorHostSummary
@@ -348,76 +431,93 @@ struct AgentMonitorHostRow: View {
     }
 
     var body: some View {
-        Button {
-            withOptionalMotion(reduceMotion) {
-                model.openHost(host.hostKey)
-            }
-        } label: {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 7) {
-                    Image(systemName: "desktopcomputer")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(palette.accent)
-                        .accessibilityHidden(true)
-                    Text(host.displayName)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                    Spacer(minLength: 2)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
+        VStack(spacing: 0) {
+            Button {
+                withOptionalMotion(reduceMotion) {
+                    model.openHost(host.hostKey)
                 }
-                HStack(spacing: 5) {
-                    Text(
-                        host.agents.isEmpty
-                            ? "暂无已启动的 Coding Agent"
-                            : "\(host.agents.count) 个已启动的 Coding Agent"
-                    )
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    Spacer(minLength: 0)
-                    AgentMonitorHighlightDots(
-                        counts: host.highlights,
-                        palette: palette
-                    )
-                }
-                if !host.agents.isEmpty {
-                    Text(host.agents.map(\.displayName).joined(separator: " · "))
-                        .font(.system(size: 10.5, weight: .medium))
+            } label: {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 7) {
+                        Image(systemName: "desktopcomputer")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(palette.accent)
+                            .accessibilityHidden(true)
+                        Text(host.displayName)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        Spacer(minLength: 2)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
+                    HStack(spacing: 5) {
+                        Text(
+                            host.agents.isEmpty
+                                ? "暂无已启动的 Coding Agent"
+                                : "\(host.agents.count) 个已启动的 Coding Agent"
+                        )
+                        .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        Spacer(minLength: 0)
+                        AgentMonitorHighlightDots(
+                            counts: host.highlights,
+                            palette: palette
+                        )
+                    }
+                    if !host.agents.isEmpty {
+                        Text(host.agents.map(\.displayName).joined(separator: " · "))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
+                .padding(9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .padding(9)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isHovered ? palette.subtleFill : palette.cardFill)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(
-                        showsFocusRing
-                            ? palette.accent
-                            : palette.border,
-                        lineWidth: showsFocusRing
-                            ? (palette.increaseContrast ? 3 : 2)
-                            : palette.borderWidth
-                    )
-            )
+            .buttonStyle(.plain)
+            .focusable()
+            .focused($isFocused)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(accessibilityText))
+            .accessibilityAddTraits(.isButton)
+            .accessibilityHint(Text("进入该主机的 Coding Agent 列表"))
+
+            AgentMonitorCompactActionButton(
+                title: "连接整台桌面",
+                systemImage: "desktopcomputer",
+                palette: palette,
+                accessibilityLabel: "连接整台桌面：\(host.displayName)",
+                help: "通过 OpenUU 连接 \(host.displayName) 并打开整台电脑桌面",
+                expandsWidth: true
+            ) {
+                _ = model.openRemoteDesktop(for: host)
+            }
+            .padding(.horizontal, 9)
+            .padding(.bottom, 9)
         }
-        .buttonStyle(.plain)
-        .focusable()
-        .focused($isFocused)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(isHovered ? palette.subtleFill : palette.cardFill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(
+                    showsFocusRing
+                        ? palette.accent
+                        : palette.border,
+                    lineWidth: showsFocusRing
+                        ? (palette.increaseContrast ? 3 : 2)
+                        : palette.borderWidth
+                )
+        )
         .onHover { isHovered = $0 }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(accessibilityText))
-        .accessibilityAddTraits(.isButton)
-        .accessibilityHint(Text("进入该主机的 Coding Agent 列表"))
     }
 }
 
@@ -453,6 +553,7 @@ struct AgentMonitorHierarchyAgentList: View {
                     ForEach(agents) { agent in
                         AgentMonitorAgentRow(
                             model: model,
+                            host: host,
                             agent: agent,
                             palette: palette,
                             reduceMotion: reduceMotion
@@ -469,6 +570,7 @@ struct AgentMonitorHierarchyAgentList: View {
 
 struct AgentMonitorAgentRow: View {
     @ObservedObject var model: AgentMonitorPanelModel
+    let host: AgentMonitorHostSummary
     let agent: AgentMonitorAgentSummary
     let palette: AgentMonitorSurfacePalette
     let reduceMotion: Bool
@@ -481,73 +583,79 @@ struct AgentMonitorAgentRow: View {
         showsKeyboardFocus && isFocused
     }
 
-    private var updatedText: String {
-        AgentMonitorRelativeTime.string(
-            from: agent.latestUpdatedAt,
-            to: model.referenceTime
-        )
-    }
-
     private var accessibilityText: String {
         "\(agent.displayName)，\(agent.taskCount) 个任务，\(agent.highlights.accessibilityText)"
     }
 
     var body: some View {
-        Button {
-            withOptionalMotion(reduceMotion) {
-                model.openAgent(hostKey: agent.hostKey, source: agent.source)
-            }
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: agent.source.symbolName)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(palette.accent)
-                    .frame(width: 16)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(agent.displayName)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text("\(agent.taskCount) 个任务 · \(updatedText)")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+        HStack(spacing: 6) {
+            Button {
+                withOptionalMotion(reduceMotion) {
+                    model.openAgent(hostKey: agent.hostKey, source: agent.source)
                 }
-                Spacer(minLength: 2)
-                AgentMonitorHighlightDots(
-                    counts: agent.highlights,
-                    palette: palette
-                )
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-            }
-            .padding(9)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isHovered ? palette.subtleFill : palette.cardFill)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(
-                        showsFocusRing ? palette.accent : palette.border,
-                        lineWidth: showsFocusRing
-                            ? (palette.increaseContrast ? 3 : 2)
-                            : palette.borderWidth
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: agent.source.symbolName)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.accent)
+                        .frame(width: 16)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(agent.displayName)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text("\(agent.taskCount) 个任务")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 2)
+                    AgentMonitorHighlightDots(
+                        counts: agent.highlights,
+                        palette: palette
                     )
-            )
+                }
+                .padding(.vertical, 9)
+                .padding(.leading, 9)
+                .padding(.trailing, 2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusable()
+            .focused($isFocused)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(accessibilityText))
+            .accessibilityAddTraits(.isButton)
+            .accessibilityHint(Text("进入该 Coding Agent 的任务列表"))
+
+            AgentMonitorCompactActionButton(
+                title: "打开此应用",
+                systemImage: "arrow.up.forward.app",
+                palette: palette,
+                accessibilityLabel: "打开此应用：\(agent.displayName) @ \(host.displayName)",
+                help: "通过 OpenUU 直接打开 \(host.displayName) 上正在运行的 \(agent.displayName)"
+            ) {
+                _ = model.openRemoteApp(for: agent, host: host)
+            }
+            .padding(.trailing, 8)
         }
-        .buttonStyle(.plain)
-        .focusable()
-        .focused($isFocused)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(isHovered ? palette.subtleFill : palette.cardFill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(
+                    showsFocusRing ? palette.accent : palette.border,
+                    lineWidth: showsFocusRing
+                        ? (palette.increaseContrast ? 3 : 2)
+                        : palette.borderWidth
+                )
+        )
         .onHover { isHovered = $0 }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(accessibilityText))
-        .accessibilityAddTraits(.isButton)
-        .accessibilityHint(Text("进入该 Coding Agent 的任务列表"))
     }
 }
 
@@ -558,8 +666,19 @@ struct AgentMonitorHierarchyTaskList: View {
     let palette: AgentMonitorSurfacePalette
     let reduceMotion: Bool
 
+    @State private var collapsedProjectIDs: Set<String> = []
+    @State private var collapsedSessionIDs: Set<String> = []
+
     private var tasks: [AgentMonitorTask] {
         model.hierarchyTasks(hostKey: host.hostKey, source: agent.source)
+    }
+
+    private var projects: [AgentMonitorTaskProjectNode] {
+        AgentMonitorTaskTreeBuilder.build(
+            tasks: tasks,
+            hostKey: host.hostKey,
+            source: agent.source
+        )
     }
 
     private var emptyMessage: String {
@@ -591,12 +710,14 @@ struct AgentMonitorHierarchyTaskList: View {
                         palette: palette
                     )
                 } else {
-                    ForEach(tasks) { task in
-                        AgentMonitorTaskRow(
+                    ForEach(projects) { project in
+                        AgentMonitorTaskProjectGroupView(
                             model: model,
-                            task: task,
+                            project: project,
                             palette: palette,
-                            reduceMotion: reduceMotion
+                            reduceMotion: reduceMotion,
+                            collapsedProjectIDs: $collapsedProjectIDs,
+                            collapsedSessionIDs: $collapsedSessionIDs
                         )
                     }
                 }
@@ -605,6 +726,376 @@ struct AgentMonitorHierarchyTaskList: View {
             .padding(.trailing, 4)
         }
         .frame(maxHeight: .infinity, alignment: .top)
+    }
+}
+
+struct AgentMonitorTaskProjectGroupView: View {
+    @ObservedObject var model: AgentMonitorPanelModel
+    let project: AgentMonitorTaskProjectNode
+    let palette: AgentMonitorSurfacePalette
+    let reduceMotion: Bool
+    @Binding var collapsedProjectIDs: Set<String>
+    @Binding var collapsedSessionIDs: Set<String>
+
+    @FocusState private var isFocused: Bool
+    @State private var isHovered = false
+    @Environment(\.agentMonitorShowsKeyboardFocus) private var showsKeyboardFocus
+
+    private var isCollapsed: Bool {
+        collapsedProjectIDs.contains(project.id)
+    }
+
+    private var showsFocusRing: Bool {
+        showsKeyboardFocus && isFocused
+    }
+
+    private var highlights: AgentMonitorHighlightCounts {
+        model.highlightCounts(for: project.tasks)
+    }
+
+    private var isFallbackProject: Bool {
+        project.title.hasPrefix("Codex 项目 #")
+    }
+
+    var body: some View {
+        VStack(spacing: 1) {
+            Button {
+                withOptionalMotion(reduceMotion) {
+                    if isCollapsed {
+                        collapsedProjectIDs.remove(project.id)
+                    } else {
+                        collapsedProjectIDs.insert(project.id)
+                    }
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 8)
+                        .accessibilityHidden(true)
+                    Image(systemName: isFallbackProject ? "folder" : "folder.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(isFallbackProject ? .secondary : palette.accent)
+                        .accessibilityHidden(true)
+                    Text(project.title)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 2)
+                    AgentMonitorHighlightDots(
+                        counts: highlights,
+                        palette: palette
+                    )
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(
+                            showsFocusRing ? palette.accent : Color.clear,
+                            lineWidth: showsFocusRing
+                                ? (palette.increaseContrast ? 2.5 : 1.5)
+                                : 0
+                        )
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusable()
+            .focused($isFocused)
+            .onHover { isHovered = $0 }
+            .accessibilityLabel(
+                Text(
+                    "项目 \(project.title)，\(project.sessions.count) 个会话，\(project.tasks.count) 个任务，\(highlights.accessibilityText)，\(isCollapsed ? "已折叠" : "已展开")"
+                )
+            )
+            .accessibilityHint(Text(isCollapsed ? "展开项目会话列表" : "折叠项目会话列表"))
+            .help(isCollapsed ? "展开项目" : "折叠项目")
+
+            if !isCollapsed {
+                ForEach(project.sessions) { session in
+                    AgentMonitorTaskSessionGroupView(
+                        model: model,
+                        session: session,
+                        palette: palette,
+                        reduceMotion: reduceMotion,
+                        collapsedSessionIDs: $collapsedSessionIDs
+                    )
+                }
+            }
+        }
+        .padding(.vertical, 2)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(palette.subtleFill.opacity(0.28))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .stroke(
+                    palette.increaseContrast ? palette.border : Color.clear,
+                    lineWidth: palette.borderWidth
+                )
+        )
+    }
+}
+
+struct AgentMonitorTaskSessionGroupView: View {
+    @ObservedObject var model: AgentMonitorPanelModel
+    let session: AgentMonitorTaskSessionNode
+    let palette: AgentMonitorSurfacePalette
+    let reduceMotion: Bool
+    @Binding var collapsedSessionIDs: Set<String>
+
+    @FocusState private var isFocused: Bool
+    @State private var isHovered = false
+    @Environment(\.agentMonitorShowsKeyboardFocus) private var showsKeyboardFocus
+
+    private var isCollapsed: Bool {
+        collapsedSessionIDs.contains(session.id)
+    }
+
+    private var showsFocusRing: Bool {
+        showsKeyboardFocus && isFocused
+    }
+
+    private var highlights: AgentMonitorHighlightCounts {
+        model.highlightCounts(for: session.tasks)
+    }
+
+    private var containsSelectedTask: Bool {
+        guard let selectedTaskID = model.selectedTaskID else {
+            return false
+        }
+        return session.tasks.contains(where: { $0.id == selectedTaskID })
+    }
+
+    var body: some View {
+        VStack(spacing: 1) {
+            Button {
+                withOptionalMotion(reduceMotion) {
+                    if isCollapsed {
+                        collapsedSessionIDs.remove(session.id)
+                    } else {
+                        collapsedSessionIDs.insert(session.id)
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 7.5, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 7)
+                        .accessibilityHidden(true)
+                    Image(systemName: "text.bubble")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(containsSelectedTask ? palette.accent : .secondary)
+                        .accessibilityHidden(true)
+                    Text(session.title)
+                        .font(.system(size: 11, weight: containsSelectedTask ? .semibold : .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 2)
+                    AgentMonitorHighlightDots(
+                        counts: highlights,
+                        palette: palette
+                    )
+                }
+                .padding(.leading, 12)
+                .padding(.trailing, 7)
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(
+                            showsFocusRing ? palette.accent : Color.clear,
+                            lineWidth: showsFocusRing
+                                ? (palette.increaseContrast ? 2.5 : 1.5)
+                                : 0
+                        )
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusable()
+            .focused($isFocused)
+            .onHover { isHovered = $0 }
+            .accessibilityLabel(
+                Text(
+                    "会话 \(session.title)，\(session.tasks.count) 个任务，\(highlights.accessibilityText)，\(isCollapsed ? "已折叠" : "已展开")"
+                )
+            )
+            .accessibilityHint(Text(isCollapsed ? "展开该会话的任务列表" : "折叠该会话的任务列表"))
+            .help(isCollapsed ? "展开会话" : "折叠会话")
+
+            if !isCollapsed {
+                ForEach(Array(session.tasks.enumerated()), id: \.element.id) { index, task in
+                    AgentMonitorTaskTreeLeafRow(
+                        model: model,
+                        task: task,
+                        sessionTitle: session.title,
+                        taskIndex: index,
+                        taskCount: session.tasks.count,
+                        palette: palette,
+                        reduceMotion: reduceMotion
+                    )
+                }
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(isHovered ? palette.subtleFill.opacity(0.75) : Color.clear)
+        )
+    }
+}
+
+struct AgentMonitorTaskTreeLeafRow: View {
+    @ObservedObject var model: AgentMonitorPanelModel
+    let task: AgentMonitorTask
+    let sessionTitle: String
+    let taskIndex: Int
+    let taskCount: Int
+    let palette: AgentMonitorSurfacePalette
+    let reduceMotion: Bool
+
+    @FocusState private var isFocused: Bool
+    @State private var isHovered = false
+    @Environment(\.agentMonitorShowsKeyboardFocus) private var showsKeyboardFocus
+
+    private var isSelected: Bool {
+        model.selectedTaskID == task.id
+    }
+
+    private var showsFocusRing: Bool {
+        showsKeyboardFocus && isFocused
+    }
+
+    private var leafTitle: String {
+        if taskCount > 1 {
+            return "任务 \(taskIndex + 1) · \(task.phase.displayName)"
+        }
+        return task.phase.displayName
+    }
+
+    private var relativeTime: String {
+        AgentMonitorRelativeTime.string(
+            from: task.updatedAt,
+            to: model.referenceTime
+        )
+    }
+
+    private var accessibilityText: String {
+        var parts: [String] = [
+            "\(sessionTitle) 会话下第 \(taskIndex + 1) 个任务",
+            task.phase.displayName,
+            relativeTime,
+        ]
+        for highlight in model.highlights(for: task) {
+            parts.append("\(highlight.displayName)亮点")
+        }
+        if task.needsReview(at: model.referenceTime) {
+            parts.append("需要复查")
+        }
+        if model.isTaskUnread(task.id) {
+            parts.append("未读")
+        }
+        if model.isTaskMuted(task.id) {
+            parts.append("已静音")
+        }
+        return parts.joined(separator: "，")
+    }
+
+    var body: some View {
+        Button {
+            withOptionalMotion(reduceMotion) {
+                model.selectTask(task.id)
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: task.phase.symbolName)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(agentPhaseColor(task.phase, palette: palette))
+                    .frame(width: 11)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(leafTitle)
+                        .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text(
+                        task.needsReview(at: model.referenceTime)
+                            ? "\(relativeTime) · 需复查"
+                            : relativeTime
+                    )
+                    .font(.system(size: 9))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+                Spacer(minLength: 2)
+                if model.isTaskUnread(task.id) {
+                    Circle()
+                        .fill(palette.accent)
+                        .frame(width: 5, height: 5)
+                        .accessibilityHidden(true)
+                }
+                if model.isTaskMuted(task.id) {
+                    Image(systemName: "speaker.slash.fill")
+                        .font(.system(size: 8.5))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+                ForEach(model.highlights(for: task), id: \.rawValue) { highlight in
+                    Circle()
+                        .fill(agentHighlightColor(highlight, palette: palette))
+                        .frame(width: 6.5, height: 6.5)
+                        .overlay(
+                            Circle()
+                                .stroke(Color.black.opacity(0.18), lineWidth: 0.5)
+                        )
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.leading, 22)
+            .padding(.trailing, 7)
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(
+                        isSelected
+                            ? palette.selectedFill
+                            : (isHovered ? palette.subtleFill.opacity(0.7) : Color.clear)
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(
+                        showsFocusRing
+                            ? palette.accent
+                            : (isSelected ? palette.accent.opacity(0.7) : Color.clear),
+                        lineWidth: showsFocusRing
+                            ? (palette.increaseContrast ? 2.5 : 1.5)
+                            : 1
+                    )
+                    .padding(.horizontal, 4)
+                    .allowsHitTesting(false)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusable()
+        .focused($isFocused)
+        .onHover { isHovered = $0 }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(accessibilityText))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityHint(Text("查看该任务的阶段、轮次与时间线"))
+        .help("查看任务阶段、轮次与时间线")
     }
 }
 

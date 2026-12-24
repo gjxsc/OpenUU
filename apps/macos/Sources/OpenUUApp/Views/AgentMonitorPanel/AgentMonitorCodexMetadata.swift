@@ -84,6 +84,7 @@ struct AgentMonitorCodexMetadataStore: Sendable {
 
         var cleanedScalars: [Unicode.Scalar] = []
         var previousWasSpace = false
+        let forbiddenPunctuation = Set("/\\<>\"'`".unicodeScalars)
         for character in trimmed.precomposedStringWithCanonicalMapping {
             for scalar in character.unicodeScalars {
                 switch scalar.properties.generalCategory {
@@ -102,7 +103,7 @@ struct AgentMonitorCodexMetadataStore: Sendable {
                     break
                 }
 
-                if scalar == "/" || scalar == "\\" || scalar == ":" {
+                if scalar == ":" || forbiddenPunctuation.contains(scalar) {
                     if !previousWasSpace {
                         cleanedScalars.append(" ")
                         previousWasSpace = true
@@ -124,10 +125,22 @@ struct AgentMonitorCodexMetadataStore: Sendable {
         guard !normalized.isEmpty else {
             return nil
         }
-        guard normalized.utf8.count <= limit else {
-            return truncateUTF8(normalized, maxBytes: limit)
+        let candidate: String
+        if normalized.utf8.count <= limit {
+            candidate = normalized
+        } else {
+            guard let truncated = truncateUTF8(normalized, maxBytes: limit) else {
+                return nil
+            }
+            candidate = truncated
         }
-        return normalized
+        guard case .valid(let validated) = validateDisplayLabel(
+            candidate,
+            maxUTF8Bytes: limit
+        ) else {
+            return nil
+        }
+        return validated
     }
 
     static func validateDisplayLabel(
@@ -175,9 +188,12 @@ private extension AgentMonitorCodexMetadataStore {
     struct ThreadRow {
         let id: String
         let name: String
-        let title: String
         let cwd: String
         let rolloutPath: String
+        let threadSource: String
+        let agentNickname: String
+        let agentRole: String
+        let projectID: String
     }
 
     static func looksLikePathOrURL(_ value: String) -> Bool {
@@ -310,6 +326,7 @@ private extension AgentMonitorCodexMetadataStore {
         }
 
         let roots = loadProjectRoots(from: database)
+        let projectsByID = loadProjects(from: database)
         let threads = loadThreads(from: database)
         var index: [String: AgentMonitorCodexMetadata] = [:]
 
@@ -317,14 +334,13 @@ private extension AgentMonitorCodexMetadataStore {
             guard !thread.id.isEmpty || !thread.rolloutPath.isEmpty else {
                 continue
             }
-            let taskName = Self.sanitizeLabel(
-                thread.name,
-                maxUTF8Bytes: maxLabelBytes
-            ) ?? Self.sanitizeLabel(
-                thread.title,
-                maxUTF8Bytes: maxLabelBytes
+            let taskName = resolveTaskName(for: thread)
+            let projectName = resolveProjectName(
+                cwd: thread.cwd,
+                explicitProjectID: thread.projectID,
+                roots: roots,
+                projectsByID: projectsByID
             )
-            let projectName = resolveProjectName(cwd: thread.cwd, roots: roots)
             let metadata = AgentMonitorCodexMetadata(
                 projectName: projectName,
                 taskName: taskName
@@ -357,7 +373,46 @@ private extension AgentMonitorCodexMetadataStore {
         return index
     }
 
-    func resolveProjectName(cwd rawCWD: String, roots: [ProjectRoot]) -> String? {
+    func resolveTaskName(for thread: ThreadRow) -> String? {
+        if let explicitName = Self.sanitizeLabel(
+            thread.name,
+            maxUTF8Bytes: maxLabelBytes
+        ) {
+            return explicitName
+        }
+        guard thread.threadSource
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() == "subagent" else {
+            return nil
+        }
+        if let nickname = Self.sanitizeLabel(
+            thread.agentNickname,
+            maxUTF8Bytes: maxLabelBytes
+        ) {
+            return nickname
+        }
+        return Self.sanitizeLabel(
+            thread.agentRole,
+            maxUTF8Bytes: maxLabelBytes
+        )
+    }
+
+    func resolveProjectName(
+        cwd rawCWD: String,
+        explicitProjectID: String,
+        roots: [ProjectRoot],
+        projectsByID: [String: String]
+    ) -> String? {
+        let projectID = explicitProjectID
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !projectID.isEmpty,
+           let projectName = projectsByID[projectID],
+           let sanitized = Self.sanitizeLabel(
+               projectName,
+               maxUTF8Bytes: maxLabelBytes
+           ) {
+            return sanitized
+        }
         guard let cwd = Self.normalizedFilesystemPath(rawCWD) else {
             return nil
         }
@@ -446,6 +501,33 @@ private extension AgentMonitorCodexMetadataStore {
         return roots
     }
 
+    func loadProjects(from database: OpaquePointer) -> [String: String] {
+        let sql = """
+            SELECT COALESCE(id, ''), COALESCE(name, '')
+            FROM projects
+            """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK,
+              let statement
+        else {
+            return [:]
+        }
+        defer {
+            sqlite3_finalize(statement)
+        }
+
+        var projects: [String: String] = [:]
+        while sqlite3_step(statement) == SQLITE_ROW {
+            let id = Self.columnText(statement, index: 0)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty else {
+                continue
+            }
+            projects[id] = Self.columnText(statement, index: 1)
+        }
+        return projects
+    }
+
     func loadThreads(from database: OpaquePointer) -> [ThreadRow] {
         let columns = tableColumns(
             table: "threads",
@@ -457,8 +539,17 @@ private extension AgentMonitorCodexMetadataStore {
         let nameExpression = columns.contains("name")
             ? "substr(COALESCE(name, ''), 1, 256)"
             : "''"
-        let titleExpression = columns.contains("title")
-            ? "substr(COALESCE(title, ''), 1, 512)"
+        let threadSourceExpression = columns.contains("thread_source")
+            ? "substr(COALESCE(thread_source, ''), 1, 64)"
+            : "''"
+        let agentNicknameExpression = columns.contains("agent_nickname")
+            ? "substr(COALESCE(agent_nickname, ''), 1, 256)"
+            : "''"
+        let agentRoleExpression = columns.contains("agent_role")
+            ? "substr(COALESCE(agent_role, ''), 1, 128)"
+            : "''"
+        let projectIDExpression = columns.contains("project_id")
+            ? "substr(COALESCE(project_id, ''), 1, 256)"
             : "''"
         let cwdExpression = columns.contains("cwd")
             ? "COALESCE(cwd, '')"
@@ -469,9 +560,12 @@ private extension AgentMonitorCodexMetadataStore {
         let sql = """
             SELECT COALESCE(id, ''),
                    \(nameExpression),
-                   \(titleExpression),
                    \(cwdExpression),
-                   \(rolloutExpression)
+                   \(rolloutExpression),
+                   \(threadSourceExpression),
+                   \(agentNicknameExpression),
+                   \(agentRoleExpression),
+                   \(projectIDExpression)
             FROM threads
             """
         var statement: OpaquePointer?
@@ -490,9 +584,12 @@ private extension AgentMonitorCodexMetadataStore {
                 ThreadRow(
                     id: Self.columnText(statement, index: 0),
                     name: Self.columnText(statement, index: 1),
-                    title: Self.columnText(statement, index: 2),
-                    cwd: Self.columnText(statement, index: 3),
-                    rolloutPath: Self.columnText(statement, index: 4)
+                    cwd: Self.columnText(statement, index: 2),
+                    rolloutPath: Self.columnText(statement, index: 3),
+                    threadSource: Self.columnText(statement, index: 4),
+                    agentNickname: Self.columnText(statement, index: 5),
+                    agentRole: Self.columnText(statement, index: 6),
+                    projectID: Self.columnText(statement, index: 7)
                 )
             )
         }

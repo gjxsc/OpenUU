@@ -12,6 +12,7 @@ enum AgentMonitorPanelDismissReason: Equatable {
     case outsideApplication
     case statusMenu
     case openWorkspace
+    case remoteWindowOpened
     case monitoringDisabled
     case statusItemRemoved
 }
