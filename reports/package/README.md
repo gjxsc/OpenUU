@@ -2,7 +2,7 @@
 
 - 任务：`PKG`（依赖 `BUILD`、`GOLDEN`、`ENTRY`、`MACUI`、`CHANNEL`、`SYNC`、`ALL`、`COMPATQA`）
 - 固定基线：OpenUU `v0.12.5`，提交 `7826422d14865a272b969886cd465189e5b8aa1e`
-- 候选标识：`feat/agent-monitor-v0.6` 未提交工作树（基于固定基线）；最新 **r6** 本地 ad-hoc arm64 App 已构建、安装并打包为 DMG/ZIP，无正式签名分发候选包；用户已确认私有仓库地址 `https://github.com/gjxsc/OpenUU`（当前尚未提交/推送）
+- 候选提交：r6 功能提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（分支 `feat/agent-monitor-v0.6`，已推送至私有仓库 `https://github.com/gjxsc/OpenUU`），并已创建私有预发布 Release `agent-monitor-r6`（tag `agent-monitor-r6`，上传 r6 DMG、ZIP、`SHA256SUMS.r6`：`https://github.com/gjxsc/OpenUU/releases/tag/agent-monitor-r6`）；最新 **r6** 本地 ad-hoc arm64 App 已构建、安装并打包为 DMG/ZIP，无正式签名分发候选包；本次六份文档同步改动将在后续收口提交中推送
 - 环境：macOS 27.3 (26C62) arm64，Rust/Cargo 1.96.0，Apple Swift 6.4.4 仅 Command Line Tools；arm64 App 通过 CLT SDK 26.5 覆盖成功构建；仍缺完整 Xcode、`x86_64-apple-darwin`、Developer ID/公证授权与隔离升级环境
 - 验收结论：**`BUILD` 对离线 Rust 与 r6 arm64 macOS App 构建/安装/打包为 `PASS`；`PKG` 仍为 `BLOCKED`：r6 本地 ad-hoc arm64 DMG/ZIP 已生成并核验供本机测试，但 universal、正式 Developer ID 签名/公证、正式安装包、r6 双机端到端（远端安装 r6 自动授权 + 真实任务进入本地面板）及隔离升级/回滚验证均未完成。**
 - 脱敏声明：现有测试夹具与日志均为合成/脱敏数据；未读取或打包真实宿主会话、剪贴板、凭据、私钥或用户内容。
@@ -22,7 +22,7 @@
 | 本机 ad-hoc 分发副本（非正式发布） | `hdiutil create` / `ditto` 打包 `build/dist/`；只读挂载 DMG 与解包 ZIP，核对包内 App 签名、二进制 SHA-256、符号与 DMG CRC | 当前 **r6**：`OpenUU-AgentMonitor-LiquidGlass-arm64-r6.dmg`（19M，SHA-256 `df8c26c0c9adc62021f4f2cd22f9b9f50778601bfed3f657ea225d9949e474c1`；CRC VALID）与 `OpenUU-AgentMonitor-LiquidGlass-arm64-r6.zip`（17M，SHA-256 `b4a5ee9c2b38faf87e9ed9a75ce92505c43f671d0f1ff1a21f1f6faedeaccf0b`）；包内 App 二进制均为 `1bd681ae…`、codesign 通过、arm64、含三个 Agent 导出符号 | `macos-dmg-r6-verify.log`、`macos-zip-r6-verify.log`、`build/dist/SHA256SUMS`、`SHA256SUMS.r6`；仅 arm64 ad-hoc、未公证，不是正式发布包。r5（二进制 `337de6f0…`、DMG `cc8a576e…`、ZIP `c3807696…`）、r4（`72e7eaaa…`）及更早均为历史候选 |
 | r5 Coding 模式真实远控观察（历史） | 本机 r5 通过 OpenUU 原生远控连接用户提供的远端 Mac（Iroh 直连），点击设备卡“Coding 模式”；远端旧 r4 Host 20 秒超时后由用户手动批准 | 等待/超时后人工批准，设备卡变绿色“Coding 监控中”、面板“Host 已批准订阅…”，原远控仍在线 | `reports/agent-monitor/coding-mode/r5-coding-mode-evidence.txt` 与两张 r5 截图；仅证明旧 Host 人工批准路径 |
 | r4 历史真实窗口/点击验收 | 在已安装 r4 App 上以真实鼠标事件执行 16 步操作，核对窗口列表与 front app | 13 项断言通过：干净启动 620×680；设置/开关/完成/确认/取消/来源详情全程 620×680 且可点击；按钮后无蓝色焦点框；面板内点击保持；外部点击关闭；状态项可重新打开并再次关闭 | `reports/compatibility/glass/r4-ui-acceptance-evidence.txt`、`2026-12-24-r4-*.png`；仅记录实测单机浅色序列，保留为历史 UI 基线；r5/r6 面板布局/样式未改动且 UI harness 复跑通过 |
-| 工作树完整性 | `git diff --check` 与状态审阅 | 候选仍为未提交工作树；本地 `build/`、`target/` 属构建产物 | 无正式发布候选包或 Developer ID 签名产物；`openuu-web` 被 workspace 排除，未编译其新增字段兼容修改；用户明确要求的最小 Coding 入口例外见 `docs/ai/agent-monitor-boundary.md` §12 |
+| 功能提交与文档收口状态 | `git diff --check` 与状态审阅 | r6 功能提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09` 已提交并推送至 `feat/agent-monitor-v0.6`，私有预发布 Release `agent-monitor-r6` 已创建；本地 `build/`、`target/` 属构建产物；本次六份文档同步改动将在后续收口提交中推送 | 无正式发布候选包或 Developer ID 签名产物；`openuu-web` 被 workspace 排除，未编译其新增字段兼容修改；用户明确要求的最小 Coding 入口例外见 `docs/ai/agent-monitor-boundary.md` §12 |
 
 ## 2. 阻断项
 
@@ -32,7 +32,7 @@
 4. **隔离升级与回滚 `BLOCKED`**：本地 `/Applications/OpenUU.app` 安装、签名与启动实测已执行，但未在隔离测试账户验证与官方 v0.12.5 并存、跨版本升级/回滚、配置保留及撤销状态不复活。
 5. **r6 双机端到端 `UNVERIFIED`**：r5 远端只读报告已验证自动授权链路（首连约 `0.524s`、重连约 `0.059s`），但当时任务投影 `tasks=0` 等且 `10:43:25` 出现未定位的 `EXC_BREAKPOINT/SIGTRAP`；r6 新增只读 Codex JSONL collector、Snapshot/Delta FFI 与 Swift 投影/通知/revoked 逻辑，但尚未在远端安装 r6 复测双机自动授权与真实任务进入本地面板。r5 旧 Host 人工批准现场仅作历史证据。
 6. **真实验收前置缺失**：`COMPATQA`、`E2EQA`、`COST`、真实双机/远程安装/旧端/中继计量、深色/壁纸/多屏/辅助功能/完整 Liquid Glass 视觉与原功能回归均未验证；r6 本机只读采样、UI harness 与 16 组逻辑断言不替代真实双机/原远控/剪贴板/文件回归。`DIRECTONLY` 产品开关仍 `BLOCKED`；Codex 之外的 Orca/Claude/Antigravity 生产采集器与 waiting/failed 的稳定来源仍缺。
-7. **候选发布边界**：本任务未推送、未上传、未公开签名、未替换原应用身份/更新源；`REL01`/`REL02` 不标记通过。用户已确认私有仓库 `https://github.com/gjxsc/OpenUU`，提交/推送与私有 Release 由父流程完成。
+7. **候选发布边界**：r6 功能提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09` 已推送至私有仓库 `https://github.com/gjxsc/OpenUU`，并已创建私有预发布 Release `agent-monitor-r6`（`https://github.com/gjxsc/OpenUU/releases/tag/agent-monitor-r6`，含 r6 DMG、ZIP、`SHA256SUMS.r6`）；本次文档同步改动将在后续收口提交中推送。当前未公开签名/公证、未替换原应用身份/更新源；`REL01`/`REL02` 不标记通过，正式 `PKG` 仍 `BLOCKED`。
 
 ## 3. 解除阻塞所需资源与步骤
 

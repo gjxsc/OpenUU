@@ -2,7 +2,7 @@
 
 - 任务：`LIVE`、`ALL`
 - 固定基线：OpenUU `v0.12.5`，提交 `7826422d14865a272b969886cd465189e5b8aa1e`
-- 候选标识：`feat/agent-monitor-v0.6` 分支未提交工作树（无二开提交）；最新 **r6** 本地 ad-hoc arm64 App 已构建、安装并打包为 DMG/ZIP，无正式签名分发候选包；私有仓库地址已确认为 `https://github.com/gjxsc/OpenUU`（尚未提交/推送）
+- 候选提交：r6 功能提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（分支 `feat/agent-monitor-v0.6`，已推送至私有仓库 `https://github.com/gjxsc/OpenUU`），并已创建私有预发布 Release `agent-monitor-r6`（`https://github.com/gjxsc/OpenUU/releases/tag/agent-monitor-r6`，含 r6 DMG、ZIP、`SHA256SUMS.r6`）；最新 **r6** 本地 ad-hoc arm64 App 已构建、安装并打包为 DMG/ZIP，无正式签名分发候选包；本次六份文档同步改动将在后续收口提交中推送
 - 环境：macOS 27.3 (26C62) arm64，Rust/Cargo 1.96.0；已用 CLT SDK 26.5 完成 r6 arm64 App 干净全量构建；有一台用户提供的真实远端 Mac 的 **r5 只读联调报告**（自动授权链路、任务投影与短暂异常），另有旧 r4 Host 手动批准现场作为历史；仍缺两端 r6 `mac_pair`、受控真实四来源宿主、完整 Xcode 归档/universal、正式签名与真实视觉/通知环境
 - 验收结论：**真实 Codex 受控会话端到端、r6 双机任务投影及 `ALL` 四来源真实运行/等待/完成与入库均 `UNVERIFIED`；r6 已实现只读 Codex JSONL collector → Snapshot/Delta 严格 FFI → Swift 投影/通知/`revoked` 的本地闭环，并完成本机真实 JSONL 只读采样（23 tasks、`source_healthy=true`）、定向测试、16 组 Swift 断言、UI harness 与 arm64 构建/安装/打包；r5 远端只读报告仅证明 r5 自动授权链路 `PASS`，同时确认任务投影 `tasks=0` 与未定位 `EXC_BREAKPOINT`，不得外推为 r6 双机、真实任务面板或正式发布通过。**
 - 脱敏声明：本机真实 Codex 采样仅只读最近 JSONL 并上行业务状态投影（枚举、时间、耗时、错误码及假名），未上行正文、路径、标题、预览、工具参数/输出、提示词或凭据；未核验远端设备代码/访问密码、私钥、访问令牌或剪贴板内容。

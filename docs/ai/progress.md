@@ -3,7 +3,7 @@
 - 最近更新：2026-12-24（UTC）
 - 固定基线：OpenUU `v0.12.5`，提交 `7826422d14865a272b969886cd465189e5b8aa1e`
 - 本地二开分支：`feat/agent-monitor-v0.6`
-- 未提交候选标识：`feat/agent-monitor-v0.6 @ 7826422d14865a272b969886cd465189e5b8aa1e + 未提交工作树`（当前 `HEAD` 仍指向固定基线；最新 **r6** 已构建本机 arm64 ad-hoc App 并安装到 `/Applications/OpenUU.app`、已生成 DMG/ZIP，但尚无二开提交、未正式签名/公证、未推送；用户确认的私有仓库地址为 `https://github.com/gjxsc/OpenUU`，后续只推送 `feat/agent-monitor-v0.6` 分支与私有 Release，不覆盖 `main`）
+- 固定基线 / r6 候选提交：固定基线为 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 功能提交为 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6` 分支），已推送至私有仓库 `https://github.com/gjxsc/OpenUU`，并创建私有预发布 Release `agent-monitor-r6`（tag `agent-monitor-r6`，上传 r6 DMG、ZIP、`SHA256SUMS.r6`：`https://github.com/gjxsc/OpenUU/releases/tag/agent-monitor-r6`）。最新 **r6** 本机 arm64 ad-hoc App 已构建并安装到 `/Applications/OpenUU.app`、已生成 DMG/ZIP，仍无正式签名/公证且不覆盖 `main`；本次六份文档同步改动将在后续收口提交中推送。
 - 最新可测候选：**r6** `OpenUU-AgentMonitor-LiquidGlass-arm64-r6.dmg`（App 版本 `0.12.5` / build `1206`；binary SHA-256 `1bd681aef847532017a7b425cb8ed8346cefe58c35dafca9016de6c75bbc0719`；DMG SHA-256 `df8c26c0c9adc62021f4f2cd22f9b9f50778601bfed3f657ea225d9949e474c1`；配套 ZIP SHA-256 `b4a5ee9c2b38faf87e9ed9a75ce92505c43f671d0f1ff1a21f1f6faedeaccf0b`）；r5 及更早包均已作废，仅保留为历史证据与 r5 远端现场基线
 - 当前环境：macOS 27.3（26C62）arm64；Rust/Cargo 1.96.0；Apple Swift 6.4.4（仅 Command Line Tools，用 `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk` 可完成 arm64 App 构建）；无完整 Xcode、无 `x86_64-apple-darwin` target、无 Developer ID/公证资源
 - 资源边界：无两端 r6 的隔离双机、无未修改 v0.12.5 旧端、无带标签中继计量环境、无 .NET 8/Windows/WSL；用户远端只读报告提供 r5 双机现场：自动授权链路已观察通过，但真实 Codex 会话没有上行到本地（r5 任务投影缺口），这是 r6 增加只读 Codex JSONL 采集与 Snapshot/Delta FFI/投影解码的直接原因。未读取真实宿主、会话、剪贴板、凭据或私钥；报告不含访问密码、设备代码、token 或会话正文
@@ -51,7 +51,7 @@
 
 ### 1.2 本轮复核修复
 
-以下修复已落在当前未提交候选，并由刷新后的测试日志验证其离线/回环行为：
+以下修复已落在 r6 功能提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`，并由刷新后的测试日志验证其离线/回环行为：
 
 1. **Agent 回调统一门闩与 destroy 等待在途回调**：Agent frame/status 回调统一经过接受门闩与在途计数；关闭时先停止接受新回调，再等待在途回调退出；`openuu_runtime_destroy` 在释放运行时和回调上下文前等待在途回调完成，同时保留允许重入/自回调不死的线程局部标记。
 2. **状态迁移串行**：新增状态迁移锁与状态派发计数；断开状态与重连后的已连接状态按顺序派发，状态回调在释放内部锁后执行，允许回调内重入 `openuu_agent_status_json` 或触发断开重连而不乱序、不死锁。
@@ -127,23 +127,23 @@
 
 ## 2. 任务图逐项状态（38 项）
 
-以下每项均列出任务 ID、状态、固定基线、未提交候选标识、环境、命令、预期、实际、日志/报告位置和阻塞/边界。未特别说明的候选均为 `feat/agent-monitor-v0.6` 基于固定基线的未提交工作树，已构建并安装本机 arm64 ad-hoc App，但无二开提交、无正式/双架构发布包、未推送。
+以下每项均列出任务 ID、状态、固定基线、r6 候选提交、环境、命令、预期、实际、日志/报告位置和阻塞/边界。未特别说明的候选均为 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已推送至私有仓库并创建私有预发布 Release `agent-monitor-r6`），已构建并安装本机 arm64 ad-hoc App，但无正式/双架构签名发布包；本次文档同步改动将在后续收口提交中推送。
 
 ### BASE
 
 - 状态：`PASS`
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 固定基线未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64；Git 可用；全新克隆并保留上游历史。
 - 命令：`git rev-parse HEAD`、`git rev-parse HEAD^{tree}`、`git branch --show-current`、`git remote -v`，并核对许可证与上游 `AGENTS.md`。
 - 预期：精确检出固定提交、创建本地二开分支、保留历史/`upstream`，记录 MIT、基线树与约定。
-- 实际：`HEAD=7826422d...`，基线树 `cbbf85537fff5a5b1607ee376ea8b24cce20801e`，分支 `feat/agent-monitor-v0.6`，`upstream=https://github.com/onekb/OpenUU.git`；未推送、未覆盖既有修改。
+- 实际：BASE 建立时 `HEAD=7826422d...`，基线树 `cbbf85537fff5a5b1607ee376ea8b24cce20801e`，分支 `feat/agent-monitor-v0.6`，上游历史来源 `https://github.com/onekb/OpenUU.git`；当前 r6 已以该基线提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09` 推送至私有仓库 `https://github.com/gjxsc/OpenUU`，未覆盖 `main`。
 - 日志 / 报告：`reports/baseline/inventory.md`。
-- 阻塞 / 边界：无；当前二开仍为未提交工作树，尚无候选提交哈希或正式发布包；本机 `/Applications/OpenUU.app` 为未提交工作树的 ad-hoc 测试安装。
+- 阻塞 / 边界：无；BASE 已完成；r6 功能提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09` 已推送并创建私有预发布 Release `agent-monitor-r6`，但尚非正式签名/公证发布包；本机 `/Applications/OpenUU.app` 为 r6 ad-hoc 测试安装。
 
 ### SPEC
 
 - 状态：`PASS`
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64；文档/源码审阅，无真实宿主或私密数据。
 - 命令：将路线图 §1、§3、§4 与 `docs/ai/agent-monitor-boundary.md` 逐条对照核对。
 - 预期：明确原功能冻结边界、增量命名空间、协商、独立授权、Liquid Glass 面板、`follow_openuu` 与 `direct_only` 边界及禁止修改清单。
@@ -154,7 +154,7 @@
 ### QA
 
 - 状态：`PASS`（场景规范完成；不是真实验收通过）
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64；仅读取/校验文档与 JSON，无真实会话数据。
 - 命令：逐项核对 `docs/ai/scenarios/manifest.json` 与各场景文档的 ID、前置条件、断言、失败条件与证据格式。
 - 预期：覆盖全部 S/MON/UI/GLASS/NET/COST/REG/E2E/ACT/WIN/REL 编号，监控与原功能回归分开，明确缺资源标记。
@@ -165,7 +165,7 @@
 ### ENV
 
 - 状态：`PASS`（环境盘点完成）
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3（26C62）arm64；主机/工具链/设备/签名资源只读清点。
 - 命令：`rustc --version`、`cargo --version`、`swiftc --version`、Xcode/`dotnet`/`msbuild`/Android/OHOS 工具定位及环境资源只读检查。
 - 预期：逐项标记 Rust、Swift/Xcode、C#/.NET、签名、受控宿主与双机设备可用/缺失/待授权，不读取真实会话或密钥。
@@ -176,18 +176,18 @@
 ### BUILD
 
 - 状态：`PASS（离线 Rust、arm64 macOS App 构建与本机安装） / BLOCKED（x86_64 双架构、正式签名/公证）`
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64，Rust/Cargo 1.96.0；Apple Swift 6.4.4（仅 Command Line Tools），用 `SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk` 绕过默认 SDK 不匹配；缺完整 Xcode、`x86_64-apple-darwin` 与 Developer ID/公证资源。
 - 命令：`cargo test --offline -p openuu-core --test agent_channel_ffi`；`cargo test --offline -p openuu-core --lib agent`；`bash tests/compat/run_golden.sh`；`MACOS_ARCH=arm64 SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk CLANG_MODULE_CACHE_PATH=/private/tmp/openuu-r6-build-clang-cache-final bash scripts/build-macos.sh`。
 - 预期：固定上游可重复通过的原测试保留；新增核心/包测试可离线重复；arm64 macOS 客户端可构建、签名校验并本机启动。
 - 实际：r6 `agent_channel_ffi` **22 passed / 0 failed**、`openuu-core --lib agent` **21 passed / 0 failed**；`run_golden.sh` 退出 0（compat_golden 7、protocol 5、菜单/Dock/链接/注入键）；r6 独立 Swift 入口/运行态 **16 组**、`AgentMonitorCodexCollectorTests` **9 passed**、本机真实会话只读采样 23 tasks（22 completed / 1 running，`source_healthy=true`）、UI harness 通过；r4 历史全量去重 **345 passed / 0 failed / 4 ignored**（核心 lib 199 + FFI 16 + golden 7 + 新包 123）保留为历史基线，r6 未重跑全部附带包。r6 完整 arm64 App 重建成功（清空 `apps/macos/.build` 与干净模块缓存后 Rust release + Swift release `Build complete! (75.22秒)`），新增 `AgentMonitorProjectionWire`、`AgentMonitorCodexCollector`、通知映射、revoked 状态与 Snapshot/Delta FFI 均完成编译链接；`build/OpenUU.app` 已 ad-hoc 签名并安装至 `/Applications/OpenUU.app`（版本 0.12.5 / build 1206），binary SHA256 `1bd681aef847532017a7b425cb8ed8346cefe58c35dafca9016de6c75bbc0719`，`codesign --verify --deep --strict` 通过，`nm -gU` 含 `_openuu_agent_approve_coding_grant`、`_openuu_agent_send_projection_snapshot_json`、`_openuu_agent_decode_projection_frame_json`；r6 DMG/ZIP 已生成并核验。`openuu-web` 仍被 workspace exclude，未纳入构建。
 - 日志 / 报告：`reports/agent-monitor/tests/agent_channel_ffi.log`、`openuu-core-agent-lib.log`、`run_golden-r6.log`、`swift-agent-monitor-entry.r6.log`、`codex-collector-r6.log`、`codex-collector-real-sessions-r6.log`、`agent-monitor-ui-harness-r6.log`、`macos-app-build.r6.log`、`macos-app-verification.r6.log`、`macos-app-install.r6.log`、`macos-dmg-r6-verify.log`、`macos-zip-r6-verify.log`；环境见 `reports/environment.md`。
-- 阻塞 / 边界：缺 `x86_64-apple-darwin`（无法 `MACOS_ARCH=all` 生成双架构）与 Developer ID/公证、签名发布环境；当前 App 是未提交工作树的本地 arm64 ad-hoc 构建，不是正式发布包；r6 双机端到端（远端安装 r6 自动授权 + 真实任务投影进入本地面板）、完整 Liquid Glass/深色壁纸/多屏人工视觉、辅助功能、真实宿主与完整双机原功能回归仍 `UNVERIFIED`。
+- 阻塞 / 边界：缺 `x86_64-apple-darwin`（无法 `MACOS_ARCH=all` 生成双架构）与 Developer ID/公证、签名发布环境；当前 App 是 r6 功能提交 `38083fcc...` 的本地 arm64 ad-hoc 构建，DMG/ZIP 已随私有预发布 Release `agent-monitor-r6` 上传，但不是正式签名/公证发布包；r6 双机端到端（远端安装 r6 自动授权 + 真实任务投影进入本地面板）、完整 Liquid Glass/深色壁纸/多屏人工视觉、辅助功能、真实宿主与完整双机原功能回归仍 `UNVERIFIED`。
 
 ### GOLDEN
 
 - 状态：`PASS（离线黄金/旧解析器） / UNVERIFIED（真实旧端与真机回归）`
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64，Rust/Cargo 1.96.0，Swift CLT 6.4.4；合成字节与经典 Swift 测试，无真实旧端。
 - 命令：`bash tests/compat/run_golden.sh`；其中含 `cargo test --locked -p openuu-core --test compat_golden`、`protocol::tests`、`tests/compat/run_menubar_golden.sh`、`scripts/test-session-link.sh`、`scripts/test-injected-key-flags.sh`。
 - 预期：原握手/文本/剪贴板/Ping/媒体字节固定，旧解析器忽略未知字段，菜单/Dock/链接/注入键基线不变；Agent 启用时 field 80 黄金字节固定。
@@ -198,7 +198,7 @@
 ### WIRE
 
 - 状态：`PASS（离线协议/旧解析器） / UNVERIFIED（真实旧端二进制）`
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64，Rust/Cargo 1.96.0；全合成字节，无真实会话。
 - 命令：`cargo test -p openuu-core --lib agent_wire --offline --locked`；`cargo test -p openuu-core --lib protocol::tests --offline --locked`；`cargo test -p openuu-core --test compat_golden --offline --locked`。
 - 预期：独立 Agent 命名空间与版本/能力协商可用；拒绝错误版本、空/截断/超限帧、非法字段、group 畸形；未协商或旧端不产生 Agent 业务帧且原字节不变。
@@ -209,7 +209,7 @@
 ### GRANT
 
 - 状态：`PASS（agent-monitor 授权库/store + openuu-core 通道/FFI + 本机回环含 r5/r6 snapshot/delta 与 coding grant 门禁 + Swift 生产 FFI 接线 + r5 远端自动授权现场） / UNVERIFIED（真实设备身份、r6 双机端到端与完整真机双端）`
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64，Rust/Cargo 1.96.0；runtime 本机回环与独立 SQLite 临时目录；本机 r6 arm64 App；用户提供的远端 Mac 提供 r5 远端只读报告（自动授权链路 PASS）及另一次旧 r4 Host 人工批准观察；无两端 r6 隔离双机。
 - 命令：`cargo test --offline -p openuu-core --test agent_channel_ffi`；`cargo test --offline -p openuu-core --lib agent`；`cargo test -p agent-monitor --offline --locked`（r4 历史）；`cargo test -p openuu-core --lib agent_auth::tests --offline --locked`；`cargo test -p openuu-core --lib agent_transport::tests --offline --locked`（历史）。
 - 预期：绑定双端身份、方向、用途、范围、单调修订、TTL、撤销；未配对/旧端/仅订阅/过期/回退/重启后旧修订均拒绝，撤销不删原信任。
@@ -220,7 +220,7 @@
 ### CHANNEL
 
 - 状态：`PASS（本机回环与离线单元，r6 定向 22 项含 Snapshot/Delta 与 Coding grant 门禁；r5 远端自动授权现场） / UNVERIFIED（真实 LAN/WAN/中继/r6 双机任务投影）`
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64，Rust/Cargo 1.96.0；本机 `127.0.0.1` runtime 回环；另有用户提供的远端只读报告（r5 自动授权链路 PASS + 任务投影缺口）与旧 r4 Host 手动批准观察，无两端 r6 隔离双机。
 - 命令：`cargo test --offline -p openuu-core --test agent_channel_ffi`；`cargo test --offline -p openuu-core --lib agent`；`cargo test -p openuu-core --lib transport::tests::agent_monitor --offline --locked`（历史）。
 - 预期：独立 Agent 逻辑会话复用 OpenUU 运行时/握手，不占 Viewer 槽位；关闭监控不驱逐原会话；回调重入/销毁安全；顺序、隔离与关闭语义稳定。
@@ -231,7 +231,7 @@
 ### DIRECTONLY
 
 - 状态：`BLOCKED`（产品级 `direct_only` 开关不开放；离线策略状态机仅逻辑验证）
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64，Rust/Cargo 1.96.0；无带标签中继探针、无双机、无真实发送路径观测。
 - 命令：审阅 `reports/directonly/feasibility.md`；`cargo test -p agent-monitor --offline --locked`；`cargo test -p agent-harness-tests --offline --locked`。
 - 预期：`follow_openuu` 继续复用上游栈；仅在确认承载 Agent 帧的真实路径为直连时严格发送，中继/未知/降级暂停并恢复对账；无法保证原子路径时不得提供假开关。
@@ -242,7 +242,7 @@
 ### HARNESS
 
 - 状态：`PASS（离线逻辑）`
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64，Rust/Cargo 1.96.0；无外部网络、无真实剪贴板/宿主。
 - 命令：`cargo test -p agent-monitor --offline --locked`；`cargo test -p agent-harness-tests --offline --locked`。
 - 预期：虚拟时钟、可控事件源、假网络重复/乱序/路径切换、重连与崩溃重开可复现，且不访问外部网络或私密数据。
@@ -253,7 +253,7 @@
 ### STATE
 
 - 状态：`PASS（离线逻辑）`
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64，Rust/Cargo 1.96.0；临时目录 SQLite WAL，无真实宿主正文。
 - 命令：`cargo test -p agent-monitor --offline --locked`；`cargo test -p agent-slice-tests --offline --locked`。
 - 预期：来源、宿主、设备、原生会话、轮次、待办、健康度、通知决策；独立 SQLite WAL；拒绝正文/路径/命令；重复、乱序、旧轮次、部分列表、崩溃恢复、通知去重。
@@ -264,7 +264,7 @@
 ### CODEX
 
 - 状态：`PASS（离线回放/隐私 + r6 本机只读 JSONL collector 采样） / UNVERIFIED（受控真实宿主与双机端到端）`
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64，Rust/Cargo 1.96.0；合成夹具 7 个；r6 本机最近 Codex JSONL 只读采样（仅数量/阶段/耗时，无正文）。
 - 命令：`cargo test -p agent-providers --offline --locked`；`AgentMonitorCodexCollectorTests`（9 项）；本机真实 Codex JSONL 只读采样。
 - 预期：只读解析已加载/运行/审批/后台/终态与未知版本，无可信来源明确缺口，不调用恢复/启动/写入，不保留正文/路径/原始 ID。
@@ -275,7 +275,7 @@
 ### ORCA
 
 - 状态：`PASS（离线回放/隐私） / UNVERIFIED（真实宿主）`
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64，Rust/Cargo 1.96.0；6 个合成夹具，未调用真实 Orca。
 - 命令：`cargo test -p agent-providers --offline --locked`。
 - 预期：只读适配 chat/terminal、截断、不可见宿主、已确认/未确认终态与可信原生映射；不得按目录或时间合并，缺终态不判完成。
@@ -286,7 +286,7 @@
 ### CLAUDE
 
 - 状态：`PASS（离线回放/隐私） / UNVERIFIED（真实宿主）`
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64，Rust/Cargo 1.96.0；7 个合成夹具，未调用真实 Claude Code。
 - 命令：`cargo test -p agent-providers --offline --locked`。
 - 预期：只读解析交互/后台/审批/提问/取消/限额/未知版本；idle、后台未结束与主回复结束均不误报完成。
@@ -297,7 +297,7 @@
 ### AGY
 
 - 状态：`PASS（离线回放/隐私） / UNVERIFIED（真实宿主）`
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64，Rust/Cargo 1.96.0；5 个合成夹具，未调用真实 Antigravity。
 - 命令：`cargo test -p agent-providers --offline --locked`。
 - 预期：按根会话归并活动/后台/终止原因/限额，缺终态不判成功，未知版本与不可见条目有记录且不猜测。
@@ -308,7 +308,7 @@
 ### HOOK
 
 - 状态：`PASS（离线库/合成文件系统） / UNVERIFIED（真实宿主配置与守护进程）`
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64，Rust/Cargo 1.96.0；临时目录与 `UnixStream::pair`；未改真实用户配置。
 - 命令：`cargo test -p agent-hook --offline --locked`。
 - 预期：封闭字段白名单、脱敏引用、安装预览/diff/备份/原子应用/幂等卸载/保留第三方 Hook；离线/超时/坏回执安全 spool；不注入正文与审批返回。
@@ -319,7 +319,7 @@
 ### SYNC
 
 - 状态：`PASS（离线逻辑） / UNVERIFIED（真实路径/时钟/通知）`
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64，Rust/Cargo 1.96.0；虚拟时钟与 FakeNetwork；无真实双机网络。
 - 命令：`cargo test -p agent-monitor --offline --locked`；`cargo test -p agent-harness-tests --offline --locked`；`cargo test -p agent-slice-tests --offline --locked`。
 - 预期：快照水位、增量范围/确认、15 秒心跳、45 秒离线闩锁、断线对账、通知去重、取消/过期不重放；路径切换只保留正确状态。
@@ -330,7 +330,7 @@
 ### ENTRY
 
 - 状态：`PASS（r6 完整 arm64 App 编译链接、16 组入口/运行态逻辑、UI 面板固定尺寸/焦点模态 harness、fresh 默认启用/显式关闭恢复、菜单黄金、本机真实 Codex JSONL 只读采样；r5 远端自动授权现场与 r4 历史真实点击/圆角/设置/焦点修复基线） / UNVERIFIED（真实右键菜单/通知/辅助功能、r6 双机端到端与真实任务面板）`
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64；Swift 6.4.4 仅 Command Line Tools，使用 CLT MacOSX26.5 SDK 与干净 `/private/tmp/openuu-r6-build-clang-cache-final`；无完整 Xcode；本机已有 r6 arm64 App 与本机真实 Codex JSONL 只读采样；用户远端只读报告提供 r5 自动授权现场与任务投影缺口，旧 r4 Host 人工批准现场为历史。
 - 命令：`bash tests/compat/run_golden.sh`；`scripts/build-macos.sh`（`MACOS_ARCH=arm64` + SDKROOT + r6 clean cache）；独立测试 `AgentMonitorEntryTests`、`AgentMonitorCodexCollectorTests`；本机真实 Codex JSONL 只读采样；`bash tests/agent_monitor_ui/run.sh`；历史 r4 上真实鼠标点击序列保留。
 - 预期：关闭监控时原菜单/点击/图标/Dock/窗口不变；启用时复用唯一状态图标，左键面板、右键保留全部原菜单，零待办不改图标，提供恢复左键原菜单偏好；已连接设备卡提供 Coding 模式入口，点击校验远端身份/PIN、必要时启用监控、创建独立 Observer 订阅 `coding-mode:<uuid>`，等待 Host 授权/失败可重试，成功后变绿色“Coding 监控中”并可打开面板，原远控不被替换/断开；Host 自动批准仅在安全前置条件满足时进行，否则保留人工批准。
@@ -341,7 +341,7 @@
 ### MACUI
 
 - 状态：`PASS（r6 完整 SwiftUI App 编译链接、UI harness、r6 投影解码/通知/revoked 逻辑与本机真实 Codex JSONL 采样；r5 远端自动授权现场；r4 历史 Liquid Glass 实现与固定 620x680/无蓝色焦点框/圆角/外部点击/状态图标真实点击验收） / UNVERIFIED（深色/壁纸/多屏人工视觉、辅助功能开关、VoiceOver、r6 双机真实任务面板）`
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64；Swift 6.4.4 仅 Command Line Tools + MacOSX26.5 SDK；无完整 Xcode；未切换系统深色/壁纸/多屏/辅助功能开关；已有本机 r6 arm64 App；用户远端只读报告提供 r5 自动授权现场与任务投影缺口，旧 r4 Host 手动批准为历史现场。
 - 命令：`scripts/build-macos.sh` 完整 r6 arm64 构建；独立 `AgentMonitorEntryTests`（16 组）与 `AgentMonitorCodexCollectorTests`（9 项）；`bash tests/agent_monitor_ui/run.sh`；本机真实 Codex JSONL 只读采样；历史 r4 清偏好打开面板并 `screencapture -x`，通过系统鼠标事件逐项点击设置/开关/完成/确认/取消/来源详情/面板内/外部 ChatGPT 窗口/状态图标，检查窗口尺寸、弹层可见性与前台应用并留存 `r4-ui-acceptance-evidence.txt`；`git diff --name-only 7826422d...` 与源码审阅 `Views/AgentMonitorPanel/`、`WorkspaceMainView`。
 - 预期：macOS 26+ 使用真实 Apple Liquid Glass（SwiftUI `glassEffect` 或 `NSGlassEffectView`），真实透出/折射面板后方窗口，亮暗与复杂背景可读；降低透明度、锁屏与旧系统回退系统材质；支持增强对比度、减少动态效果、键盘、VoiceOver；任务/来源/授权/连接成本区齐全；按用户要求仅在设备卡操作区增加 Coding 模式入口，不改 `SidebarTab`、原导航或其他工作区页面。
@@ -352,7 +352,7 @@
 ### SLICE
 
 - 状态：`PASS（模拟链路、r6 本机 Codex JSONL collector 只读采样、Snapshot/Delta FFI 与 Swift 投影/授权/通知接线） / UNVERIFIED（真实双机/四来源生产链路）`
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64，Rust/Cargo 1.96.0；合成 Codex 回放、FakeNetwork、临时 SQLite；r6 本机真实 Codex JSONL 只读采样；无真实双机/系统通知环境。
 - 命令：`cargo test -p agent-slice-tests --offline --locked`（r4 历史基线）；`cargo test --offline -p openuu-core --test agent_channel_ffi`；独立 `AgentMonitorEntryTests`、`AgentMonitorCodexCollectorTests`、本机真实 Codex JSONL 只读采样。
 - 预期：Codex 回放经脱敏、投影、protobuf、两个隔离端点、observer 入库与通知去重；假原远控槽位不互相驱逐；同一原生会话多轮次不互相覆盖；r6 Snapshot/Delta 严格编解码进入 Swift 模型并过滤通知。
@@ -363,7 +363,7 @@
 ### LIVE
 
 - 状态：`UNVERIFIED`
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64，已有本机 r6 arm64 App；r6 本机真实 Codex JSONL 只读采样已执行；无受控真实 Codex 账户、无第二台隔离 r6 Mac、无真实中继/计量；用户远端只读报告仅提供 r5 自动授权现场与任务缺口。
 - 命令：未执行受控真实宿主端到端/双机 LIVE 验收；已执行本机最近 Codex JSONL 只读采样（仅数量/阶段/耗时，无正文）与离线回放日志核对。
 - 预期：用受控账户和实际 Codex 会话复现运行、等待、结束的真实变化，记录版本/入口/时间戳/通知/覆盖限制，且不记录正文。
@@ -374,7 +374,7 @@
 ### ALL
 
 - 状态：`UNVERIFIED（真实四来源） / PASS（离线四来源回放）`
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64，Rust/Cargo 1.96.0；25 个合成夹具；r6 仅本机 Codex JSONL 只读采样；未访问受控真实 Orca/Claude/Antigravity 宿主。
 - 命令：`cargo test -p agent-providers --offline --locked`；真实四来源矩阵命令未执行。
 - 预期：四来源真实可见状态/去重/终态与版本/启动入口覆盖矩阵，单来源故障/未知版本不阻断其他来源，轮询发现时间不计入事件入库时间。
@@ -385,7 +385,7 @@
 ### STATUSQA
 
 - 状态：`UNVERIFIED（真实任务 S01–S05 / MON01–MON03；r6 本机只读采集与逻辑/回环 `PASS`；r5 远端自动授权现场与任务缺口为历史证据）`
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64；已有本机 r6 arm64 App 与本机真实 Codex JSONL 只读采样；用户远端只读报告提供 r5 自动授权链路 PASS 与任务投影缺口（§1.4）；无两端 r6 隔离双机、四宿主、旧端与真实通知权限环境。
 - 命令：已运行离线 `cargo test` 包测试与 `bash tests/compat/run_golden.sh`；真实 S01–S05、MON01–MON03 验收未执行。
 - 预期：逐来源记录真实版本、入口、预期/实际、命令与脱敏记录；不能以模拟或静态检查替代真实宿主/双机验收。
@@ -396,7 +396,7 @@
 ### COMPATQA
 
 - 状态：`UNVERIFIED（真实 UI/GLASS/NET/REG） / PASS（离线黄金与逻辑部分）`
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64，已有本机 r6 arm64 Liquid Glass App；用户远端只读报告提供 r5 自动授权链路 PASS 与任务缺口；无完整 Xcode、无两端 r6 隔离双 Mac、无旧端、无深色/高细节壁纸/多屏/辅助功能视觉测试环境。
 - 命令：`bash tests/compat/run_golden.sh`；r6 完整 arm64 App 构建与安装验证；16 组 Swift 入口/运行态测试、collector 9 项、本机真实 Codex JSONL 采样；面板 UI harness；`git diff --name-only 7826422d...` 静态边界检查（含 `WorkspaceMainView` 设备卡最小例外核对）；真实 UI01–UI06、GLASS01–GLASS04、NET01–NET06、REG01–REG05 仅完成部分本机浅色历史证据、r6 逻辑/harness 与 r5 远端自动授权现场，其余未执行。
 - 预期：开启/关闭监控对照固定上游；原远控、剪贴板、文件、设置、更新、身份与旧端互操作不回归；macOS 26+ 真实 Liquid Glass 可读性、旧系统回退与辅助功能通过后才可交付。
@@ -407,7 +407,7 @@
 ### E2EQA
 
 - 状态：`UNVERIFIED`
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64；用户远端只读报告提供 r5 自动授权链路 PASS 与任务缺口；r6 有本机真实 Codex JSONL 只读采样与本地闭环代码；仍缺两端 r6 隔离双机、可切换网络、旧端、真实 Codex/Orca 受控账户与带标签流量计量。
 - 命令：E2E01–E2E05 与 COST01–COST05 真实双机命令未执行；仅执行离线逻辑测试（不作为 E2E 结果）。
 - 预期：两台异地 Mac 完成面板提醒、收起继续、远控/剪贴板并存、切网恢复、撤销监控、关闭对照；默认中继正常，严格直连仅直连发送且 Agent 中继业务为零并分项计量。
@@ -418,18 +418,18 @@
 ### PKG
 
 - 状态：`PARTIAL（本机 r6 arm64 ad-hoc App 已构建、安装并打包） / BLOCKED（正式包、双架构、签名/公证、升级回滚）`
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64；Swift CLT + MacOSX26.5 SDK 可构建 arm64，缺完整 Xcode、`x86_64-apple-darwin`、Developer ID/公证授权与升级/回滚测试环境。
 - 命令：`MACOS_ARCH=arm64 SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk CLANG_MODULE_CACHE_PATH=/private/tmp/openuu-r6-build-clang-cache-final bash scripts/build-macos.sh`；替换安装 `/Applications/OpenUU.app`；`codesign --verify --deep --strict`；DMG/ZIP 打包与只读挂载/解包校验；启动冒烟；历史 r5 远控现场观察保留。
 - 预期：按上游流程生成开发候选，记录构建标识与依赖锁定，包内无测试密钥/正文/凭据，原更新机制不被关闭；缺资源则保留待测。
-- 实际：已生成 r6 arm64 ad-hoc 签名 `.app` 并安装（含只读 Codex JSONL collector、Snapshot/Delta FFI、Swift 投影/授权/通知/revoked 态、设备卡 Coding 模式入口、保留 Liquid Glass/圆角/固定 620x680/无蓝色焦点框/外部点击等），版本 `0.12.5` / build `1206`，binary SHA256 `1bd681aef847532017a7b425cb8ed8346cefe58c35dafca9016de6c75bbc0719`，build/installed 一致，`codesign --verify --deep --strict` 通过，`nm -gU` 含 `_openuu_agent_approve_coding_grant`、`_openuu_agent_send_projection_snapshot_json`、`_openuu_agent_decode_projection_frame_json`；r6 分发副本 `build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r6.dmg`（SHA256 `df8c26c0c9adc62021f4f2cd22f9b9f50778601bfed3f657ea225d9949e474c1`，19M，CRC VALID）与 `OpenUU-AgentMonitor-LiquidGlass-arm64-r6.zip`（SHA256 `b4a5ee9c2b38faf87e9ed9a75ce92505c43f671d0f1ff1a21f1f6faedeaccf0b`，17M，`unzip -t` 无错），包内 App 二进制/签名与安装版一致；`SHA256SUMS`/`SHA256SUMS.r6` 已更新，r5/r4 文件保留历史。仍无正式签名/公证、无双架构、无安装器、无隔离账户并存/升级/回滚证据；r6 双机端到端未验证。私有仓库地址已确认 `https://github.com/gjxsc/OpenUU`（private），待父流程提交并推送 `feat/agent-monitor-v0.6` 与创建私有 Release。
+- 实际：已生成 r6 arm64 ad-hoc 签名 `.app` 并安装（含只读 Codex JSONL collector、Snapshot/Delta FFI、Swift 投影/授权/通知/revoked 态、设备卡 Coding 模式入口、保留 Liquid Glass/圆角/固定 620x680/无蓝色焦点框/外部点击等），版本 `0.12.5` / build `1206`，binary SHA256 `1bd681aef847532017a7b425cb8ed8346cefe58c35dafca9016de6c75bbc0719`，build/installed 一致，`codesign --verify --deep --strict` 通过，`nm -gU` 含 `_openuu_agent_approve_coding_grant`、`_openuu_agent_send_projection_snapshot_json`、`_openuu_agent_decode_projection_frame_json`；r6 分发副本 `build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r6.dmg`（SHA256 `df8c26c0c9adc62021f4f2cd22f9b9f50778601bfed3f657ea225d9949e474c1`，19M，CRC VALID）与 `OpenUU-AgentMonitor-LiquidGlass-arm64-r6.zip`（SHA256 `b4a5ee9c2b38faf87e9ed9a75ce92505c43f671d0f1ff1a21f1f6faedeaccf0b`，17M，`unzip -t` 无错），包内 App 二进制/签名与安装版一致；`SHA256SUMS`/`SHA256SUMS.r6` 已更新，r5/r4 文件保留历史。r6 功能提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09` 已推送至私有仓库 `https://github.com/gjxsc/OpenUU`，并已创建私有预发布 Release `agent-monitor-r6`（`https://github.com/gjxsc/OpenUU/releases/tag/agent-monitor-r6`，上传 r6 DMG、ZIP、`SHA256SUMS.r6`）；本次六份文档同步改动将在后续收口提交中推送。仍无正式签名/公证、无双架构、无安装器、无隔离账户并存/升级/回滚证据；r6 双机端到端未验证。
 - 日志 / 报告：`reports/environment.md`、`reports/agent-monitor/tests/macos-app-build.r6.log`、`macos-app-verification.r6.log`、`macos-app-install.r6.log`、`macos-dmg-r6-verify.log`、`macos-zip-r6-verify.log`、`reports/package/README.md`、`build/dist/SHA256SUMS.r6`。
-- 阻塞 / 边界：x86_64 双架构、Developer ID/公证、正式发布流水线与升级/回滚缺失；r6 双机端到端与完整真实验收缺失；当前仅是本地可测试的 arm64 未提交候选，不是正式发布包，未推送/未发布。
+- 阻塞 / 边界：x86_64 双架构、Developer ID/公证、正式发布流水线与升级/回滚缺失；r6 双机端到端与完整真实验收缺失；当前 r6 已提交推送并创建私有预发布 Release `agent-monitor-r6`（本地 ad-hoc arm64 DMG/ZIP），但不是正式签名/公证发布包，未公开发布。
 
 ### MAC1
 
 - 状态：`UNVERIFIED / BLOCKED`（M1 未通过）
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`）。
 - 环境：macOS 27.3 arm64，已有本机 r6 arm64 App；用户远端只读报告提供 r5 自动授权链路 PASS 与任务缺口；无两端 r6 隔离双机、四宿主、旧端、标签计量、正式签名安装与深色/壁纸/多屏 Liquid Glass/辅助功能环境。
 - 命令：已执行 r6 定向 Rust 测试（FFI 22 + lib agent 21）、collector 9 项、16 组 Swift 入口/运行态测试、本机真实 Codex JSONL 采样、面板 UI harness、`run_golden.sh`、r6 arm64 App 构建安装与 DMG/ZIP 核验；r5 远端现场与 r4 历史真实点击验收保留；仍无 M1 完整真机/双机真实任务收口证据。
 - 预期：同一候选收齐四来源真实运行、S01–S05、双机演示、完整原生 Liquid Glass/辅助功能、两种策略与真实成本计量、原 UI/连接/远控/剪贴板回归、安装与更新证据。
@@ -440,7 +440,7 @@
 ### ACT
 
 - 状态：`NOT_STARTED`（M2 后续管理，非 M1 阻塞）
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树（无 ACT 实现）。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`；本项无 ACT 实现）。
 - 环境：macOS 27.3 arm64；无 `action_lab` 受控动作环境与隔离宿主。
 - 命令：未执行（M2 后续项）。
 - 预期：未来若启用，审批/答复/新指令须绑定原请求、设备、宿主代次、会话版本、范围、期限、幂等键，默认关闭，失败/过期/越权拒绝且不重放。
@@ -451,7 +451,7 @@
 ### ACTHOST
 
 - 状态：`NOT_STARTED`（M2 后续，非 M1 阻塞）
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树（无实现）。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`；本项无实现）。
 - 环境：macOS 27.3 arm64；无原生响应链验证环境与 `action_lab`。
 - 命令：未执行。
 - 预期：仅证实 Codex 有效请求、Claude 同步回调、Orca chat 支持范围后才实现无害动作；Antigravity 未验证不开放写入。
@@ -462,7 +462,7 @@
 ### ACTUI
 
 - 状态：`NOT_STARTED`（M2 后续，非 M1 阻塞）
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树（无实现）。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`；本项无实现）。
 - 环境：macOS 27.3 arm64；已有本机 arm64 App；无动作宿主、受控动作实验室与真实动作测试环境。
 - 命令：未执行。
 - 预期：未来在独立 `AgentMonitorPanel` 详情内按需显示范围、单次确认、发送结果、回执与重新核对，区分送达/执行、审批/答复、steer/queue，默认不显示不支持动作。
@@ -473,7 +473,7 @@
 ### ACTQA
 
 - 状态：`NOT_STARTED`（M2 后续，非 M1 阻塞）
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树（未验收）。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`；本项未验收）。
 - 环境：macOS 27.3 arm64；缺 `mac_pair`、`action_lab` 与隔离真实会话。
 - 命令：ACT01–ACT04 与并发/超时/断网/锁屏回归未执行。
 - 预期：在已授权隔离会话逐宿主核验正常/失败回调、并发、超时、断网、锁屏及原远控/剪贴板回归；至少一个真实可核实闭环才开放该宿主动作。
@@ -484,7 +484,7 @@
 ### WINSOURCE
 
 - 状态：`NOT_STARTED`（M3 后续，非 M1，环境阻塞）
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树（无 Windows/WSL 实现）。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`；本项无 Windows/WSL 实现）。
 - 环境：当前 macOS 27.3 arm64；无 Windows 11、.NET 8、MSVC、WSL 测试机。
 - 命令：未执行（无构建/运行环境）。
 - 预期：只用读取接口适配 Windows 原生与 WSL 四来源，区分执行设备/图形宿主/用户/发行版/运行环境，不唤醒休眠发行版，不改 Windows 主机采集。
@@ -495,7 +495,7 @@
 ### WINUI
 
 - 状态：`NOT_STARTED`（M3 后续，非 M1）
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树（无 Windows UI 实现）。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`；本项无 Windows UI 实现）。
 - 环境：当前 macOS 27.3 arm64；无 Windows 构建链/.NET 8/WinUI 运行环境。
 - 命令：未执行。
 - 预期：沿用原 C# 客户端/侧栏/托盘/主题/语言，在原窗口增 Agent 页与受控入口，不改托盘点击、远控、剪贴板、设置与窗口行为。
@@ -506,7 +506,7 @@
 ### WINQA
 
 - 状态：`NOT_STARTED`（M3 后续，非 M1）
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树（未验收）。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`；本项未验收）。
 - 环境：当前 macOS 27.3 arm64；无 Windows/WSL 对端、Win 构建与旧端。
 - 命令：WIN01–WIN03 与 Windows 托盘/远控/剪贴板回归未执行。
 - 预期：记录 Windows 构建/版本并核对来源/互操作/旧端兼容，原 Windows 功能无回归；未验证能力保持关闭。
@@ -517,18 +517,18 @@
 ### DIST
 
 - 状态：`NOT_STARTED`（可选/非 M1）
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树（无独立分发包）。
-- 环境：macOS 27.3 arm64；无签名/公证、发布渠道/凭据，且本次边界明确不发布、不推送。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`；本项未建立独立分发渠道）。
+- 环境：macOS 27.3 arm64；无签名/公证、发布渠道/凭据，且本次边界不建立独立分发；r6 仅创建私有预发布 Release。
 - 命令：未执行独立分发包/更新清单流程。
 - 预期：若未来决定独立分发，须建立分支签名、更新清单与回滚，沿用原更新体验且不泄露凭据/不恢复已撤销监控。
-- 实际：本次不建立独立分发；未修改应用身份、更新地址或发布渠道，无安装包/发布证据。
+- 实际：本次不建立独立分发；未修改应用身份、更新地址或发布渠道；仅创建私有预发布 Release `agent-monitor-r6` 上传 r6 DMG/ZIP，无独立更新清单或正式发布证据。
 - 日志 / 报告：`reports/environment.md`、`docs/ai/scenarios/later-actions-windows-release.md`；无 `reports/release/`。
-- 阻塞 / 边界：非 M1、未开始；不发布、不推送，`PKG` 尚未完成。
+- 阻塞 / 边界：非 M1、未开始；不建立独立分发，r6 仅完成私有预发布 Release，正式签名/公证 `PKG` 尚未完成。
 
 ### POWER
 
 - 状态：`NOT_STARTED`（可选/非 M1）
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树（无电源管理实现）。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`；本项无电源管理实现）。
 - 环境：macOS 27.3 arm64；无 `mac_pair` 与可控电源/空闲测试环境。
 - 命令：未执行。
 - 预期：若实现，可选按用户开关与可信 Agent 活动防止空闲休眠，独立原远控防休眠；停止/等待/失联/无进展/异常/超时释放。
@@ -539,7 +539,7 @@
 ### PHONE
 
 - 状态：`NOT_STARTED`（可选/非 M1）
-- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；候选标识 `feat/agent-monitor-v0.6` + 未提交工作树（无手机提醒实现）。
+- 基线 / 候选：基线 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（`feat/agent-monitor-v0.6`，已提交并推送至私有仓库，创建私有预发布 Release `agent-monitor-r6`；本项无手机提醒实现）。
 - 环境：macOS 27.3 arm64；无手机端/通知服务测试环境。
 - 命令：未执行。
 - 预期：若实现，默认关闭的手机单向脱敏提醒，只发白名单摘要，不含正文或操作入口；本地模拟验证白名单/重试/去重/失败隔离，手机不能审批或控制。
@@ -554,15 +554,15 @@
 - `mac_build`：使用 CLT MacOSX26.5 SDK 已能构建并运行 arm64 App；仍缺 `x86_64-apple-darwin` 做双架构，缺完整 Xcode 做正式归档流水线。
 - `mac_pair / wan / old_client`：用户远端只读报告确认 r5 自动授权链路 PASS（首连约 0.524s、断线重连约 0.059s，未人工批准），但 r5 任务投影 `tasks=0` 等且出现一次未定位 `EXC_BREAKPOINT`；另有旧 r4 Host 人工批准观察。仍缺两端 r6 隔离双机（远端安装 r6 后复测自动授权 + 真实任务进入本地面板）、未修改官方 v0.12.5 旧端、可切换网络与带标签中继探针；r6 双机端到端/E2E/COST/旧端互操作/完整真实远控与剪贴板回归保持 `UNVERIFIED`。
 - `codex / orca / claude / agy`：r6 已实现只读 Codex JSONL collector 并在本机真实会话只读采样通过，Snapshot/Delta FFI 与 Swift 投影/通知/revoked 逻辑闭环已接通；但受控真实四来源、Orca/Claude/Antigravity 生产采集器与 Codex app-server 只读协议仍未接入或验证。
-- `mac_sign`：未查询 Keychain、未授权 Developer ID/公证、未发布/未推送；仅完成本机 ad-hoc 签名 App 构建/安装/打包；仓库 `https://github.com/gjxsc/OpenUU` 已确认为私有，待提交推送分支与私有 Release。
+- `mac_sign`：未查询 Keychain、未授权 Developer ID/公证、未正式签名/公开发布；仅完成本机 ad-hoc 签名 App 构建/安装/打包；r6 功能提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09` 已推送至私有仓库 `https://github.com/gjxsc/OpenUU` 并创建私有预发布 Release `agent-monitor-r6`。
 - Windows/WSL：缺 .NET 8、Windows 构建链、WSL 与测试机；WIN/ACT/WIN/REL 相关后续项未开始。
 - 当前生产接线与残余缺口：Swift 侧已接真实 Host/Observer FFI 状态、授权、待审批、批准/拒绝/撤销、Coding 模式订阅/自动授权门禁/revoked 状态、只读 Codex JSONL collector、Snapshot/Delta 严格编解码与投影/通知注入；但 `r6` 的双机端到端未实测；JSONL 无稳定 waiting/failed 来源（不伪造）；Orca/Claude/Antigravity 无生产采集器；`agent-hook` 无独立 listener/安装入口；审批持久化/install 后入队失败原子性仍是残余风险；r5 远端 `EXC_BREAKPOINT` 根因未查清。`SLICE` 模拟与本机采样不能替代真实双机任务端到端。
 
 ### 3.2 下一步（按优先级）
 
-1. 在远端 Mac 安装最新 `build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r6.dmg`（SHA-256 `df8c26c0c9adc62021f4f2cd22f9b9f50778601bfed3f657ea225d9949e474c1`）并重启 OpenUU，随后从本机 r6 连接该设备、打开监控、点击设备卡“Coding 模式”，复测两端均为 r6 时 Host 自动批准（无需人工点击）且原远控保持在线；同时运行真实 Codex 会话，确认远端 r6 collector 经 Snapshot/Delta 上行并在本机面板出现真实任务（`running/completed/cancelled`，不伪造 waiting/failed）。预期记录双端版本/时间线/截图/脱敏日志；r6 双机端到端此前未实测。
+1. 在远端 Mac 从私有预发布 Release `agent-monitor-r6`（`https://github.com/gjxsc/OpenUU/releases/tag/agent-monitor-r6`）下载或使用本机 `build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r6.dmg`（SHA-256 `df8c26c0c9adc62021f4f2cd22f9b9f50778601bfed3f657ea225d9949e474c1`）安装并重启 OpenUU，随后从本机 r6 连接该设备、打开监控、点击设备卡“Coding 模式”，复测两端均为 r6 时 Host 自动批准（无需人工点击）且原远控保持在线；同时运行真实 Codex 会话，确认远端 r6 collector 经 Snapshot/Delta 上行并在本机面板出现真实任务（`running/completed/cancelled`，不伪造 waiting/failed）。预期记录双端版本/时间线/截图/脱敏日志；r6 双机端到端此前未实测。
 2. 继续排查 r5 远端 `bug_type=309 / EXC_BREAKPOINT / SIGTRAP` 诊断的根因（需脱敏堆栈顶部/复现记录），不将其视为已解决；同时在真实双机复测撤销、过期、断线重连与状态对账，以及审批持久化/install 后入队失败原子性的残余风险。
 3. 补齐其余生产数据来源：Orca/Claude Code/Antigravity 受控只读采集器、`agent-hook` listener/安装入口（可选）、Codex app-server 只读 `thread/status/changed`、`turn/started`、`turn/completed` 以补足 waitingOnApproval/waitingOnUserInput/failed；保持隐私白名单与不伪造策略；用合成回放做完整 FFI→App 自动化回归。
 4. 具备 `x86_64-apple-darwin` 与签名资源后做 universal 双架构和正式 Developer ID/公证发布包；完成隔离账户升级/回滚与原更新机制验证；保持 `DIRECTONLY` 产品级 `BLOCKED`，不开放假开关、不声称零中继业务。
 5. 在授权隔离环境补采真实四来源、两端 r6 双机/旧端/切网、真实原远控与剪贴板/文件回归、中继计量、深色/高细节壁纸与多屏 Liquid Glass 视觉、降低透明度/增强对比度/VoiceOver/键盘/系统通知/状态图标右键菜单/辅助功能证据；当前不得把真实任务 UI 或 `MAC1` 声明为通过。
-6. 持续同步 `progress.md`、`reports/M1.md`、`reports/package/README.md`、`reports/compatibility/README.md` 与原始日志；待父流程完成 `feat/agent-monitor-v0.6` 提交、推送至私有 `https://github.com/gjxsc/OpenUU` 与私有 Release 后更新交付状态；任何缺资源或未完成项继续标 `UNVERIFIED`/`BLOCKED`。
+6. 持续同步 `progress.md`、`reports/M1.md`、`reports/package/README.md`、`reports/compatibility/README.md` 与原始日志；r6 功能提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09` 已推送至私有 `https://github.com/gjxsc/OpenUU` 并创建私有预发布 Release `agent-monitor-r6`；本次六份文档同步改动将在后续收口提交中推送；任何缺资源或未完成项继续标 `UNVERIFIED`/`BLOCKED`。

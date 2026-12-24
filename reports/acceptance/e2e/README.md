@@ -2,7 +2,7 @@
 
 - 任务：`E2EQA`（依赖 `STATUSQA`、`COMPATQA`、`ALL`、`CHANNEL`、`DIRECTONLY`、`SYNC`、`ENV`；覆盖 E2E01–E2E05、COST01–COST05）
 - 固定基线：OpenUU `v0.12.5`，提交 `7826422d14865a272b969886cd465189e5b8aa1e`
-- 候选标识：`feat/agent-monitor-v0.6` 未提交工作树（无二开提交、未推送；用户确认私有仓库 `https://github.com/gjxsc/OpenUU`）；最新 **r6** 本地 ad-hoc arm64 App 与 DMG/ZIP 已构建、安装（0.12.5 / build 1206），无正式签名分发候选包
+- 候选提交：r6 功能提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（分支 `feat/agent-monitor-v0.6`，已推送至私有仓库 `https://github.com/gjxsc/OpenUU`），并已创建私有预发布 Release `agent-monitor-r6`（`https://github.com/gjxsc/OpenUU/releases/tag/agent-monitor-r6`，含 r6 DMG、ZIP、`SHA256SUMS.r6`）；最新 **r6** 本地 ad-hoc arm64 App 与 DMG/ZIP 已构建、安装（0.12.5 / build 1206），无正式签名分发候选包；本次六份文档同步改动将在后续收口提交中推送
 - 环境：macOS 27.3 (26C62) arm64，Rust 1.96.0；r6 arm64 App 已通过 CLT SDK 26.5 干净全量构建并安装（`Build complete! (75.22秒)`；`build/OpenUU.app` 与 `/Applications/OpenUU.app` 二进制 SHA-256 均为 `1bd681aef847532017a7b425cb8ed8346cefe58c35dafca9016de6c75bbc0719`；r6 DMG 19M SHA-256 `df8c26c0c9adc62021f4f2cd22f9b9f50778601bfed3f657ea225d9949e474c1`，ZIP 17M SHA-256 `b4a5ee9c2b38faf87e9ed9a75ce92505c43f671d0f1ff1a21f1f6faedeaccf0b`）。用户远端只读报告提供 r5 自动授权链路 PASS（首连约 0.524s、重连约 0.059s）与任务投影缺口（`tasks=0` 等，且 `10:43:25` 出现未定位 `EXC_BREAKPOINT`）；旧 r4 Host 人工批准现场为历史。仍缺两端 r6 隔离双机、受控 WAN/切网、真实中继计量、完整 Xcode/universal、受控四来源与原远控/剪贴板/文件回归环境
 - 验收结论：**E2E01–E2E05 与 COST01–COST05 全部 `UNVERIFIED` / `BLOCKED`；尚无完整真实双机 E2E、真实中继计量或原功能回归通过记录。** r5 远端自动授权现场不包含真实任务投影（`tasks=0`）或完整双机 E2E；r6 已实现只读 Codex JSONL collector、Snapshot/Delta FFI 与 Swift 投影/通知/revoked 本地闭环（本机只读采样 23 tasks、healthy，独立测试通过），但 r6 双机端到端未实测，不能作为 E2E01–E2E05 任何完整场景通过。
 - 脱敏声明：全部离线夹具和日志为合成/脱敏数据；未读取真实宿主会话、剪贴板、凭据、私钥或用户内容。

@@ -2,7 +2,7 @@
 
 - 任务：`STATUSQA`（`depends_on`: `ALL`, `SYNC`, `BUILD`, `ENV`）
 - 固定基线：OpenUU `v0.12.5`，提交 `7826422d14865a272b969886cd465189e5b8aa1e`
-- 候选标识：`feat/agent-monitor-v0.6` 未提交工作树（基于固定基线，无二开提交；用户确认私有仓库 `https://github.com/gjxsc/OpenUU`）；最新 **r6** 本地 ad-hoc arm64 App 已构建、安装并打包为 DMG/ZIP（0.12.5 / build 1206），无正式签名分发候选包
+- 候选提交：r6 功能提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09`（分支 `feat/agent-monitor-v0.6`，已推送至私有仓库 `https://github.com/gjxsc/OpenUU`），并已创建私有预发布 Release `agent-monitor-r6`（`https://github.com/gjxsc/OpenUU/releases/tag/agent-monitor-r6`，含 r6 DMG、ZIP、`SHA256SUMS.r6`）；最新 **r6** 本地 ad-hoc arm64 App 已构建、安装并打包为 DMG/ZIP（0.12.5 / build 1206），无正式签名分发候选包；本次六份文档同步改动将在后续收口提交中推送
 - 环境：macOS 27.3（26C62）arm64，`rustc/cargo 1.96.0`，Node 22.22.3，Apple Swift 6.4.4；以 CLT SDK 26.5 覆盖完成 arm64 App 构建；用户远端只读报告提供 r5 自动授权链路现场与任务投影缺口（§2），旧 r4 Host 人工批准现场为历史；仍缺隔离双机/两端 r6、完整 Xcode 归档/universal、正式签名与真实宿主环境
 - 验收结论：**真实宿主/真实任务端到端/r6 双机场景 `UNVERIFIED` / `BLOCKED`**；离线回放、逻辑测试、r6 定向 FFI/回环测试（22 项）、Swift 16 组逻辑断言、collector 9 项与 r6 本机真实 Codex JSONL 只读采样、r6 本地 arm64 App 构建/安装/打包、r4 固定 620×680/去蓝色焦点框 UI 证据与 r6 UI harness 复跑 **PASS**；r5 远端只读报告确认自动授权链路 PASS（首连约 0.524s、重连约 0.059s）但任务投影缺口（`tasks=0` 等）与未定位 `EXC_BREAKPOINT`；r6 已实现只读 Codex JSONL → Snapshot/Delta FFI → Swift 投影/通知/revoked 逻辑闭环，但 r6 双机端到端与真实任务面板未实测。
 - 当前去重/定向测试事实：r6 定向 `agent_channel_ffi` **22 passed / 0 failed**（r5 20 + Snapshot/Delta 严格编解码 2 项）、`openuu-core --lib agent` **21 passed / 0 failed**；独立 Swift 入口/运行时测试 **16 组**全部通过（r5 13 + 3 组 r6 投影/授权/通知/revoked）；`AgentMonitorCodexCollectorTests` **9 passed / 0 failed**；本机真实 Codex JSONL 只读采样 `1.863s`、23 tasks（22 completed / 1 running）、`source_healthy=true`、JSON 12813 bytes；面板 UI harness 通过；`run_golden.sh` 退出码 0；r6 arm64 App `Build complete! (75.22秒)`（binary `1bd681ae…`、DMG `df8c26c0…`、ZIP `b4a5ee9c…`）。r4 历史全量 Rust 去重 `345 passed / 4 ignored`（lib 199 + FFI 16 + golden 7 + 新包 123）保留为历史全量基线，r6 未重跑其他新包，不混算为新全量总数。
@@ -25,7 +25,7 @@
 
 ## 2. 已执行离线/现场命令与实际结果
 
-基线提交均为 `7826422d14865a272b969886cd465189e5b8aa1e`；候选为未提交工作树。
+固定基线提交为 `7826422d14865a272b969886cd465189e5b8aa1e`；r6 候选提交为 `38083fcc0fea0c617a0dca98e6cea8773305fa09`，已推送至私有仓库并创建私有预发布 Release `agent-monitor-r6`。
 
 | 任务组 | 命令/方式 | 预期 | 实际 | 日志 |
 | --- | --- | --- | --- | --- |
