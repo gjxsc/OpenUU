@@ -1,0 +1,47 @@
+== release ==
+{
+  "tagName": "agent-monitor-r9",
+  "name": "OpenUU Agent Monitor r9 — Project/session names and remote shortcuts / 项目与会话名称和远控快捷按钮",
+  "url": "https://github.com/gjxsc/OpenUU/releases/tag/agent-monitor-r9",
+  "isPrerelease": true,
+  "isDraft": false,
+  "targetCommitish": "879775bede96c26103daa9aef39316a5b98326e2",
+  "publishedAt": "2026-12-24T09:43:03Z",
+  "assets": [
+    {
+      "name": "OpenUU-AgentMonitor-LiquidGlass-arm64-r9.dmg",
+      "size": 20851603,
+      "state": "uploaded",
+      "digest": "sha256:6d07f792db41f61fc3c96551d580ec9cc3944b01ab54760fede00cd5a2ac37a4",
+      "url": "https://github.com/gjxsc/OpenUU/releases/download/agent-monitor-r9/OpenUU-AgentMonitor-LiquidGlass-arm64-r9.dmg"
+    },
+    {
+      "name": "OpenUU-AgentMonitor-LiquidGlass-arm64-r9.zip",
+      "size": 18148463,
+      "state": "uploaded",
+      "digest": "sha256:2d9c66776f7e27495dcf5f16513941fb7552d371ee4dd25094832f681c8eb6c3",
+      "url": "https://github.com/gjxsc/OpenUU/releases/download/agent-monitor-r9/OpenUU-AgentMonitor-LiquidGlass-arm64-r9.zip"
+    },
+    {
+      "name": "SHA256SUMS.r9",
+      "size": 222,
+      "state": "uploaded",
+      "digest": "sha256:49f4d81a0757ab9f7d5318860e7930951da207468a0ef3eb9b8a94ac07320d66",
+      "url": "https://github.com/gjxsc/OpenUU/releases/download/agent-monitor-r9/SHA256SUMS.r9"
+    }
+  ]
+}
+== tag ref ==
+{
+  "ref": "refs/tags/agent-monitor-r9",
+  "object": {
+    "sha": "879775bede96c26103daa9aef39316a5b98326e2",
+    "type": "commit",
+    "url": "https://api.github.com/repos/gjxsc/OpenUU/git/commits/879775bede96c26103daa9aef39316a5b98326e2"
+  }
+}
+== branch head ==
+{
+  "name": "feat/agent-monitor-v0.6",
+  "commit": "879775bede96c26103daa9aef39316a5b98326e2"
+}
