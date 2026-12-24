@@ -445,6 +445,15 @@ enum AgentMonitorProjectionWireMapper {
         case "orca": return .orca
         case "claude": return .claudeCode
         case "antigravity": return .antigravity
+        case "zcode": return .zcode
+        case "minimax_code": return .minimaxCode
+        case "kimi_code": return .kimiCode
+        case "cursor": return .cursor
+        case "deepseek_harness": return .deepseekHarness
+        case "workbuddy": return .workbuddy
+        case "codebuddy": return .codebuddy
+        case "trae": return .trae
+        case "t3_code": return .t3Code
         default: return nil
         }
     }

@@ -325,6 +325,15 @@ struct AgentMonitorEntryTests {
         let reloadedDisabled = AgentMonitorEntryPreferences.load(from: defaults)
         require(!reloadedDisabled.monitoringEnabled && reloadedDisabled.leftClickOpensMenu,
                 "explicit disable must persist and restore upstream menu behavior")
+        require(!initial.allowToolDisplayTitles, "tool display titles must be unauthorized by default")
+        require(!initial.hideSessionTitles, "session title hide switch must default off")
+        let titled = reloadedDisabled
+            .settingAllowToolDisplayTitles(true)
+            .settingHideSessionTitles(true)
+        require(titled.allowToolDisplayTitles && titled.hideSessionTitles)
+        titled.save(to: defaults)
+        let reloadedTitled = AgentMonitorEntryPreferences.load(from: defaults)
+        require(reloadedTitled == titled, "title authorization and hide switch must persist")
     }
 
     // MARK: - Menu Bar Routing & Badge Policy
@@ -687,21 +696,23 @@ struct AgentMonitorEntryTests {
         )
 
         let coverage = model.sourceCoverage
-        require(coverage.map(\.source) == [.codex, .orca, .claudeCode, .antigravity])
-        require(coverage.map(\.status) == [.ok, .ok, .degraded, .offline])
+        require(coverage.map(\.source) == AgentMonitorSource.allCases)
+        require(coverage.prefix(4).map(\.status) == [.ok, .ok, .degraded, .offline])
+        require(coverage.dropFirst(4).allSatisfy { $0.status == .unknown })
         require(model.sourceCoverageSummary.availableCount == 3)
         require(model.sourceCoverageSummary.offlineCount == 1)
-        require(model.sourceCoverageSummary.summaryText == "3 / 4 来源可用")
+        require(model.sourceCoverageSummary.summaryText == "3 / 13 来源可用")
         require(model.sourceHealth(for: .claudeCode).coverage.contains("仅阶段"))
         require(model.sourceHealth(for: .antigravity).status == .offline)
 
         var partial = base
         partial.sources = [base.sources[0]]
         let partialModel = AgentMonitorPanelModel(snapshot: partial, now: now)
-        require(partialModel.sourceCoverage.count == 4)
-        require(partialModel.sourceCoverage.map(\.source) == [.codex, .orca, .claudeCode, .antigravity])
-        require(partialModel.sourceCoverage.map(\.status) == [.ok, .unknown, .unknown, .unknown])
-        require(partialModel.sourceCoverageSummary.unknownCount == 3)
+        require(partialModel.sourceCoverage.count == 13)
+        require(partialModel.sourceCoverage.map(\.source) == AgentMonitorSource.allCases)
+        require(partialModel.sourceCoverage.first?.status == .ok)
+        require(partialModel.sourceCoverage.dropFirst().allSatisfy { $0.status == .unknown })
+        require(partialModel.sourceCoverageSummary.unknownCount == 12)
         require(partialModel.sourceCoverageSummary.availableCount == 1)
         for missing in partialModel.sourceCoverage.dropFirst() {
             require(!missing.coverage.isEmpty && missing.confidence == .unknown)
@@ -1497,7 +1508,7 @@ struct AgentMonitorEntryTests {
         require(empty.tasks.isEmpty)
         require(empty.authorizations.isEmpty)
         require(empty.notifications.isEmpty)
-        require(empty.sources.count == 4)
+        require(empty.sources.count == 13)
         require(empty.sources.allSatisfy { $0.status == .unknown })
         require(empty.connection.syncStatus == .offline)
         require(empty.connection.heartbeatAckAt == nil)
@@ -1508,9 +1519,9 @@ struct AgentMonitorEntryTests {
         let model = AgentMonitorPanelModel(snapshot: empty, now: now)
         require(model.actionableCount == 0)
         require(model.unreadCount == 0)
-        require(model.sourceCoverage.count == 4)
+        require(model.sourceCoverage.count == 13)
         require(model.sourceCoverage.allSatisfy { $0.status == .unknown })
-        require(model.sourceCoverageSummary.unknownCount == 4)
+        require(model.sourceCoverageSummary.unknownCount == 13)
         require(model.sourceCoverageSummary.availableCount == 0)
         require(model.effectiveSyncStatus == .offline)
         require(model.effectiveUnavailableReason == "尚未连接 Agent 监控")
@@ -1689,7 +1700,7 @@ struct AgentMonitorEntryTests {
         require(!model.connection.isAgentRelayByteCountMeasured)
         require(model.connection.agentRelayBytes == 0)
         require(model.snapshot.tasks.isEmpty)
-        require(model.sourceCoverage.count == 4)
+        require(model.sourceCoverage.count == 13)
         require(model.sourceCoverage.allSatisfy { $0.status == .unknown })
         require(model.pendingHostSubscription?.subjectDeviceID == "observer-device-12345678")
         require(model.pendingHostSubscription?.sourceSummary == "Codex、Orca、Claude Code、Antigravity")
@@ -4085,6 +4096,193 @@ struct AgentMonitorEntryTests {
         require(controllerSource?.contains("case remoteWindowOpened") == true)
     }
 
+    // MARK: - r11 Multi-Source Wire & CLI Active Sessions
+
+    static func testThirteenSourceWireAndCLIActiveSessions() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let expectedRawValues = [
+            "codex", "orca", "claude", "antigravity", "zcode",
+            "minimax_code", "kimi_code", "cursor", "deepseek_harness",
+            "workbuddy", "codebuddy", "trae", "t3_code",
+        ]
+        require(
+            AgentMonitorSource.allCases.map(\.rawValue) == expectedRawValues,
+            "13 sources must keep the fixed FFI mask order"
+        )
+        let cliOnly: Set<AgentMonitorSource> = [.kimiCode, .deepseekHarness, .codebuddy, .t3Code]
+        require(
+            AgentMonitorSource.allCases.filter(\.isCLIOnly) == Array(cliOnly).sorted {
+                expectedRawValues.firstIndex(of: $0.rawValue)!
+                    < expectedRawValues.firstIndex(of: $1.rawValue)!
+            },
+            "only CLI-first sources use active-session launch inference"
+        )
+
+        let authorization = AgentMonitorAuthorization(
+            id: "grant-r11",
+            deviceAlias: "观察端",
+            hostAlias: "主机 r11aaaa",
+            direction: .hostToObserver,
+            purpose: .statusProjection,
+            revision: 1,
+            issuedAt: now.addingTimeInterval(-10),
+            expiresAt: now.addingTimeInterval(3_600),
+            scopes: ["status.read", "metadata.read"] + expectedRawValues,
+            isMuted: false,
+            revokedAt: nil,
+            revokedReason: nil,
+            runtimeRole: .observer
+        )
+        let context = AgentMonitorProjectionMappingContext(
+            preferredAuthorizationID: authorization.id,
+            preferredAuthorizationRevision: authorization.revision,
+            authorizations: [authorization],
+            connection: AgentMonitorSnapshot.waitingForRuntime(now: now).connection,
+            notifications: [],
+            now: now,
+            allowsSafeMetadata: true
+        )
+        let observedMs = UInt64(now.addingTimeInterval(-30).timeIntervalSince1970 * 1_000)
+        func sourcePayload(_ source: AgentMonitorSource) -> [String: Any] {
+            [
+                "source": source.rawValue,
+                "status": "ok",
+                "host_version": "\(source.displayName) test",
+                "coverage": "SQLite metadata (read-only - test)",
+                "confidence": "reported",
+                "observed_at_ms": Int(observedMs),
+            ]
+        }
+        func recordPayload(
+            _ source: AgentMonitorSource,
+            id: String,
+            phase: String,
+            projectLabel: String?,
+            taskLabel: String?
+        ) -> [String: Any] {
+            var value: [String: Any] = [
+                "task_id": "task:\(id)",
+                "canonical_session_id": "session:\(id)",
+                "turn_id": "turn:\(id)",
+                "source": source.rawValue,
+                "host_alias": "主机 r11aaaa",
+                "project_alias": "\(source.displayName) 项目 #\(id.prefix(8))",
+                "session_alias": "会话 #\(id.prefix(8))",
+                "phase": phase,
+                "wait_reason": "unspecified",
+                "confidence": "reported",
+                "coverage": "SQLite metadata (read-only - test)",
+                "observed_at_ms": Int(observedMs),
+                "updated_at_ms": Int(observedMs),
+                "last_progress_at_ms": Int(observedMs),
+                "actionable": false,
+                "stale": false,
+            ]
+            if let projectLabel { value["project_label"] = projectLabel }
+            if let taskLabel { value["task_label"] = taskLabel }
+            return value
+        }
+        let snapshotJSON: [String: Any] = [
+            "frame_tag": 15,
+            "snapshot": [
+                "stream_id": "agent-monitor-r11-test",
+                "watermark": 1,
+                "earliest_replayable": 0,
+                "generated_at_ms": Int(observedMs),
+                "sources": AgentMonitorSource.allCases.map(sourcePayload),
+                "records": [
+                    recordPayload(
+                        .kimiCode,
+                        id: "aaaa1111",
+                        phase: "running",
+                        projectLabel: "kimi-proj",
+                        taskLabel: "显式名称"
+                    ),
+                    recordPayload(
+                        .workbuddy,
+                        id: "bbbb2222",
+                        phase: "running",
+                        projectLabel: "workbuddy-proj",
+                        taskLabel: nil
+                    ),
+                ],
+            ],
+        ]
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: snapshotJSON),
+              let json = String(data: jsonData, encoding: .utf8),
+              case .snapshot(let payload)? = AgentMonitorProjectionWireCodec.decode(json),
+              let mapped = AgentMonitorProjectionWireMapper.mapSnapshot(payload, context: context) else {
+            fatalError("13-source snapshot must decode and map")
+        }
+        require(mapped.sources.map(\.source) == AgentMonitorSource.allCases)
+        require(mapped.tasks.count == 2)
+        require(mapped.tasks.allSatisfy { $0.projectLabel != nil })
+
+        let model = AgentMonitorPanelModel(snapshot: mapped, now: now)
+        let hostKey = mapped.tasks[0].hostAlias
+        require(model.recentActiveSessionSources(hostKey: hostKey, now: now).contains(.kimiCode))
+        require(!model.recentActiveSessionSources(hostKey: hostKey, now: now).contains(.workbuddy))
+        require(model.startedSourceList(hostKey: hostKey).contains(.kimiCode),
+                "recent CLI session must mark the agent as started")
+        require(!model.startedSourceList(hostKey: hostKey).contains(.workbuddy),
+                "GUI source must not be started without the running-app list")
+
+        let workBuddy = AgentMonitorRunningApp(
+            bundleID: "com.tencent.workbuddy.mac",
+            name: "WorkBuddy"
+        )
+        let orcaInstalledOnly = AgentMonitorRunningApp(
+            bundleID: "com.stablyai.orca",
+            name: "Orca",
+            isInstalledOnly: true
+        )
+        model.updateRunningApps(hostKey: hostKey, apps: [workBuddy, orcaInstalledOnly])
+        require(model.startedSourceList(hostKey: hostKey).contains(.workbuddy))
+        require(!model.startedSourceList(hostKey: hostKey).contains(.orca),
+                "is_installed_only apps must not count as started")
+        require(model.hostSummaries(filtered: false).first(where: { $0.hostKey == hostKey })?
+            .agents.map(\.source).contains(.kimiCode) == true,
+            "CLI active session must appear in the source hierarchy")
+
+        let staleKimi = makeTask(
+            base: mapped.tasks[0],
+            id: mapped.tasks[0].id,
+            source: .kimiCode,
+            lastProgressAt: now.addingTimeInterval(-16 * 60)
+        )
+        let staleSnapshot = AgentMonitorSnapshot(
+            streamID: mapped.streamID,
+            watermark: mapped.watermark,
+            earliestReplayable: mapped.earliestReplayable,
+            generatedAt: mapped.generatedAt,
+            sources: mapped.sources,
+            tasks: [staleKimi],
+            authorizations: mapped.authorizations,
+            connection: mapped.connection,
+            notifications: mapped.notifications
+        )
+        let staleModel = AgentMonitorPanelModel(snapshot: staleSnapshot, now: now)
+        require(staleModel.recentActiveSessionSources(hostKey: hostKey, now: now).isEmpty,
+                "CLI sessions older than 15 minutes must not count as started")
+        require(!staleModel.startedSourceList(hostKey: hostKey).contains(.kimiCode))
+
+        let appClassifierCases: [(String, String, AgentMonitorSource)] = [
+            ("dev.zcode.app", "ZCode", .zcode),
+            ("com.minimax.agent.cn", "MiniMax Code", .minimaxCode),
+            ("com.todesktop.230313mzl4w4u92", "Cursor", .cursor),
+            ("com.tencent.workbuddy.mac", "WorkBuddy", .workbuddy),
+            ("com.trae.app", "TRAE", .trae),
+        ]
+        for (bundleID, name, source) in appClassifierCases {
+            require(
+                AgentMonitorRunningAppClassifier.source(
+                    for: AgentMonitorRunningApp(bundleID: bundleID, name: name)
+                ) == source,
+                "\(name) bundle must classify as \(source)"
+            )
+        }
+    }
+
     static func main() {
         run("entry preferences", testEntryPreferences)
         run("menu bar routing", testMenuBarRouting)
@@ -4117,6 +4315,10 @@ struct AgentMonitorEntryTests {
             testRemoteOpenActions
         )
         run("bundle freshness & projection copy", testBundleFreshnessAndProjectionCopy)
+        run(
+            "r11 13-source wire & CLI active sessions",
+            testThirteenSourceWireAndCLIActiveSessions
+        )
         do {
             try testSampleSanitizationAndReadOnlyActions()
             print("  ok  sample sanitization & read-only actions")

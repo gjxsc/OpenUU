@@ -195,8 +195,11 @@ int32_t openuu_agent_configure_host(
 
 /// Connect a separate Agent Monitor logical session using the existing OpenUU
 /// target resolution and path selection. This never replaces or occupies the
-/// original viewer `active_session`. `supported_sources_mask` bits:
-/// 1=Codex, 2=Orca, 4=Claude, 8=Antigravity.
+/// original viewer `active_session`. `supported_sources_mask` uses bits 0..12
+/// (bit0=Codex, bit1=Orca, bit2=Claude, bit3=Antigravity, bit4=ZCode,
+/// bit5=MiniMax Code, bit6=Kimi Code, bit7=Cursor, bit8=DeepSeek Harness,
+/// bit9=WorkBuddy, bit10=CodeBuddy, bit11=TRAE, bit12=T3 Code; valid mask
+/// bits 0x1FFF).
 /// `on_frame`/`user_ctx` belong to this Agent session only; `user_ctx` must
 /// remain valid until `openuu_runtime_destroy` returns. The same lifetime
 /// applies to `on_status` and its `user_ctx` for this Agent connection.
@@ -215,7 +218,10 @@ int32_t openuu_agent_connect_client(
 
 /// Answer the pending Agent Monitor Hello on this Host runtime with a
 /// HelloAck queued on the Session's single ordered Agent writer.
-/// `supported_sources_mask` bits: 1=Codex, 2=Orca, 4=Claude, 8=Antigravity.
+/// `supported_sources_mask` uses bits 0..12: 1=Codex, 2=Orca, 4=Claude,
+/// 8=Antigravity, 16=ZCode, 32=MiniMax Code, 64=Kimi Code, 128=Cursor,
+/// 256=DeepSeek Harness, 512=WorkBuddy, 1024=CodeBuddy, 2048=TRAE,
+/// 4096=T3 Code (valid mask bits 0x1FFF).
 /// `reason_code` is required when `accepted` is false (NULL/empty defaults to
 /// `user_denied`); it is ignored when accepting.
 /// On acceptance, persisted local revocation records are queued after the
@@ -519,8 +525,10 @@ int32_t openuu_agent_send_frame(
 /// `project_label` and `task_label` are optional safe display labels. When
 /// either is non-empty, the frame requires the negotiated R8 safe-metadata
 /// feature and an active status-projection grant containing `metadata.read`.
-/// Allowed source values: `codex`, `orca`, `claude`, `antigravity`. Allowed
-/// status values: `ok`, `degraded`, `offline`, `unsupported`, `unknown`.
+/// Allowed source values: `codex`, `orca`, `claude`, `antigravity`, `zcode`,
+/// `minimax_code`, `kimi_code`, `cursor`, `deepseek_harness`, `workbuddy`,
+/// `codebuddy`, `trae`, `t3_code`. Allowed status values: `ok`, `degraded`,
+/// `offline`, `unsupported`, `unknown`.
 /// Allowed confidence values: `confirmed`, `reported`, `inferred`, `unknown`.
 /// Allowed phase values: `loaded`, `running`, `waiting_approval`,
 /// `waiting_input`, `background`, `completed`, `failed`, `cancelled`,

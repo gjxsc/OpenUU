@@ -5,7 +5,7 @@ pub const MAX_ID_LEN: usize = 128;
 pub const MAX_LABEL_LEN: usize = 128;
 pub const MAX_VERSION_LEN: usize = 64;
 pub const MAX_DEDUPE_KEY_LEN: usize = 256;
-pub const MAX_SCOPES: usize = 16;
+pub const MAX_SCOPES: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -14,6 +14,15 @@ pub enum SourceKind {
     Orca,
     Claude,
     Antigravity,
+    Zcode,
+    MinimaxCode,
+    KimiCode,
+    Cursor,
+    DeepseekHarness,
+    Workbuddy,
+    Codebuddy,
+    Trae,
+    T3Code,
 }
 
 impl SourceKind {
@@ -23,6 +32,15 @@ impl SourceKind {
             Self::Orca => "orca",
             Self::Claude => "claude",
             Self::Antigravity => "antigravity",
+            Self::Zcode => "zcode",
+            Self::MinimaxCode => "minimax_code",
+            Self::KimiCode => "kimi_code",
+            Self::Cursor => "cursor",
+            Self::DeepseekHarness => "deepseek_harness",
+            Self::Workbuddy => "workbuddy",
+            Self::Codebuddy => "codebuddy",
+            Self::Trae => "trae",
+            Self::T3Code => "t3_code",
         }
     }
 
@@ -32,6 +50,15 @@ impl SourceKind {
             "orca" => Some(Self::Orca),
             "claude" | "claude_code" | "claude-code" => Some(Self::Claude),
             "antigravity" | "agy" => Some(Self::Antigravity),
+            "zcode" | "z-code" => Some(Self::Zcode),
+            "minimax_code" | "minimax-code" | "minimax" => Some(Self::MinimaxCode),
+            "kimi_code" | "kimi-code" | "kimi" => Some(Self::KimiCode),
+            "cursor" => Some(Self::Cursor),
+            "deepseek_harness" | "deepseek-harness" | "dsh" => Some(Self::DeepseekHarness),
+            "workbuddy" | "work-buddy" => Some(Self::Workbuddy),
+            "codebuddy" | "code-buddy" => Some(Self::Codebuddy),
+            "trae" => Some(Self::Trae),
+            "t3_code" | "t3-code" | "t3code" | "t3" => Some(Self::T3Code),
             _ => None,
         }
     }
@@ -525,5 +552,61 @@ mod tests {
         assert!(delta.validate().is_ok());
         delta.watermark = 1;
         assert_eq!(delta.validate(), Err(ValidationError::ReplayRange));
+    }
+
+    #[test]
+    fn source_kind_catalog_and_scope_budget_match_thirteen_sources() {
+        const SOURCES: [(SourceKind, &str); 13] = [
+            (SourceKind::Codex, "codex"),
+            (SourceKind::Orca, "orca"),
+            (SourceKind::Claude, "claude"),
+            (SourceKind::Antigravity, "antigravity"),
+            (SourceKind::Zcode, "zcode"),
+            (SourceKind::MinimaxCode, "minimax_code"),
+            (SourceKind::KimiCode, "kimi_code"),
+            (SourceKind::Cursor, "cursor"),
+            (SourceKind::DeepseekHarness, "deepseek_harness"),
+            (SourceKind::Workbuddy, "workbuddy"),
+            (SourceKind::Codebuddy, "codebuddy"),
+            (SourceKind::Trae, "trae"),
+            (SourceKind::T3Code, "t3_code"),
+        ];
+
+        assert_eq!(MAX_SCOPES, 32);
+        assert!(MAX_SCOPES >= SOURCES.len() + 2);
+
+        for (kind, wire) in SOURCES {
+            assert_eq!(kind.as_str(), wire);
+            assert_eq!(kind.scope(), wire);
+            assert_eq!(SourceKind::parse(wire), Some(kind));
+            let json = serde_json::to_value(kind).unwrap();
+            assert_eq!(json, serde_json::Value::String(wire.to_string()));
+            assert_eq!(serde_json::from_value::<SourceKind>(json).unwrap(), kind);
+        }
+
+        for (alias, expected) in [
+            ("claude_code", SourceKind::Claude),
+            ("claude-code", SourceKind::Claude),
+            ("agy", SourceKind::Antigravity),
+            ("z-code", SourceKind::Zcode),
+            ("minimax", SourceKind::MinimaxCode),
+            ("minimax-code", SourceKind::MinimaxCode),
+            ("kimi", SourceKind::KimiCode),
+            ("kimi-code", SourceKind::KimiCode),
+            ("deepseek-harness", SourceKind::DeepseekHarness),
+            ("dsh", SourceKind::DeepseekHarness),
+            ("work-buddy", SourceKind::Workbuddy),
+            ("code-buddy", SourceKind::Codebuddy),
+            ("t3", SourceKind::T3Code),
+            ("t3code", SourceKind::T3Code),
+            ("t3-code", SourceKind::T3Code),
+        ] {
+            assert_eq!(SourceKind::parse(alias), Some(expected), "alias {alias}");
+        }
+        assert_eq!(
+            SourceKind::parse("  MINIMAX  "),
+            Some(SourceKind::MinimaxCode)
+        );
+        assert_eq!(SourceKind::parse("unknown"), None);
     }
 }

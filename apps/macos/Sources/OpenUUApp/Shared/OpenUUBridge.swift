@@ -840,7 +840,7 @@ final class OpenUUBridge: @unchecked Sendable {
         pin: String,
         subscriptionID: String,
         hostGeneration: UInt32 = 1,
-        supportedSourcesMask: UInt32 = 0x0F,
+        supportedSourcesMask: UInt32 = 0x1FFF,
         onFrame: @escaping (String) -> Void,
         onStatus: ((String) -> Void)? = nil
     ) -> Int32 {
@@ -894,7 +894,7 @@ final class OpenUUBridge: @unchecked Sendable {
     @discardableResult
     func acceptAgentHello(
         accepted: Bool,
-        supportedSourcesMask: UInt32 = 0x0F,
+        supportedSourcesMask: UInt32 = 0x1FFF,
         reasonCode: String = ""
     ) -> Int32 {
         return reasonCode.withCString { reasonPtr in
@@ -909,7 +909,7 @@ final class OpenUUBridge: @unchecked Sendable {
 
     @discardableResult
     func requestAgentSubscription(
-        supportedSourcesMask: UInt32 = 0x0F,
+        supportedSourcesMask: UInt32 = 0x1FFF,
         ttlMS: UInt64 = 86_400_000
     ) -> Int32 {
         openuu_agent_request_subscription(runtime, supportedSourcesMask, ttlMS)

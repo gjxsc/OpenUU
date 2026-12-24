@@ -289,7 +289,7 @@ struct AgentMonitorHierarchyDetailPane: View {
                 AgentMonitorEmptyStateView(
                     icon: "desktopcomputer",
                     title: "选择被控主机",
-                    message: "默认展示当前被控主机列表；已启动状态取自 OpenUU 运行应用列表，未启动的不显示。进入主机后可继续查看 Coding Agent 与任务列表。",
+                    message: "默认展示当前被控主机列表；GUI 工具按 OpenUU 运行应用列表判定已启动，CLI 工具按最近 15 分钟活跃会话判定“已启动（活跃会话）”；未启动的不显示。进入主机后可继续查看 Coding Agent 与任务列表。",
                     palette: palette
                 )
             }

@@ -45,8 +45,17 @@ enum AgentMonitorProjectionCopy {
 enum AgentMonitorSource: String, CaseIterable, Codable, Identifiable, Sendable {
     case codex
     case orca
-    case claudeCode
+    case claudeCode = "claude"
     case antigravity
+    case zcode
+    case minimaxCode = "minimax_code"
+    case kimiCode = "kimi_code"
+    case cursor
+    case deepseekHarness = "deepseek_harness"
+    case workbuddy
+    case codebuddy
+    case trae
+    case t3Code = "t3_code"
 
     var id: String { rawValue }
 
@@ -56,6 +65,15 @@ enum AgentMonitorSource: String, CaseIterable, Codable, Identifiable, Sendable {
         case .orca: return "Orca"
         case .claudeCode: return "Claude Code"
         case .antigravity: return "Antigravity"
+        case .zcode: return "ZCode"
+        case .minimaxCode: return "MiniMax Code"
+        case .kimiCode: return "Kimi Code"
+        case .cursor: return "Cursor"
+        case .deepseekHarness: return "DeepSeek Harness"
+        case .workbuddy: return "WorkBuddy"
+        case .codebuddy: return "CodeBuddy"
+        case .trae: return "TRAE"
+        case .t3Code: return "T3 Code"
         }
     }
 
@@ -65,6 +83,27 @@ enum AgentMonitorSource: String, CaseIterable, Codable, Identifiable, Sendable {
         case .orca: return "sparkles"
         case .claudeCode: return "text.bubble"
         case .antigravity: return "arrow.up.circle"
+        case .zcode: return "terminal"
+        case .minimaxCode: return "waveform.path.ecg"
+        case .kimiCode: return "moon.stars"
+        case .cursor: return "cursorarrow.rays"
+        case .deepseekHarness: return "brain"
+        case .workbuddy: return "person.2"
+        case .codebuddy: return "bubble.left.and.bubble.right"
+        case .trae: return "paperplane"
+        case .t3Code: return "cube"
+        }
+    }
+
+    /// CLI-only sources may be considered started when they have an active
+    /// session in the recent activity window; GUI sources rely on the remote
+    /// OpenUU running-app list instead.
+    var isCLIOnly: Bool {
+        switch self {
+        case .kimiCode, .deepseekHarness, .codebuddy, .t3Code:
+            return true
+        default:
+            return false
         }
     }
 }
@@ -159,7 +198,7 @@ struct AgentMonitorSourceCoverageSummary: Equatable, Sendable {
 }
 
 enum AgentMonitorSourceCoverage {
-    /// Guarantees that the UI always presents the four expected sources, marking
+    /// Guarantees that the UI always presents every supported source, marking
     /// missing reports as unknown instead of guessing health or completion.
     static func normalized(
         _ reported: [AgentMonitorSourceHealth],
@@ -1343,6 +1382,8 @@ enum AgentMonitorPanelLifecyclePolicy {
 struct AgentMonitorEntryPreferences: Equatable, Sendable {
     static let monitoringEnabledKey = "openuu.agentMonitor.enabled"
     static let leftClickOpensMenuKey = "openuu.agentMonitor.leftClickOpensMenu"
+    static let allowToolDisplayTitlesKey = "openuu.agentMonitor.allowToolDisplayTitles"
+    static let hideSessionTitlesKey = "openuu.agentMonitor.hideSessionTitles"
     static let launchEnableArgument = "--enable-agent-monitor"
     static let launchEnableEnvironmentKey = "OPENUU_AGENT_MONITOR"
     static let launchOpenPanelArgument = "--open-agent-monitor-panel"
@@ -1354,23 +1395,54 @@ struct AgentMonitorEntryPreferences: Equatable, Sendable {
 
     var monitoringEnabled: Bool
     var leftClickOpensMenu: Bool
+    var allowToolDisplayTitles: Bool
+    var hideSessionTitles: Bool
 
-    init(monitoringEnabled: Bool = true, leftClickOpensMenu: Bool = false) {
+    init(
+        monitoringEnabled: Bool = true,
+        leftClickOpensMenu: Bool = false,
+        allowToolDisplayTitles: Bool = false,
+        hideSessionTitles: Bool = false
+    ) {
         self.monitoringEnabled = monitoringEnabled
         self.leftClickOpensMenu = leftClickOpensMenu
+        self.allowToolDisplayTitles = allowToolDisplayTitles
+        self.hideSessionTitles = hideSessionTitles
     }
 
     func settingMonitoringEnabled(_ enabled: Bool) -> AgentMonitorEntryPreferences {
         AgentMonitorEntryPreferences(
             monitoringEnabled: enabled,
-            leftClickOpensMenu: leftClickOpensMenu
+            leftClickOpensMenu: leftClickOpensMenu,
+            allowToolDisplayTitles: allowToolDisplayTitles,
+            hideSessionTitles: hideSessionTitles
         )
     }
 
     func settingLeftClickOpensMenu(_ enabled: Bool) -> AgentMonitorEntryPreferences {
         AgentMonitorEntryPreferences(
             monitoringEnabled: monitoringEnabled,
-            leftClickOpensMenu: enabled
+            leftClickOpensMenu: enabled,
+            allowToolDisplayTitles: allowToolDisplayTitles,
+            hideSessionTitles: hideSessionTitles
+        )
+    }
+
+    func settingAllowToolDisplayTitles(_ enabled: Bool) -> AgentMonitorEntryPreferences {
+        AgentMonitorEntryPreferences(
+            monitoringEnabled: monitoringEnabled,
+            leftClickOpensMenu: leftClickOpensMenu,
+            allowToolDisplayTitles: enabled,
+            hideSessionTitles: hideSessionTitles
+        )
+    }
+
+    func settingHideSessionTitles(_ enabled: Bool) -> AgentMonitorEntryPreferences {
+        AgentMonitorEntryPreferences(
+            monitoringEnabled: monitoringEnabled,
+            leftClickOpensMenu: leftClickOpensMenu,
+            allowToolDisplayTitles: allowToolDisplayTitles,
+            hideSessionTitles: enabled
         )
     }
 
@@ -1378,13 +1450,17 @@ struct AgentMonitorEntryPreferences: Equatable, Sendable {
         let storedMonitoring = defaults.object(forKey: monitoringEnabledKey) as? Bool
         return AgentMonitorEntryPreferences(
             monitoringEnabled: storedMonitoring ?? Self.defaultMonitoringEnabled,
-            leftClickOpensMenu: defaults.bool(forKey: leftClickOpensMenuKey)
+            leftClickOpensMenu: defaults.bool(forKey: leftClickOpensMenuKey),
+            allowToolDisplayTitles: defaults.bool(forKey: allowToolDisplayTitlesKey),
+            hideSessionTitles: defaults.bool(forKey: hideSessionTitlesKey)
         )
     }
 
     func save(to defaults: UserDefaults = .standard) {
         defaults.set(monitoringEnabled, forKey: Self.monitoringEnabledKey)
         defaults.set(leftClickOpensMenu, forKey: Self.leftClickOpensMenuKey)
+        defaults.set(allowToolDisplayTitles, forKey: Self.allowToolDisplayTitlesKey)
+        defaults.set(hideSessionTitles, forKey: Self.hideSessionTitlesKey)
     }
 
     static func launchRequestsEnable(

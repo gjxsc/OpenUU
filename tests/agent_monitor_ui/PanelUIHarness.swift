@@ -128,6 +128,62 @@ struct AgentMonitorPanelUIHarness {
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))
         require(model.activeOverlay == nil, "settings overlay must close")
 
+        let hookRoot = URL(
+            fileURLWithPath: "/private/tmp/openuu-agent-monitor-hook-ui-fixture",
+            isDirectory: true
+        )
+        let installedHookSources: Set<AgentMonitorSource> = [.zcode, .kimiCode]
+        model.hookConfigStatusProvider = { source in
+            AgentMonitorHookInstallStatus(
+                isInstalled: installedHookSources.contains(source),
+                configURL: hookRoot
+                    .appendingPathComponent(source.rawValue, isDirectory: true)
+                    .appendingPathComponent("config.json"),
+                detail: installedHookSources.contains(source) ? "已安装" : "未安装"
+            )
+        }
+        model.openOverlay(.hookConfig)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        require(model.activeOverlay == .hookConfig, "hook config overlay must be presented")
+        require(model.isInteractionBusy, "hook config overlay must guard panel dismissal")
+        require(
+            model.hookConfigStatuses[.zcode]?.isInstalled == true
+                && model.hookConfigStatuses[.cursor]?.isInstalled == false,
+            "hook config overlay must show injected fixture statuses"
+        )
+        requireFixedSize(panel, expected: expectedSize, label: "hook config")
+        snapshot(
+            contentView,
+            to: outputDirectory.appendingPathComponent("harness-hook-config.png"),
+            label: "hook config"
+        )
+
+        model.requestHookConfigChange(source: .zcode, install: false)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        require(
+            model.pendingConfirmation == .uninstallHook(source: .zcode),
+            "hook uninstall must require explicit confirmation"
+        )
+        requireFixedSize(panel, expected: expectedSize, label: "hook confirmation")
+        snapshot(
+            contentView,
+            to: outputDirectory.appendingPathComponent("harness-hook-confirmation.png"),
+            label: "hook confirmation"
+        )
+        model.cancelPendingAction()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        require(
+            model.pendingConfirmation == nil && model.activeOverlay == .hookConfig,
+            "cancelling hook confirmation must return to hook config"
+        )
+        require(model.handleEscape(), "escape must be consumed by hook config overlay")
+        require(
+            model.activeOverlay == .settings,
+            "escape from hook config must return to settings"
+        )
+        model.closeOverlay()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+
         model.openOverlay(.sourceDetail(.codex))
         RunLoop.main.run(until: Date().addingTimeInterval(0.4))
         require(

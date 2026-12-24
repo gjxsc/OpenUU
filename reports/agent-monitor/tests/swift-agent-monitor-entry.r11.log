@@ -1,0 +1,22 @@
+  ok  entry preferences
+  ok  menu bar routing
+  ok  actionable badge policy
+  ok  panel layout math
+  ok  grouping, search & source coverage
+  ok  connection & cost policy
+  ok  notification revalidation & revocation
+  ok  delta & staleness guards
+  ok  state preservation, overlays & lock
+  ok  waiting runtime & launch gate
+  ok  runtime payload mapping & actions
+  ok  coding mode policy
+  ok  coding mode policy transitions
+  ok  projection wire decoding & mapping
+  ok  projection authorization & notifications
+  ok  safe metadata projection & task display
+  ok  task hierarchy highlights & navigation
+  ok  remote open actions for desktop and running app
+  ok  bundle freshness & projection copy
+  ok  r11 13-source wire & CLI active sessions
+  ok  sample sanitization & read-only actions
+AgentMonitorEntryTests: all assertions passed!

@@ -7,7 +7,7 @@ import Foundation
 /// the original viewer session.
 @MainActor
 final class AgentMonitorRuntimeCoordinator {
-    private static let supportedSourcesMask: UInt32 = 0x0F
+    private static let supportedSourcesMask: UInt32 = 0x1FFF
     private static let subscriptionTTLMS: UInt64 = 86_400_000
 
     private let hostBridge: OpenUUBridge
@@ -19,7 +19,7 @@ final class AgentMonitorRuntimeCoordinator {
     private var lastLoggedRuntimeErrorCode: String?
     private var lastLoggedRuntimeErrorAt: Date?
     private var didReportStaleBundle = false
-    private var codexCollector: AgentMonitorCodexCollector?
+    private var sourceCollector: AgentMonitorMultiSourceCollector?
     private var hostApprovalBroker: AgentMonitorApprovalHostBroker?
     private var hostApprovalSocketServer: AgentMonitorApprovalSocketServer?
     private var didRequestObserverApprovalGrant = false
@@ -30,6 +30,7 @@ final class AgentMonitorRuntimeCoordinator {
     private var projectionGeneration: UInt64 = 0
     private var projectionPollScheduled = false
     private var projectionPollQueued = false
+    private var lastProjectionPollAt: Date?
     private var lastProjectionTaskCount: Int?
     private(set) var codingModeDeviceID: String?
     private(set) var codingModePhase: AgentMonitorCodingModePhase = .idle
@@ -900,31 +901,43 @@ final class AgentMonitorRuntimeCoordinator {
             resetHostProjectionCollector()
             return
         }
-        if codexCollector == nil {
-            codexCollector = makeHostCodexCollector()
+        if sourceCollector == nil {
+            sourceCollector = makeHostSourceCollector()
             projectionGeneration &+= 1
             projectionPollQueued = false
             lastProjectionTaskCount = nil
-            OpenUULogger.shared.info("AGENT", "host_codex_collector_started")
+            lastProjectionPollAt = nil
+            OpenUULogger.shared.info("AGENT", "host_multisource_collector_started")
         }
         scheduleHostProjectionPoll()
     }
 
     private func resetHostProjectionCollector() {
-        codexCollector = nil
+        sourceCollector = nil
         projectionGeneration &+= 1
         projectionPollQueued = false
+        lastProjectionPollAt = nil
         lastProjectionTaskCount = nil
     }
 
-    private func makeHostCodexCollector() -> AgentMonitorCodexCollector {
-        let streamID = "codex-jsonl-\(UUID().uuidString.lowercased())"
-        return AgentMonitorCodexCollector(
-            configuration: AgentMonitorCodexCollectorConfiguration(
+    private func makeHostSourceCollector() -> AgentMonitorMultiSourceCollector {
+        let streamID = "agent-monitor-\(UUID().uuidString.lowercased())"
+        return AgentMonitorMultiSourceCollector(
+            streamID: streamID,
+            codexConfiguration: AgentMonitorCodexCollectorConfiguration(
                 streamID: streamID,
                 metadataStore: AgentMonitorCodexMetadataStore()
             )
         )
+    }
+
+    func requestHostProjectionRefresh() {
+        guard isStarted else {
+            return
+        }
+        lastProjectionPollAt = nil
+        sourceCollector?.requestForcedSnapshot()
+        scheduleHostProjectionPoll()
     }
 
     private func hostSafeMetadataAllowed() -> Bool {
@@ -954,24 +967,44 @@ final class AgentMonitorRuntimeCoordinator {
         guard isStarted, hasActiveHostGrant() else {
             return
         }
-        if codexCollector == nil {
-            codexCollector = makeHostCodexCollector()
+        if sourceCollector == nil {
+            sourceCollector = makeHostSourceCollector()
             projectionGeneration &+= 1
             projectionPollQueued = false
             lastProjectionTaskCount = nil
+            lastProjectionPollAt = nil
         }
         if projectionPollScheduled {
             projectionPollQueued = true
             return
         }
-        guard let collector = codexCollector else {
+        let currentDate = Date()
+        if let lastProjectionPollAt,
+           currentDate.timeIntervalSince(lastProjectionPollAt) < 2.0 {
+            return
+        }
+        lastProjectionPollAt = currentDate
+        guard let collector = sourceCollector else {
             return
         }
         let generation = projectionGeneration
         let includeMetadata = hostSafeMetadataAllowed()
+        let allowToolTitles = model.allowToolDisplayTitlesPreference
+        let hideSessionTitles = model.hideSessionTitlesPreference
         projectionPollScheduled = true
         projectionQueue.async { [weak self, collector] in
-            let snapshotJSON = collector.poll(includeMetadata: includeMetadata)
+            let nowMs = UInt64(Date().timeIntervalSince1970 * 1_000)
+            let hookEvents = AgentMonitorHookEventStore.readEvents(
+                nowMs: nowMs,
+                maxAgeMs: 1_800_000,
+                maxCount: 400
+            )
+            let snapshotJSON = collector.poll(
+                includeMetadata: includeMetadata,
+                allowToolDisplayTitles: allowToolTitles,
+                hideSessionTitles: hideSessionTitles,
+                hookEvents: hookEvents
+            )
             Task { @MainActor [weak self] in
                 self?.finishHostProjectionPoll(
                     generation: generation,
@@ -995,9 +1028,10 @@ final class AgentMonitorRuntimeCoordinator {
                     "发送真实任务投影失败：\(Self.describeError(code))",
                     logCode: "host_projection_send"
                 )
-                codexCollector = nil
+                sourceCollector = nil
                 projectionGeneration &+= 1
                 projectionPollQueued = true
+                lastProjectionPollAt = nil
             } else {
                 OpenUULogger.shared.debug(
                     "AGENT",
@@ -1117,4 +1151,4 @@ final class AgentMonitorRuntimeCoordinator {
     }
 }
 
-extension AgentMonitorCodexCollector: @unchecked Sendable {}
+extension AgentMonitorMultiSourceCollector: @unchecked Sendable {}

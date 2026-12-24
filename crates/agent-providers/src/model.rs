@@ -11,6 +11,15 @@ pub enum SourceKind {
     Orca,
     Claude,
     Antigravity,
+    Zcode,
+    MinimaxCode,
+    KimiCode,
+    Cursor,
+    DeepseekHarness,
+    Workbuddy,
+    Codebuddy,
+    Trae,
+    T3Code,
 }
 
 impl SourceKind {
@@ -20,6 +29,15 @@ impl SourceKind {
             Self::Orca => "orca",
             Self::Claude => "claude",
             Self::Antigravity => "antigravity",
+            Self::Zcode => "zcode",
+            Self::MinimaxCode => "minimax_code",
+            Self::KimiCode => "kimi_code",
+            Self::Cursor => "cursor",
+            Self::DeepseekHarness => "deepseek_harness",
+            Self::Workbuddy => "workbuddy",
+            Self::Codebuddy => "codebuddy",
+            Self::Trae => "trae",
+            Self::T3Code => "t3_code",
         }
     }
 
@@ -29,6 +47,15 @@ impl SourceKind {
             Self::Orca => "Orca",
             Self::Claude => "Claude Code",
             Self::Antigravity => "Antigravity",
+            Self::Zcode => "ZCode",
+            Self::MinimaxCode => "MiniMax Code",
+            Self::KimiCode => "Kimi Code",
+            Self::Cursor => "Cursor",
+            Self::DeepseekHarness => "DeepSeek Harness",
+            Self::Workbuddy => "WorkBuddy",
+            Self::Codebuddy => "CodeBuddy",
+            Self::Trae => "TRAE",
+            Self::T3Code => "T3 Code",
         }
     }
 
@@ -38,6 +65,15 @@ impl SourceKind {
             "orca" => Some(Self::Orca),
             "claude" | "claude_code" | "claude-code" => Some(Self::Claude),
             "antigravity" | "agy" => Some(Self::Antigravity),
+            "zcode" | "z-code" => Some(Self::Zcode),
+            "minimax_code" | "minimax-code" | "minimax" => Some(Self::MinimaxCode),
+            "kimi_code" | "kimi-code" | "kimi" => Some(Self::KimiCode),
+            "cursor" => Some(Self::Cursor),
+            "deepseek_harness" | "deepseek-harness" | "dsh" => Some(Self::DeepseekHarness),
+            "workbuddy" | "work-buddy" => Some(Self::Workbuddy),
+            "codebuddy" | "code-buddy" => Some(Self::Codebuddy),
+            "trae" => Some(Self::Trae),
+            "t3_code" | "t3-code" | "t3code" | "t3" => Some(Self::T3Code),
             _ => None,
         }
     }
@@ -539,5 +575,57 @@ pub trait SourceAdapter: Send + Sync {
     fn capabilities(&self, session_ref: &str) -> SourceCapabilities;
     fn resolve_target(&self, _session_ref: &str) -> Result<TargetResolution, AdapterError> {
         Ok(TargetResolution::Unsupported)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_kind_wire_labels_parse_serialize_and_display_for_thirteen_sources() {
+        const SOURCES: [(SourceKind, &str, &str); 13] = [
+            (SourceKind::Codex, "codex", "Codex"),
+            (SourceKind::Orca, "orca", "Orca"),
+            (SourceKind::Claude, "claude", "Claude Code"),
+            (SourceKind::Antigravity, "antigravity", "Antigravity"),
+            (SourceKind::Zcode, "zcode", "ZCode"),
+            (SourceKind::MinimaxCode, "minimax_code", "MiniMax Code"),
+            (SourceKind::KimiCode, "kimi_code", "Kimi Code"),
+            (SourceKind::Cursor, "cursor", "Cursor"),
+            (
+                SourceKind::DeepseekHarness,
+                "deepseek_harness",
+                "DeepSeek Harness",
+            ),
+            (SourceKind::Workbuddy, "workbuddy", "WorkBuddy"),
+            (SourceKind::Codebuddy, "codebuddy", "CodeBuddy"),
+            (SourceKind::Trae, "trae", "TRAE"),
+            (SourceKind::T3Code, "t3_code", "T3 Code"),
+        ];
+
+        for (kind, wire, display) in SOURCES {
+            assert_eq!(kind.as_str(), wire);
+            assert_eq!(kind.display_name(), display);
+            assert_eq!(SourceKind::parse(wire), Some(kind));
+            let json = serde_json::to_string(&kind).unwrap();
+            assert_eq!(json, format!("\"{wire}\""));
+            assert_eq!(serde_json::from_str::<SourceKind>(&json).unwrap(), kind);
+        }
+
+        for (alias, expected) in [
+            ("minimax", SourceKind::MinimaxCode),
+            ("minimax-code", SourceKind::MinimaxCode),
+            ("kimi", SourceKind::KimiCode),
+            ("kimi-code", SourceKind::KimiCode),
+            ("dsh", SourceKind::DeepseekHarness),
+            ("deepseek-harness", SourceKind::DeepseekHarness),
+            ("t3", SourceKind::T3Code),
+            ("t3code", SourceKind::T3Code),
+            ("t3-code", SourceKind::T3Code),
+        ] {
+            assert_eq!(SourceKind::parse(alias), Some(expected), "alias {alias}");
+        }
+        assert_eq!(SourceKind::parse("unknown"), None);
     }
 }

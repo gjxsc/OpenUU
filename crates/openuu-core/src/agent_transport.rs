@@ -461,6 +461,17 @@ impl AgentLogicalSession {
                     pb::AgentSourceKind::AgentSourceOrca => Some(SourceKind::Orca),
                     pb::AgentSourceKind::AgentSourceClaude => Some(SourceKind::Claude),
                     pb::AgentSourceKind::AgentSourceAntigravity => Some(SourceKind::Antigravity),
+                    pb::AgentSourceKind::AgentSourceZcode => Some(SourceKind::Zcode),
+                    pb::AgentSourceKind::AgentSourceMinimaxCode => Some(SourceKind::MinimaxCode),
+                    pb::AgentSourceKind::AgentSourceKimiCode => Some(SourceKind::KimiCode),
+                    pb::AgentSourceKind::AgentSourceCursor => Some(SourceKind::Cursor),
+                    pb::AgentSourceKind::AgentSourceDeepseekHarness => {
+                        Some(SourceKind::DeepseekHarness)
+                    }
+                    pb::AgentSourceKind::AgentSourceWorkbuddy => Some(SourceKind::Workbuddy),
+                    pb::AgentSourceKind::AgentSourceCodebuddy => Some(SourceKind::Codebuddy),
+                    pb::AgentSourceKind::AgentSourceTrae => Some(SourceKind::Trae),
+                    pb::AgentSourceKind::AgentSourceT3Code => Some(SourceKind::T3Code),
                     pb::AgentSourceKind::AgentSourceUnspecified => None,
                 };
                 if let Some(mapped) = mapped {
@@ -1746,6 +1757,107 @@ mod tests {
                 ..Default::default()
             }],
         }
+    }
+
+    #[test]
+    fn frame_required_scopes_maps_all_thirteen_protobuf_sources() {
+        use pb::agent_monitor_envelope::Frame;
+
+        const SOURCES: [(pb::AgentSourceKind, &str); 13] = [
+            (pb::AgentSourceKind::AgentSourceCodex, "codex"),
+            (pb::AgentSourceKind::AgentSourceOrca, "orca"),
+            (pb::AgentSourceKind::AgentSourceClaude, "claude"),
+            (
+                pb::AgentSourceKind::AgentSourceAntigravity,
+                "antigravity",
+            ),
+            (pb::AgentSourceKind::AgentSourceZcode, "zcode"),
+            (
+                pb::AgentSourceKind::AgentSourceMinimaxCode,
+                "minimax_code",
+            ),
+            (
+                pb::AgentSourceKind::AgentSourceKimiCode,
+                "kimi_code",
+            ),
+            (pb::AgentSourceKind::AgentSourceCursor, "cursor"),
+            (
+                pb::AgentSourceKind::AgentSourceDeepseekHarness,
+                "deepseek_harness",
+            ),
+            (
+                pb::AgentSourceKind::AgentSourceWorkbuddy,
+                "workbuddy",
+            ),
+            (
+                pb::AgentSourceKind::AgentSourceCodebuddy,
+                "codebuddy",
+            ),
+            (pb::AgentSourceKind::AgentSourceTrae, "trae"),
+            (pb::AgentSourceKind::AgentSourceT3Code, "t3_code"),
+        ];
+
+        for &(source, wire) in &SOURCES {
+            let record_frame =
+                Frame::Snapshot(snapshot_with_source(source));
+            assert_eq!(
+                AgentLogicalSession::frame_required_scopes(&record_frame),
+                vec![wire]
+            );
+
+            let health_frame = Frame::Snapshot(pb::AgentSnapshot {
+                sources: vec![pb::AgentSourceHealth {
+                    source: source as i32,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            assert_eq!(
+                AgentLogicalSession::frame_required_scopes(&health_frame),
+                vec![wire]
+            );
+        }
+
+        let all_frame = Frame::Snapshot(pb::AgentSnapshot {
+            records: SOURCES
+                .iter()
+                .map(|(source, _)| pb::AgentTaskProjection {
+                    source: *source as i32,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        let expected: Vec<&str> = SOURCES.iter().map(|(_, wire)| *wire).collect();
+        assert_eq!(
+            AgentLogicalSession::frame_required_scopes(&all_frame),
+            expected
+        );
+
+        let ignored = Frame::Snapshot(pb::AgentSnapshot {
+            sources: vec![
+                pb::AgentSourceHealth {
+                    source: pb::AgentSourceKind::AgentSourceUnspecified as i32,
+                    ..Default::default()
+                },
+                pb::AgentSourceHealth {
+                    source: 99,
+                    ..Default::default()
+                },
+            ],
+            records: vec![
+                pb::AgentTaskProjection {
+                    source: pb::AgentSourceKind::AgentSourceUnspecified as i32,
+                    ..Default::default()
+                },
+                pb::AgentTaskProjection {
+                    source: 99,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        assert!(AgentLogicalSession::frame_required_scopes(&ignored).is_empty());
     }
 
     #[test]

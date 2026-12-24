@@ -30,12 +30,15 @@ enum AgentMonitorPanelSection: String, CaseIterable, Identifiable, Sendable {
 
 enum AgentMonitorPanelOverlay: Equatable, Sendable {
     case settings
+    case hookConfig
     case sourceDetail(AgentMonitorSource)
 }
 
 enum AgentMonitorConfirmation: Equatable, Sendable {
     case revokeAuthorization(id: String, deviceAlias: String)
     case disableMonitoring
+    case installHook(source: AgentMonitorSource)
+    case uninstallHook(source: AgentMonitorSource)
 }
 
 struct AgentMonitorPanelBanner: Identifiable, Equatable, Sendable {
@@ -88,6 +91,7 @@ final class AgentMonitorPanelModel: ObservableObject {
     @Published var observerPIN: String = ""
     @Published var observerSubscriptionID: String
     @Published private(set) var observerConnectionRequestedAt: Date?
+    @Published private(set) var hookConfigStatuses: [AgentMonitorSource: AgentMonitorHookInstallStatus] = [:]
     @Published var leftClickOpensMenuPreference: Bool = false {
         didSet {
             guard oldValue != leftClickOpensMenuPreference else {
@@ -96,9 +100,35 @@ final class AgentMonitorPanelModel: ObservableObject {
             onLeftClickPreferenceChanged?(leftClickOpensMenuPreference)
         }
     }
+    @Published var allowToolDisplayTitlesPreference: Bool = false {
+        didSet {
+            guard oldValue != allowToolDisplayTitlesPreference else {
+                return
+            }
+            onTitlePreferencesChanged?(
+                allowToolDisplayTitlesPreference,
+                hideSessionTitlesPreference
+            )
+        }
+    }
+    @Published var hideSessionTitlesPreference: Bool = false {
+        didSet {
+            guard oldValue != hideSessionTitlesPreference else {
+                return
+            }
+            onTitlePreferencesChanged?(
+                allowToolDisplayTitlesPreference,
+                hideSessionTitlesPreference
+            )
+        }
+    }
 
     var onLeftClickPreferenceChanged: ((Bool) -> Void)?
+    var onTitlePreferencesChanged: ((Bool, Bool) -> Void)?
     var onDisableMonitoringRequested: (() -> Void)?
+    var hookConfigStatusProvider: ((AgentMonitorSource) -> AgentMonitorHookInstallStatus)?
+    var installHookHandler: ((AgentMonitorSource) -> AgentMonitorRuntimeActionResult)?
+    var uninstallHookHandler: ((AgentMonitorSource) -> AgentMonitorRuntimeActionResult)?
     var revokeAuthorizationHandler: ((AgentMonitorAuthorization) -> AgentMonitorRuntimeActionResult)?
     var approvePendingSubscriptionHandler: ((AgentMonitorPendingSubscription) -> AgentMonitorRuntimeActionResult)?
     var rejectPendingSubscriptionHandler: ((AgentMonitorPendingSubscription) -> AgentMonitorRuntimeActionResult)?
@@ -154,6 +184,12 @@ final class AgentMonitorPanelModel: ObservableObject {
     var onlineDeviceCount: Int {
         let active = snapshot.authorizations.filter { $0.isValid(at: referenceTime) }
         return Set(active.map(\.deviceAlias)).count
+    }
+
+    var installedHookCount: Int {
+        AgentMonitorHookConfigInstaller.supportedSources.filter {
+            hookConfigStatuses[$0]?.isInstalled == true
+        }.count
     }
 
     var sourceCoverage: [AgentMonitorSourceHealth] {
@@ -360,7 +396,7 @@ final class AgentMonitorPanelModel: ObservableObject {
             let displayName = displayHostName(forHostAlias: hostKey)
             var agents: [AgentMonitorAgentSummary] = []
             var includedTasks: [AgentMonitorTask] = []
-            let runningSources = runningHostSources[hostKey] ?? []
+            let runningSources = startedSources(hostKey: hostKey, now: referenceTime)
             for source in AgentMonitorSource.allCases where runningSources.contains(source) {
                 let sourceTasks = hostTasks.filter { $0.source == source }
                 if filtered && hasActiveTaskFilters && sourceTasks.isEmpty {
@@ -487,6 +523,50 @@ final class AgentMonitorPanelModel: ObservableObject {
         source: AgentMonitorSource
     ) -> AgentMonitorRunningApp? {
         runningAppsByHostSource[hostKey]?[source]
+    }
+
+    /// CLI-only tools are considered started when they have an active session
+    /// in the recent 10–15 minute window (we use 15 minutes). GUI sources are
+    /// still driven by the remote OpenUU running-app list.
+    func recentActiveSessionSources(
+        hostKey: String,
+        now: Date = Date()
+    ) -> Set<AgentMonitorSource> {
+        let window: TimeInterval = 15 * 60
+        var result = Set<AgentMonitorSource>()
+        for task in snapshot.tasks where task.hostAlias == hostKey
+            && task.source.isCLIOnly
+            && task.resolution == .active {
+            let activePhase: Bool
+            switch task.phase {
+            case .loaded, .running, .waitingApproval, .waitingInput, .background:
+                activePhase = true
+            default:
+                activePhase = false
+            }
+            guard activePhase else {
+                continue
+            }
+            let progressAge = now.timeIntervalSince(task.lastProgressAt)
+            if progressAge >= -60, progressAge <= window {
+                result.insert(task.source)
+            }
+        }
+        return result
+    }
+
+    func startedSources(
+        hostKey: String,
+        now: Date = Date()
+    ) -> Set<AgentMonitorSource> {
+        var sources = runningHostSources[hostKey] ?? []
+        sources.formUnion(recentActiveSessionSources(hostKey: hostKey, now: now))
+        return sources
+    }
+
+    func startedSourceList(hostKey: String) -> [AgentMonitorSource] {
+        let started = startedSources(hostKey: hostKey, now: referenceTime)
+        return AgentMonitorSource.allCases.filter { started.contains($0) }
     }
 
     func runningApp(
@@ -837,7 +917,7 @@ final class AgentMonitorPanelModel: ObservableObject {
         guard let source = selectedAgentSource else {
             return
         }
-        let agentStillPresent = runningHostSources[hostKey]?.contains(source) == true
+        let agentStillPresent = startedSources(hostKey: hostKey, now: referenceTime).contains(source)
         if !agentStillPresent {
             selectedAgentSource = nil
             selectedTaskID = nil
@@ -1357,6 +1437,29 @@ final class AgentMonitorPanelModel: ObservableObject {
         pendingConfirmation = .disableMonitoring
     }
 
+    func refreshHookConfigStatuses() {
+        var next: [AgentMonitorSource: AgentMonitorHookInstallStatus] = [:]
+        for source in AgentMonitorHookConfigInstaller.supportedSources {
+            next[source] = hookConfigStatusProvider?(source)
+                ?? AgentMonitorHookConfigInstaller.status(for: source)
+        }
+        hookConfigStatuses = next
+    }
+
+    func requestHookConfigChange(
+        source: AgentMonitorSource,
+        install: Bool
+    ) {
+        guard !isScreenLocked,
+              AgentMonitorHookConfigInstaller.supportedSources.contains(source)
+        else {
+            return
+        }
+        pendingConfirmation = install
+            ? .installHook(source: source)
+            : .uninstallHook(source: source)
+    }
+
     @discardableResult
     func confirmPendingAction(now: Date? = nil) -> Bool {
         let actionTime = now ?? referenceTime
@@ -1397,6 +1500,38 @@ final class AgentMonitorPanelModel: ObservableObject {
             banner = nil
             onDisableMonitoringRequested?()
             return true
+        case .installHook(let source):
+            let result = installHookHandler?(source)
+                ?? .failure("Hook 配置操作尚未就绪，未写入任何配置。")
+            referenceTime = max(referenceTime, actionTime)
+            refreshHookConfigStatuses()
+            if result.succeeded {
+                setBanner(
+                    .info,
+                    result.message.isEmpty
+                        ? "已写入 \(source.displayName) 只读 Hook 配置。"
+                        : result.message
+                )
+            } else {
+                setBanner(.error, result.message)
+            }
+            return result.succeeded
+        case .uninstallHook(let source):
+            let result = uninstallHookHandler?(source)
+                ?? .failure("Hook 配置操作尚未就绪，未移除任何配置。")
+            referenceTime = max(referenceTime, actionTime)
+            refreshHookConfigStatuses()
+            if result.succeeded {
+                setBanner(
+                    .info,
+                    result.message.isEmpty
+                        ? "已移除 \(source.displayName) 只读 Hook 配置。"
+                        : result.message
+                )
+            } else {
+                setBanner(.error, result.message)
+            }
+            return result.succeeded
         }
     }
 
@@ -1428,6 +1563,10 @@ final class AgentMonitorPanelModel: ObservableObject {
             return true
         }
         if activeOverlay != nil {
+            if activeOverlay == .hookConfig {
+                activeOverlay = .settings
+                return true
+            }
             activeOverlay = nil
             return true
         }
@@ -2475,6 +2614,8 @@ final class AgentMonitorPanelModel: ObservableObject {
                     pendingConfirmation = nil
                 }
             case .disableMonitoring:
+                break
+            case .installHook, .uninstallHook:
                 break
             }
         }

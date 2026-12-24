@@ -1,0 +1,7 @@
+hook_cli_exit=0
+stdout_bytes=0
+stderr_bytes=0
+spool_exists=true
+spool_content:
+{"canonicalSessionID":"session:850c599da237514025bcde77","event":"UserPromptSubmit","observedAtMs":1798125061479,"projectLabel":"project","source":"zcode","turnKey":"turn:42ece966f337e93f36959951"}
+privacy_check=PASS

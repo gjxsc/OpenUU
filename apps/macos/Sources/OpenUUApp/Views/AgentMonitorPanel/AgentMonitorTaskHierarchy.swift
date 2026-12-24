@@ -57,6 +57,42 @@ enum AgentMonitorRunningAppClassifier {
             || name.contains("claude-code") {
             return .claudeCode
         }
+        if bundle == "dev.zcode.app"
+            || bundle.hasPrefix("dev.zcode.app.")
+            || name == "zcode"
+            || name.hasPrefix("zcode ") {
+            return .zcode
+        }
+        if bundle == "com.minimax.agent.cn"
+            || bundle.hasPrefix("com.minimax.agent.")
+            || name == "minimax code"
+            || name.hasPrefix("minimax code ") {
+            return .minimaxCode
+        }
+        if bundle == "com.todesktop.230313mzl4w4u92"
+            || bundle.hasPrefix("com.todesktop.230313mzl4w4u92.")
+            || name == "cursor"
+            || name.hasPrefix("cursor ")
+            || name == "grok build"
+            || name.hasPrefix("grok build ") {
+            return .cursor
+        }
+        if bundle == "com.tencent.workbuddy.mac"
+            || bundle.hasPrefix("com.tencent.workbuddy.")
+            || name == "workbuddy"
+            || name.hasPrefix("workbuddy ") {
+            return .workbuddy
+        }
+        if bundle == "com.trae.app"
+            || bundle == "cn.trae.solo.app"
+            || bundle.hasPrefix("com.trae.")
+            || bundle.hasPrefix("cn.trae.")
+            || name == "trae"
+            || name.hasPrefix("trae ")
+            || name == "trae cn"
+            || name == "trae solo" {
+            return .trae
+        }
         return nil
     }
 
@@ -81,6 +117,21 @@ enum AgentMonitorRunningAppClassifier {
                 "com.anthropic.claudefordesktop",
                 "ai.usemagpie.claude-desktop",
             ]
+        case .zcode:
+            canonicalBundleIDs = ["dev.zcode.app"]
+        case .minimaxCode:
+            canonicalBundleIDs = ["com.minimax.agent.cn"]
+        case .cursor:
+            canonicalBundleIDs = ["com.todesktop.230313mzl4w4u92"]
+        case .workbuddy:
+            canonicalBundleIDs = ["com.tencent.workbuddy.mac"]
+        case .trae:
+            canonicalBundleIDs = [
+                "com.trae.app",
+                "cn.trae.solo.app",
+            ]
+        case .kimiCode, .deepseekHarness, .codebuddy, .t3Code:
+            canonicalBundleIDs = []
         }
         for bundleID in canonicalBundleIDs {
             if let preferred = matches.first(where: {

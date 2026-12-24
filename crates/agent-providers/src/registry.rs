@@ -38,12 +38,21 @@ impl SourceReport {
     }
 }
 
-fn ordered_kinds() -> [SourceKind; 4] {
+fn ordered_kinds() -> [SourceKind; 13] {
     [
         SourceKind::Codex,
         SourceKind::Orca,
         SourceKind::Claude,
         SourceKind::Antigravity,
+        SourceKind::Zcode,
+        SourceKind::MinimaxCode,
+        SourceKind::KimiCode,
+        SourceKind::Cursor,
+        SourceKind::DeepseekHarness,
+        SourceKind::Workbuddy,
+        SourceKind::Codebuddy,
+        SourceKind::Trae,
+        SourceKind::T3Code,
     ]
 }
 
@@ -332,5 +341,54 @@ mod tests {
             .expect("registered")
             .is_available());
         assert!(registry.snapshot_one(SourceKind::Orca).is_none());
+    }
+
+    #[test]
+    fn ordered_kinds_matches_thirteen_bit_source_mask_order() {
+        const EXPECTED: [SourceKind; 13] = [
+            SourceKind::Codex,
+            SourceKind::Orca,
+            SourceKind::Claude,
+            SourceKind::Antigravity,
+            SourceKind::Zcode,
+            SourceKind::MinimaxCode,
+            SourceKind::KimiCode,
+            SourceKind::Cursor,
+            SourceKind::DeepseekHarness,
+            SourceKind::Workbuddy,
+            SourceKind::Codebuddy,
+            SourceKind::Trae,
+            SourceKind::T3Code,
+        ];
+        const WIRES: [&str; 13] = [
+            "codex",
+            "orca",
+            "claude",
+            "antigravity",
+            "zcode",
+            "minimax_code",
+            "kimi_code",
+            "cursor",
+            "deepseek_harness",
+            "workbuddy",
+            "codebuddy",
+            "trae",
+            "t3_code",
+        ];
+
+        assert_eq!(ordered_kinds(), EXPECTED);
+        for (kind, wire) in ordered_kinds().into_iter().zip(WIRES) {
+            assert_eq!(kind.as_str(), wire);
+        }
+
+        let mut registry = ProviderRegistry::new();
+        for kind in EXPECTED.iter().rev().copied() {
+            registry.register_owned(scripted(
+                kind,
+                ProbeStatus::Available,
+                SourceHealth::Ok,
+            ));
+        }
+        assert_eq!(registry.kinds(), EXPECTED.to_vec());
     }
 }

@@ -66,7 +66,7 @@ struct AgentMonitorSourcesSection: View {
                     }
                 }
 
-                Text("已启动状态来自被控端 OpenUU 运行应用列表。点击任一已启动的 Coding Agent 可查看来源健康与覆盖详情；缺失报告保持未知，不会推断任务完成或失败。")
+                Text("GUI 工具按被控端 OpenUU 运行应用列表判定已启动；CLI 工具按最近 15 分钟活跃会话显示为已启动（活跃会话）。点击任一已启动的 Coding Agent 可查看来源健康与覆盖详情；缺失报告保持未知，不会推断任务完成或失败。")
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1462,7 +1462,7 @@ struct AgentMonitorObserverConnectionCard: View {
                     .accessibilityHint("PIN 提交后立即清空，不会保存")
             }
 
-            Text("申请来源 mask=15：Codex、Orca、Claude Code、Antigravity；host_generation=1；默认请求 24 小时只读订阅，实际授权由 Host 批准。")
+            Text("申请来源 mask=8191：全部 13 个 Coding Agent 来源（Codex、Orca、Claude Code、Antigravity、ZCode、MiniMax Code、Kimi Code、Cursor、DeepSeek Harness、WorkBuddy、CodeBuddy、TRAE、T3 Code）；host_generation=1；默认请求 24 小时只读订阅，实际授权由 Host 批准。")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1624,6 +1624,11 @@ struct AgentMonitorChildOverlayHost: View {
                         model: model,
                         palette: palette
                     )
+                case .hookConfig:
+                    AgentMonitorHookConfigOverlay(
+                        model: model,
+                        palette: palette
+                    )
                 case .sourceDetail(let source):
                     AgentMonitorSourceDetailOverlay(
                         source: source,
@@ -1656,6 +1661,10 @@ struct AgentMonitorConfirmationCard: View {
             return "撤销监控授权？"
         case .disableMonitoring:
             return "关闭 Agent 监控？"
+        case .installHook(let source):
+            return "写入 \(source.displayName) 只读 Hook？"
+        case .uninstallHook(let source):
+            return "移除 \(source.displayName) 只读 Hook？"
         }
     }
 
@@ -1665,6 +1674,10 @@ struct AgentMonitorConfirmationCard: View {
             return "将立即撤销“\(deviceAlias)”的 Agent 监控授权，停止该设备的新投影与待办，并让旧通知失效。原设备配对、远控、剪贴板与 Host 不受影响；已失效通知不会重新弹出。"
         case .disableMonitoring:
             return "关闭后，唯一状态图标恢复上游左键原菜单与原图标，不再显示 Agent 徽标。原 Host、远控、剪贴板与设备发现保持运行。"
+        case .installHook(let source):
+            return "OpenUU 将先备份现有配置，再合并写入 \(hookConfigDisplayPath(for: source)) 的只读状态 Hook。Hook 仅回传事件与会话白名单元数据，不回传提示词或正文，并始终保持 stdout/stderr 为空；可随时卸载还原。"
+        case .uninstallHook(let source):
+            return "OpenUU 仅移除自己写入 \(hookConfigDisplayPath(for: source)) 的只读 Hook，并保留工具原有配置、其他 Hook 与会话数据。"
         }
     }
 
@@ -1674,6 +1687,10 @@ struct AgentMonitorConfirmationCard: View {
             return "撤销授权"
         case .disableMonitoring:
             return "关闭监控"
+        case .installHook:
+            return "确认写入"
+        case .uninstallHook:
+            return "确认移除"
         }
     }
 
@@ -1683,7 +1700,36 @@ struct AgentMonitorConfirmationCard: View {
             return "xmark.shield.fill"
         case .disableMonitoring:
             return "power"
+        case .installHook:
+            return "doc.badge.plus"
+        case .uninstallHook:
+            return "arrow.uturn.backward"
         }
+    }
+
+    private var confirmTint: Color {
+        switch confirmation {
+        case .installHook:
+            return palette.accent
+        case .revokeAuthorization, .disableMonitoring, .uninstallHook:
+            return palette.statusCritical
+        }
+    }
+
+    private func hookConfigDisplayPath(
+        for source: AgentMonitorSource
+    ) -> String {
+        guard let url = AgentMonitorHookConfigInstaller.configURL(
+            for: source
+        ) else {
+            return "对应工具配置"
+        }
+        let homePath = FileManager.default.homeDirectoryForCurrentUser.path
+        let configPath = url.path
+        if configPath.hasPrefix(homePath + "/") {
+            return "~" + configPath.dropFirst(homePath.count)
+        }
+        return url.lastPathComponent
     }
 
     var body: some View {
@@ -1691,7 +1737,7 @@ struct AgentMonitorConfirmationCard: View {
             HStack(alignment: .top, spacing: 9) {
                 Image(systemName: confirmSymbol)
                     .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(palette.statusCritical)
+                    .foregroundStyle(confirmTint)
                     .accessibilityHidden(true)
                 Text(title)
                     .font(.system(size: 15, weight: .semibold))
@@ -1715,14 +1761,14 @@ struct AgentMonitorConfirmationCard: View {
                 .focused($focusedButton, equals: .cancel)
                 .accessibilityLabel("取消该操作")
 
-                Button(role: .destructive) {
+                Button {
                     _ = model.confirmPendingAction()
                 } label: {
                     Label(confirmLabel, systemImage: confirmSymbol)
                         .font(.system(size: 12, weight: .semibold))
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(palette.statusCritical)
+                .tint(confirmTint)
                 .focused($focusedButton, equals: .confirm)
                 .accessibilityLabel(Text(confirmLabel))
             }
@@ -1753,6 +1799,20 @@ struct AgentMonitorSettingsOverlay: View {
         Binding(
             get: { model.leftClickOpensMenuPreference },
             set: { model.leftClickOpensMenuPreference = $0 }
+        )
+    }
+
+    private var allowToolTitlesBinding: Binding<Bool> {
+        Binding(
+            get: { model.allowToolDisplayTitlesPreference },
+            set: { model.allowToolDisplayTitlesPreference = $0 }
+        )
+    }
+
+    private var hideSessionTitlesBinding: Binding<Bool> {
+        Binding(
+            get: { model.hideSessionTitlesPreference },
+            set: { model.hideSessionTitlesPreference = $0 }
         )
     }
 
@@ -1790,6 +1850,58 @@ struct AgentMonitorSettingsOverlay: View {
             .accessibilityLabel("左键打开原菜单")
             .accessibilityValue(Text(model.leftClickOpensMenuPreference ? "已开启" : "已关闭"))
             .accessibilityHint(Text("恢复完全上游左键手势，仅影响启用监控时的左键行为"))
+
+            Toggle(isOn: allowToolTitlesBinding) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("读取工具显示标题")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text("授权后仅读取各工具界面已显示的会话标题字段（可能由首条 prompt 自动生成），不读取正文、提示词或工具内容。未授权时仅显示用户显式命名的标题。")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .toggleStyle(.switch)
+            .accessibilityLabel("读取工具显示标题")
+            .accessibilityValue(Text(model.allowToolDisplayTitlesPreference ? "已授权" : "未授权"))
+
+            Toggle(isOn: hideSessionTitlesBinding) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("隐藏会话标题")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text("开启后所有会话标题在投影与面板中替换为匿名会话别名，不显示显式或自动标题。")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .toggleStyle(.switch)
+            .accessibilityLabel("隐藏会话标题")
+            .accessibilityValue(Text(model.hideSessionTitlesPreference ? "已开启" : "已关闭"))
+
+            Divider()
+                .overlay(palette.border)
+
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("只读 Hook 配置")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text("支持 \(AgentMonitorHookConfigInstaller.supportedSources.count) 个工具；仅在逐项确认后备份、合并写入或卸载还原，不修改 Claude 配置。")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                Button("管理…") {
+                    model.openOverlay(.hookConfig)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .accessibilityLabel("管理只读 Hook 配置")
+            }
 
             Divider()
                 .overlay(palette.border)
@@ -1837,6 +1949,154 @@ struct AgentMonitorSettingsOverlay: View {
         )
         .shadow(color: Color.black.opacity(0.26), radius: 18, y: 8)
         .accessibilityElement(children: .contain)
+    }
+}
+
+struct AgentMonitorHookConfigOverlay: View {
+    @ObservedObject var model: AgentMonitorPanelModel
+    let palette: AgentMonitorSurfacePalette
+
+    private let sources = AgentMonitorHookConfigInstaller.supportedSources
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "doc.badge.gearshape")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                    .accessibilityHidden(true)
+                Text("只读 Hook 配置")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button {
+                    model.closeOverlay()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭只读 Hook 配置")
+            }
+
+            Text("仅在确认后备份并合并写入对应工具的只读状态 Hook；不写入 Claude/Codex 配置，不接管权限决定，不发送提示词或会话正文。")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            ScrollView {
+                LazyVStack(spacing: 7) {
+                    ForEach(sources, id: \.rawValue) { source in
+                        hookRow(for: source)
+                    }
+                }
+                .padding(.vertical, 1)
+            }
+            .frame(height: 350)
+            .accessibilityLabel("只读 Hook 来源列表")
+
+            HStack(spacing: 8) {
+                Text("已安装 \(model.installedHookCount) / \(sources.count)")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Button("返回设置") {
+                    model.openOverlay(.settings)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .accessibilityLabel("返回监控面板设置")
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: 500)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(palette.elevatedFill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(palette.strongBorder, lineWidth: palette.borderWidth + 0.5)
+        )
+        .shadow(color: Color.black.opacity(0.26), radius: 18, y: 8)
+        .onAppear {
+            model.refreshHookConfigStatuses()
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    private func hookRow(
+        for source: AgentMonitorSource
+    ) -> some View {
+        let status = model.hookConfigStatuses[source]
+        let isInstalled = status?.isInstalled == true
+        return HStack(spacing: 9) {
+            Image(systemName: source.symbolName)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(palette.accent)
+                .frame(width: 18)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(source.displayName)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    AgentMonitorStatusChip(
+                        text: status == nil ? "检查中" : (isInstalled ? "已安装" : "未安装"),
+                        color: isInstalled ? palette.statusSuccess : palette.statusNeutral,
+                        palette: palette
+                    )
+                }
+                Text(hookConfigPath(status))
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: 6)
+
+            Button(isInstalled ? "卸载" : "安装") {
+                model.requestHookConfigChange(
+                    source: source,
+                    install: !isInstalled
+                )
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(status == nil)
+            .accessibilityLabel(
+                "\(isInstalled ? "卸载" : "安装") \(source.displayName) 只读 Hook"
+            )
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(palette.subtleFill.opacity(0.72))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .stroke(palette.border, lineWidth: palette.borderWidth)
+        )
+        .accessibilityElement(children: .contain)
+    }
+
+    private func hookConfigPath(
+        _ status: AgentMonitorHookInstallStatus?
+    ) -> String {
+        guard let url = status?.configURL else {
+            return "正在检查本机配置…"
+        }
+        let homePath = FileManager.default.homeDirectoryForCurrentUser.path
+        let path = url.path
+        if path.hasPrefix(homePath + "/") {
+            return "~" + path.dropFirst(homePath.count)
+        }
+        return url.lastPathComponent
     }
 }
 

@@ -1,0 +1,14 @@
+PASS: config paths, supported sources, and commands
+PASS: ZCode install/uninstall restore, idempotence, backup, stale preview
+PASS: MiniMax install/uninstall, preserved hooks, minimal file
+PASS: Cursor install/uninstall, moved command, invalid JSONC
+PASS: TRAE array rejection and hook preservation
+PASS: CodeBuddy settings preservation without version
+PASS: Kimi TOML install/uninstall and robust block parsing
+PASS: hook bridge extraction, hashing, and privacy discard
+PASS: hook reducer mappings for all six sources and metadata
+PASS: hook reducer Cursor names, notifications, and SessionEnd
+PASS: hook reducer staleness, retention, and heartbeat
+PASS: hook event store reader filters and bounded spool trim
+PASS: hook bridge CLI child exits silently and writes only metadata
+AgentMonitorHookTests: 13 passed / 0 failed

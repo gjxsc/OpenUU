@@ -1,0 +1,31 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.16s
+     Running tests/agent_channel_ffi.rs (target/debug/deps/agent_channel_ffi-19fb577197f4a3c9)
+
+running 24 tests
+test approval_frame_decode_is_strict_and_covers_all_tags ... ok
+test coding_grant_rejects_non_coding_subscription_and_keeps_manual_approval ... ok
+test automatic_hello_and_rapid_frames_preserve_send_order ... ok
+test coding_grant_revoke_keeps_original_viewer_session_usable ... ok
+test coding_grant_requires_active_matching_viewer_and_preserves_pending ... ok
+test coding_grant_rejects_outbound_client_session_even_with_matching_peer_id ... ok
+test offline_observer_revoke_reconciles_after_reconnect ... ok
+test projection_frame_decode_is_strict_and_covers_delta_enums ... ok
+test coding_snapshot_ffi_roundtrip_preserves_viewer_and_validates_inputs ... ok
+test disconnect_during_connect_leaves_no_attached_logical_session ... ok
+test rejected_grant_keeps_observer_unauthorized_and_allows_new_request ... ok
+test configure_host_disable_disconnects_observer_and_stops_callbacks ... ok
+test revoking_inactive_grant_does_not_disrupt_other_agent_session ... ok
+test status_callback_can_reenter_agent_status_and_arguments_are_validated ... ok
+test agent_channel_ffi_is_independent_from_remote_session ... ok
+test high_level_hello_and_subscription_helpers_roundtrip_and_renew ... ok
+test host_revoke_preserves_viewer_and_persists_revocation_across_restart ... ok
+test disconnected_status_finishes_before_reconnect_connected_status ... ok
+test grant_scope_lifetime_revision_and_manual_bypasses_are_enforced ... ok
+test viewer_and_agent_sessions_coexist_on_one_runtime ... ok
+test runtime_destroy_waits_for_in_flight_observer_status_callback ... ok
+test runtime_destroy_waits_for_in_flight_observer_frame_callback ... ok
+test wrong_host_generation_is_rejected_without_disturbing_viewer ... ok
+test approval_bridge_roundtrip_is_single_use_and_requires_native_grant ... ok
+
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.73s
+

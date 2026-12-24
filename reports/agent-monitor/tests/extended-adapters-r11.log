@@ -1,0 +1,10 @@
+  ok  kimi metadata and title authorization
+  ok  codebuddy bounded metadata without prompt
+  ok  codebuddy fresh file activity overrides stale first event
+  ok  codebuddy top-N keeps recently modified files
+  ok  dsh projection cache filters titleInput
+  ok  dsh rejects unsupported schema even when record exists
+  ok  kimi top-N returns most recently updated sessions
+  ok  t3 sqlite projection read-only
+  ok  t3 uses latest run activity and orders recent threads
+AgentMonitorExtendedAdaptersTests: 9 passed / 0 failed

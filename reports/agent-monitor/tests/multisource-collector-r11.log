@@ -1,0 +1,3 @@
+PASS: local override, stale, clear, and expiry keep identity (75 assertions)
+PASS: metadata-free projectLabel present vs missing (41 assertions)
+AgentMonitorMultiSourceCollectorTests: 2 passed / 0 failed (116 assertions)

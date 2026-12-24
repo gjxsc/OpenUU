@@ -18,7 +18,7 @@ pub const MAX_AGENT_DEDUPE_KEY_LEN: usize = 256;
 pub const MAX_AGENT_RECORDS: usize = 2048;
 pub const MAX_AGENT_SOURCES: usize = 16;
 pub const MAX_AGENT_NOTIFICATIONS: usize = 256;
-pub const MAX_AGENT_SCOPES: usize = 16;
+pub const MAX_AGENT_SCOPES: usize = 32;
 pub const MAX_APPROVAL_TITLE_BYTES: usize = 80;
 pub const MAX_APPROVAL_DETAIL_BYTES: usize = 2048;
 pub const MAX_APPROVAL_IDEMPOTENCY_LEN: usize = 80;
@@ -1175,6 +1175,97 @@ mod tests {
             revision: 1,
             reason_code: "request_withdrawn".into(),
         }
+    }
+
+    #[test]
+    fn agent_wire_source_enum_and_scope_limits_cover_thirteen_sources() {
+        const SOURCES: [(pb::AgentSourceKind, &str); 13] = [
+            (pb::AgentSourceKind::AgentSourceCodex, "codex"),
+            (pb::AgentSourceKind::AgentSourceOrca, "orca"),
+            (pb::AgentSourceKind::AgentSourceClaude, "claude"),
+            (
+                pb::AgentSourceKind::AgentSourceAntigravity,
+                "antigravity",
+            ),
+            (pb::AgentSourceKind::AgentSourceZcode, "zcode"),
+            (
+                pb::AgentSourceKind::AgentSourceMinimaxCode,
+                "minimax_code",
+            ),
+            (
+                pb::AgentSourceKind::AgentSourceKimiCode,
+                "kimi_code",
+            ),
+            (pb::AgentSourceKind::AgentSourceCursor, "cursor"),
+            (
+                pb::AgentSourceKind::AgentSourceDeepseekHarness,
+                "deepseek_harness",
+            ),
+            (
+                pb::AgentSourceKind::AgentSourceWorkbuddy,
+                "workbuddy",
+            ),
+            (
+                pb::AgentSourceKind::AgentSourceCodebuddy,
+                "codebuddy",
+            ),
+            (pb::AgentSourceKind::AgentSourceTrae, "trae"),
+            (pb::AgentSourceKind::AgentSourceT3Code, "t3_code"),
+        ];
+
+        assert_eq!(MAX_AGENT_SOURCES, 16);
+        assert_eq!(MAX_AGENT_SCOPES, 32);
+        assert!(MAX_AGENT_SOURCES >= SOURCES.len());
+        assert!(MAX_AGENT_SCOPES >= SOURCES.len() + 2);
+
+        for (index, (source, wire)) in SOURCES.iter().copied().enumerate() {
+            assert_eq!(source as i32, index as i32 + 1);
+            assert_eq!(
+                pb::AgentSourceKind::try_from(source as i32).unwrap(),
+                source
+            );
+            assert_eq!(validate_source(source as i32, "test source").unwrap(), source);
+            assert!(!wire.is_empty());
+        }
+        assert!(
+            validate_source(pb::AgentSourceKind::AgentSourceUnspecified as i32, "source").is_err()
+        );
+        assert!(validate_source(14, "source").is_err());
+        assert!(validate_source(-1, "source").is_err());
+
+        let hello = pb::AgentMonitorHello {
+            device_id: "host-1".into(),
+            host_generation: 1,
+            supported_sources: SOURCES
+                .iter()
+                .map(|(source, _)| *source as i32)
+                .collect(),
+            read_only: true,
+        };
+        validate_hello(&hello).unwrap();
+        let mut too_many_sources = hello;
+        too_many_sources.supported_sources =
+            vec![pb::AgentSourceKind::AgentSourceCodex as i32; MAX_AGENT_SOURCES + 1];
+        assert!(validate_hello(&too_many_sources).is_err());
+
+        let mut scopes = vec![
+            STATUS_READ_SCOPE.to_string(),
+            METADATA_READ_SCOPE.to_string(),
+        ];
+        scopes.extend(SOURCES.iter().map(|(_, wire)| (*wire).to_string()));
+        let request = pb::AgentSubscriptionRequest {
+            device_id: "observer-1".into(),
+            direction: pb::AgentDirection::HostToObserver as i32,
+            purpose: pb::AgentPurpose::StatusProjection as i32,
+            expected_revision: 0,
+            expires_at_ms: 61_000,
+            scopes,
+            nonce: vec![7; 16],
+        };
+        validate_subscribe_request(&request).unwrap();
+        let mut too_many_scopes = request;
+        too_many_scopes.scopes = vec![STATUS_READ_SCOPE.to_string(); MAX_AGENT_SCOPES + 1];
+        assert!(validate_subscribe_request(&too_many_scopes).is_err());
     }
 
     #[test]

@@ -74,8 +74,28 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
         model.onLeftClickPreferenceChanged = { [weak self] value in
             self?.setLeftClickOpensMenu(value)
         }
+        model.allowToolDisplayTitlesPreference = preferences.allowToolDisplayTitles
+        model.hideSessionTitlesPreference = preferences.hideSessionTitles
+        model.onTitlePreferencesChanged = { [weak self] allowToolTitles, hideTitles in
+            self?.setTitlePreferences(
+                allowToolDisplayTitles: allowToolTitles,
+                hideSessionTitles: hideTitles
+            )
+            self?.runtimeCoordinator?.requestHostProjectionRefresh()
+        }
         model.onDisableMonitoringRequested = { [weak self] in
             self?.setMonitoringEnabled(false)
+        }
+        model.hookConfigStatusProvider = { source in
+            AgentMonitorHookConfigInstaller.status(for: source)
+        }
+        model.installHookHandler = { [weak self] source in
+            self?.installReadOnlyHook(for: source)
+                ?? .failure("Agent 监控入口尚未就绪，未写入 Hook 配置。")
+        }
+        model.uninstallHookHandler = { [weak self] source in
+            self?.uninstallReadOnlyHook(for: source)
+                ?? .failure("Agent 监控入口尚未就绪，未移除 Hook 配置。")
         }
         model.revokeAuthorizationHandler = { [weak self] authorization in
             guard let self, let runtimeCoordinator = self.runtimeCoordinator else {
@@ -159,6 +179,65 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
             )
         }
         return model
+    }
+
+    private func installReadOnlyHook(
+        for source: AgentMonitorSource
+    ) -> AgentMonitorRuntimeActionResult {
+        do {
+            let preview = try AgentMonitorHookConfigInstaller.previewInstall(
+                for: source
+            )
+            try AgentMonitorHookConfigInstaller.apply(preview)
+            runtimeCoordinator?.requestHostProjectionRefresh()
+            return .success(
+                preview.changed
+                    ? "已备份并写入 \(source.displayName) 只读 Hook 配置；可在同一页面卸载还原。"
+                    : "\(source.displayName) 只读 Hook 已经是当前配置。"
+            )
+        } catch {
+            return .failure(
+                "写入 \(source.displayName) 只读 Hook 失败：\(Self.describeHookConfigError(error))。未覆盖现有配置。"
+            )
+        }
+    }
+
+    private func uninstallReadOnlyHook(
+        for source: AgentMonitorSource
+    ) -> AgentMonitorRuntimeActionResult {
+        do {
+            let preview = try AgentMonitorHookConfigInstaller.previewUninstall(
+                for: source
+            )
+            try AgentMonitorHookConfigInstaller.apply(preview)
+            runtimeCoordinator?.requestHostProjectionRefresh()
+            return .success(
+                preview.changed
+                    ? "已移除 \(source.displayName) 的 OpenUU 只读 Hook，并保留原有配置。"
+                    : "\(source.displayName) 没有需要移除的 OpenUU 只读 Hook。"
+            )
+        } catch {
+            return .failure(
+                "移除 \(source.displayName) 只读 Hook 失败：\(Self.describeHookConfigError(error))。"
+            )
+        }
+    }
+
+    private static func describeHookConfigError(_ error: Error) -> String {
+        switch error as? AgentMonitorHookConfigError {
+        case .unsupportedConfigShape:
+            return "当前配置结构不受支持"
+        case .invalidJSON:
+            return "现有 JSON 配置无法解析"
+        case .stalePreview:
+            return "配置在确认前已发生变化"
+        case .backupFailed:
+            return "无法创建配置备份"
+        case .writeFailed:
+            return "无法写入配置"
+        case nil:
+            return "发生未知错误"
+        }
     }
 
     // MARK: - Wiring
@@ -316,6 +395,27 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
             panelModelStorage.leftClickOpensMenuPreference = opensMenu
         }
         applyToCoordinator()
+    }
+
+    func setTitlePreferences(
+        allowToolDisplayTitles: Bool,
+        hideSessionTitles: Bool
+    ) {
+        guard preferences.allowToolDisplayTitles != allowToolDisplayTitles
+            || preferences.hideSessionTitles != hideSessionTitles else {
+            return
+        }
+        preferences.allowToolDisplayTitles = allowToolDisplayTitles
+        preferences.hideSessionTitles = hideSessionTitles
+        preferences.save(to: defaults)
+        if let panelModelStorage {
+            if panelModelStorage.allowToolDisplayTitlesPreference != allowToolDisplayTitles {
+                panelModelStorage.allowToolDisplayTitlesPreference = allowToolDisplayTitles
+            }
+            if panelModelStorage.hideSessionTitlesPreference != hideSessionTitles {
+                panelModelStorage.hideSessionTitlesPreference = hideSessionTitles
+            }
+        }
     }
 
     private func applyToCoordinator() {
