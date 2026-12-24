@@ -615,6 +615,8 @@ struct AgentMonitorEntryTests {
         let base = AgentMonitorSampleData.snapshot(at: now)
         let model = AgentMonitorPanelModel(snapshot: base, now: now)
 
+        require(AgentMonitorTaskGroup.allCases.first == .all)
+        require(model.count(for: .all) == 7)
         require(model.count(for: .pending) == 2)
         require(model.count(for: .abnormal) == 2)
         require(model.count(for: .running) == 2)
@@ -627,12 +629,21 @@ struct AgentMonitorEntryTests {
 
         let pending = model.visibleTasks(for: .pending)
         require(pending.map(\.id) == ["task-sample-approval", "task-sample-input"])
+        require(
+            Set(model.visibleTasks(for: .all).map(\.id)) == Set(base.tasks.map(\.id)),
+            "all group must include every task regardless of status"
+        )
+        require(
+            model.visibleTasks(for: .all).first?.id == "task-sample-approval",
+            "all group must keep approval wait tasks at the top"
+        )
         require(model.visibleTasks(for: .abnormal).map(\.id).sorted() == ["task-sample-failed", "task-sample-limited"])
         require(model.visibleTasks(for: .running).map(\.id).sorted() == ["task-sample-review", "task-sample-running"])
         require(model.visibleTasks(for: .ended).map(\.id) == ["task-sample-completed"])
 
         model.setSearchText("示例项目 C")
         require(model.visibleTasks(for: .running).map(\.id) == ["task-sample-running"])
+        require(model.visibleTasks(for: .all).map(\.id) == ["task-sample-running"])
         require(model.visibleTasks(for: .pending).isEmpty)
         model.setSearchText("claude")
         require(model.visibleTasks(for: .pending).map(\.id) == ["task-sample-input"])
@@ -642,10 +653,15 @@ struct AgentMonitorEntryTests {
         model.setSearchText("")
         model.setSourceFilter(.orca)
         require(model.visibleTasks(for: .running).map(\.id) == ["task-sample-running"])
+        require(
+            model.visibleTasks(for: .all).map(\.id).sorted()
+                == ["task-sample-completed", "task-sample-running"]
+        )
         require(model.visibleTasks(for: .pending).isEmpty)
         model.setSourceFilter(nil)
         model.toggleUnreadOnly()
         require(model.visibleTasks(for: .pending).count == 2)
+        require(model.visibleTasks(for: .all).count == 2)
         require(model.visibleTasks(for: .running).isEmpty)
         model.toggleUnreadOnly()
 
@@ -658,6 +674,17 @@ struct AgentMonitorEntryTests {
         require(model.selectedTaskID == "task-sample-running", "group switch should select most recently updated task")
         model.selectTask("task-sample-running")
         require(model.selectedTaskID == "task-sample-running")
+        model.selectGroup(.all)
+        require(model.selectedGroup == .all)
+        require(
+            model.selectedTaskID == "task-sample-running",
+            "switching to all must preserve the selected task"
+        )
+        model.selectGroup(.pending)
+        require(
+            model.selectedTaskID == "task-sample-approval",
+            "switching from all to a group must select a visible task in that group"
+        )
 
         let coverage = model.sourceCoverage
         require(coverage.map(\.source) == [.codex, .orca, .claudeCode, .antigravity])
@@ -3572,6 +3599,19 @@ struct AgentMonitorEntryTests {
         )
         hierarchyModel.openHost(studyKey)
         hierarchyModel.openAgent(hostKey: studyKey, source: .orca)
+        require(
+            hierarchyModel.count(for: .all) == 1,
+            "hierarchy all count must be scoped to the selected agent"
+        )
+        hierarchyModel.selectGroup(.all)
+        require(
+            hierarchyModel.hierarchyTasks(
+                hostKey: studyKey,
+                source: .orca,
+                group: .all
+            ).map(\.id) == ["task-sample-completed"],
+            "agent all group must include all tasks from that agent only"
+        )
         hierarchyModel.selectGroup(.ended)
         require(
             hierarchyModel.selectedTaskID == nil,

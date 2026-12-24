@@ -686,6 +686,8 @@ struct AgentMonitorHierarchyTaskList: View {
             return "调整搜索、来源或未读筛选后再试；不会显示样例或虚构任务。"
         }
         switch model.selectedGroup {
+        case .all:
+            return "该 Coding Agent 当前没有已同步的编码任务。"
         case .pending:
             return "该 Coding Agent 当前没有等待批准或等待回复的任务。"
         case .abnormal:

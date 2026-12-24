@@ -1,0 +1,6 @@
+launched_process_pid=77618
+loaded_bundle_version=0.12.5
+loaded_bundle_build=1210
+[10:21:31.196] [INFO ] [APP] launched version=v0.12.5 build=1210 multiHost=true scheme=main fps=45
+[10:21:31.413] [INFO ] [AGENT] runtime_started
+[10:21:31.413] [INFO ] [AGENT] approval_bridge_listening

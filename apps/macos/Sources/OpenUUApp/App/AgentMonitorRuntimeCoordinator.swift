@@ -364,7 +364,17 @@ final class AgentMonitorRuntimeCoordinator {
             _ = refreshObserverRuntimeState()
             let authorized = model.observerRuntimeObservation?.status.authorized == true
             if authorized {
-                model.reportRuntimeInfo("Host 已批准订阅；观察端授权已写入本机授权库。")
+                if model.observerAllowsSafeMetadata {
+                    model.reportRuntimeInfo("Host 已批准订阅；观察端授权已写入本机授权库。")
+                } else if model.observerNegotiatedSafeMetadata {
+                    model.reportRuntimeIssue(
+                        "Host 已批准订阅，但授权缺少 metadata.read；项目/会话名将显示为匿名别名。请重新连接并核对 Host 授权范围。"
+                    )
+                } else {
+                    model.reportRuntimeIssue(
+                        "Host 已批准订阅，但未协商安全元数据能力；项目/会话名将显示为匿名别名。请将远端 Host 升级到最新版并彻底退出重开后重新连接。"
+                    )
+                }
                 requestApprovalGrantForCodingModeIfNeeded()
             } else {
                 model.reportRuntimeIssue("Host 未批准该订阅请求；未写入授权。")

@@ -1,0 +1,83 @@
+== package digests ==
+OpenUU-AgentMonitor-LiquidGlass-arm64-r10.dmg: OK
+OpenUU-AgentMonitor-LiquidGlass-arm64-r10.zip: OK
+ 20852430 build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r10.dmg
+ 18150219 build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r10.zip
+     224 build/dist/SHA256SUMS.r10
+ 39002873 total
+== DMG integrity ==
+正在检查“Protective Master Boot Record（MBR：0）”的校验和…
+Protective Master Boot Record（MBR：0）：已验证CRC32 $FFC53E15
+正在检查“GPT Header（Primary GPT Header：1）”的校验和…
+    GPT Header（Primary GPT Header：1）：已验证CRC32 $A7FC8360
+正在检查“GPT Partition Data（Primary GPT Table：2）”的校验和…
+GPT Partition Data（Primary GPT Table：已验证CRC32 $E3FA4047
+正在检查“（Apple_Free：3）”的校验和…
+                      （Apple_Free：3）：已验证CRC32 $00000000
+正在检查“disk image（Apple_APFS：4）”的校验和…
+            disk image（Apple_APFS：4）：已验证CRC32 $1E6197B1
+正在检查“（Apple_Free：5）”的校验和…
+                      （Apple_Free：5）：已验证CRC32 $00000000
+正在检查“GPT Partition Data（Backup GPT Table：6）”的校验和…
+GPT Partition Data（Backup GPT Table：：已验证CRC32 $E3FA4047
+正在检查“GPT Header（Backup GPT Header：7）”的校验和…
+     GPT Header（Backup GPT Header：7）：已验证CRC32 $4770AECD
+已验证CRC32 $607EECB3
+hdiutil: verify: checksum of "build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r10.dmg" is VALID
+== DMG attach ==
+预计CRC32 $607EECB3
+hdiutil: WARNING: 'hdiutil attach -nobrowse -readonly -mountpoint ...' is deprecated. Please use 'diskutil image attach --mountOptions nobrowse --readOnly --mountPoint ...' instead.
+/dev/disk8          GUID_partition_scheme
+/dev/disk8s1        Apple_APFS
+/dev/disk9          EF57347C-0000-11AA-AA11-0030654
+/dev/disk9s1        	41504653-0000-11AA-AA11-0030654	/private/tmp/openuu-r10-dmg-mount
+== DMG app ==
+ren.onekb.openuu
+0.12.5
+1210
+678401851370457b73b8db0ec919cc7232c0262137f715c16d07f59ff8cf8abc  /private/tmp/openuu-r10-dmg-mount/OpenUU.app/Contents/MacOS/OpenUU
+678401851370457b73b8db0ec919cc7232c0262137f715c16d07f59ff8cf8abc  build/OpenUU.app/Contents/MacOS/OpenUU
+dmg_codesign=ok
+arm64
+== ZIP integrity ==
+Archive:  build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r10.zip
+    testing: OpenUU.app/              OK
+    testing: OpenUU.app/Contents/     OK
+    testing: OpenUU.app/Contents/_CodeSignature/   OK
+    testing: OpenUU.app/Contents/_CodeSignature/CodeResources   OK
+    testing: OpenUU.app/Contents/MacOS/   OK
+    testing: OpenUU.app/Contents/MacOS/OpenUU   OK
+    testing: OpenUU.app/Contents/Resources/   OK
+    testing: OpenUU.app/Contents/Resources/de.lproj/   OK
+    testing: OpenUU.app/Contents/Resources/de.lproj/InfoPlist.strings   OK
+    testing: OpenUU.app/Contents/Resources/zh-Hans.lproj/   OK
+    testing: OpenUU.app/Contents/Resources/zh-Hans.lproj/InfoPlist.strings   OK
+    testing: OpenUU.app/Contents/Resources/ja.lproj/   OK
+    testing: OpenUU.app/Contents/Resources/ja.lproj/InfoPlist.strings   OK
+    testing: OpenUU.app/Contents/Resources/en.lproj/   OK
+    testing: OpenUU.app/Contents/Resources/en.lproj/InfoPlist.strings   OK
+    testing: OpenUU.app/Contents/Resources/es.lproj/   OK
+    testing: OpenUU.app/Contents/Resources/es.lproj/InfoPlist.strings   OK
+    testing: OpenUU.app/Contents/Resources/BrandMark.png   OK
+    testing: OpenUU.app/Contents/Resources/AppIcon.icns   OK
+    testing: OpenUU.app/Contents/Resources/ko.lproj/   OK
+    testing: OpenUU.app/Contents/Resources/ko.lproj/InfoPlist.strings   OK
+    testing: OpenUU.app/Contents/Resources/zh-Hant.lproj/   OK
+    testing: OpenUU.app/Contents/Resources/zh-Hant.lproj/InfoPlist.strings   OK
+    testing: OpenUU.app/Contents/Resources/pt-BR.lproj/   OK
+    testing: OpenUU.app/Contents/Resources/pt-BR.lproj/InfoPlist.strings   OK
+    testing: OpenUU.app/Contents/Resources/ru.lproj/   OK
+    testing: OpenUU.app/Contents/Resources/ru.lproj/InfoPlist.strings   OK
+    testing: OpenUU.app/Contents/Resources/AppIcon.png   OK
+    testing: OpenUU.app/Contents/Resources/fr.lproj/   OK
+    testing: OpenUU.app/Contents/Resources/fr.lproj/InfoPlist.strings   OK
+    testing: OpenUU.app/Contents/Info.plist   OK
+No errors detected in compressed data of build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r10.zip.
+678401851370457b73b8db0ec919cc7232c0262137f715c16d07f59ff8cf8abc  /private/tmp/openuu-r10-zip-check/OpenUU.app/Contents/MacOS/OpenUU
+zip_codesign=ok
+== agent symbols ==
+      17
+hdiutil: WARNING: 'hdiutil detach ...' is deprecated. Please use 'diskutil eject ...' instead.
+"disk8" ejected.
+== SHA256SUMS.r10 digest ==
+0e46e6b171a9bf19c2b1dc1b28af39d423984f16af31bee3c44a1d9d6c9f7aa6  build/dist/SHA256SUMS.r10

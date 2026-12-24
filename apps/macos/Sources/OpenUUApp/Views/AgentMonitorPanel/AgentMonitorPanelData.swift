@@ -517,6 +517,7 @@ enum AgentMonitorWaitReason: String, Codable, Sendable {
 }
 
 enum AgentMonitorTaskGroup: String, CaseIterable, Codable, Identifiable, Sendable {
+    case all
     case pending
     case abnormal
     case running
@@ -526,6 +527,7 @@ enum AgentMonitorTaskGroup: String, CaseIterable, Codable, Identifiable, Sendabl
 
     var displayName: String {
         switch self {
+        case .all: return "全部"
         case .pending: return "待处理"
         case .abnormal: return "异常"
         case .running: return "运行中"
@@ -535,11 +537,16 @@ enum AgentMonitorTaskGroup: String, CaseIterable, Codable, Identifiable, Sendabl
 
     var symbolName: String {
         switch self {
+        case .all: return "list.bullet"
         case .pending: return "bell.badge"
         case .abnormal: return "exclamationmark.triangle"
         case .running: return "play.circle"
         case .ended: return "checkmark.circle"
         }
+    }
+
+    func includes(_ taskGroup: AgentMonitorTaskGroup) -> Bool {
+        self == .all || self == taskGroup
     }
 }
 

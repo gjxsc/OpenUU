@@ -1,0 +1,47 @@
+== build artifact ==
+2026-12-24 10:20:48 +0000 96 build/OpenUU.app
+2026-12-24 10:20:48 +0000 48043616 build/OpenUU.app/Contents/MacOS/OpenUU
+  "CFBundleIdentifier" => "ren.onekb.openuu"
+  "CFBundleShortVersionString" => "0.12.5"
+  "CFBundleVersion" => "1210"
+  "LSMinimumSystemVersion" => "14.0"
+archs=arm64
+binary_sha256=678401851370457b73b8db0ec919cc7232c0262137f715c16d07f59ff8cf8abc
+build/OpenUU.app: valid on disk
+build/OpenUU.app: satisfies its Designated Requirement
+Executable=/Volumes/wjyp/yc/OpenUU/build/OpenUU.app/Contents/MacOS/OpenUU
+Identifier=ren.onekb.openuu
+Format=app bundle with Mach-O thin (arm64)
+CodeDirectory v=20400 size=93865 flags=0x2(adhoc) hashes=2927+3 location=embedded
+Signature=adhoc
+Info.plist entries=18
+TeamIdentifier=not set
+Sealed Resources version=2 rules=13 files=13
+Internal requirements count=0 size=12
+Total signatures=1
+Chosen signature=1
+== agent symbols ==
+000000010052c97c T _openuu_agent_accept_hello
+000000010052d0c4 T _openuu_agent_approve_approval_grant
+000000010052dc48 T _openuu_agent_approve_coding_grant
+000000010052dcc8 T _openuu_agent_approve_grant
+000000010052dd48 T _openuu_agent_configure_host
+000000010052ded4 T _openuu_agent_connect_client
+000000010052e260 T _openuu_agent_decode_approval_frame_json
+000000010052ea50 T _openuu_agent_decode_projection_frame_json
+000000010052f0f0 T _openuu_agent_disconnect
+000000010052f10c T _openuu_agent_grants_json
+000000010052f5dc T _openuu_agent_pending_approval_grant_json
+000000010053036c T _openuu_agent_pending_subscription_json
+0000000100531354 T _openuu_agent_reject_approval_grant
+0000000100531950 T _openuu_agent_reject_grant
+0000000100531ee4 T _openuu_agent_request_approval_grant
+00000001005328a4 T _openuu_agent_request_subscription
+0000000100533164 T _openuu_agent_resolve_approval_decision_json
+0000000100534354 T _openuu_agent_revoke_grant
+0000000100534e6c T _openuu_agent_send_approval_decision_json
+0000000100535644 T _openuu_agent_send_approval_request_json
+000000010053604c T _openuu_agent_send_frame
+0000000100536604 T _openuu_agent_send_projection_snapshot_json
+00000001005369c4 T _openuu_agent_status_json
+0000000100538754 T _openuu_agent_withdraw_approval_json

@@ -507,6 +507,15 @@ struct AgentMonitorPanelUIHarness {
         RunLoop.main.run(until: Date().addingTimeInterval(0.4))
         require(model.selectedAgentSource == .codex, "agent drill-down must select the source")
         require(model.selectedGroup == .pending, "agent list opens on a non-empty group")
+        require(model.count(for: .all) == 5, "all tab must count every task for the selected agent")
+        require(
+            model.hierarchyTasks(
+                hostKey: "书房 Mac",
+                source: .codex,
+                group: .all
+            ).count == 5,
+            "codex all tab must include all five tasks for that agent"
+        )
         requireFixedSize(panel, expected: expectedSize, label: "hierarchy tasks")
         snapshot(
             contentView,
@@ -521,6 +530,24 @@ struct AgentMonitorPanelUIHarness {
             contentView,
             to: outputDirectory.appendingPathComponent("harness-hierarchy-tasks-running.png"),
             label: "hierarchy tasks running"
+        )
+
+        model.selectGroup(.all)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        require(model.selectedGroup == .all, "all tab must be selectable")
+        require(
+            model.selectedTaskID == nil,
+            "selecting the all tab must wait for an explicit task click"
+        )
+        require(
+            model.visibleTasks(for: .all).count == fixture.tasks.count,
+            "all tab must expose the complete task list"
+        )
+        requireFixedSize(panel, expected: expectedSize, label: "hierarchy tasks all")
+        snapshot(
+            contentView,
+            to: outputDirectory.appendingPathComponent("harness-hierarchy-tasks-all.png"),
+            label: "hierarchy tasks all"
         )
 
         model.selectGroup(.ended)

@@ -234,13 +234,23 @@ final class AgentMonitorPanelModel: ObservableObject {
     }
 
     var groupCounts: [AgentMonitorTaskGroup: Int] {
+        let scopedTasks: [AgentMonitorTask]
+        if let hostKey = selectedHostKey,
+           let source = selectedAgentSource {
+            scopedTasks = snapshot.tasks.filter {
+                $0.hostAlias == hostKey && $0.source == source
+            }
+        } else {
+            scopedTasks = snapshot.tasks
+        }
         var counts: [AgentMonitorTaskGroup: Int] = [:]
         for group in AgentMonitorTaskGroup.allCases {
             counts[group] = 0
         }
-        for task in snapshot.tasks {
+        for task in scopedTasks {
             counts[task.group, default: 0] += 1
         }
+        counts[.all] = scopedTasks.count
         return counts
     }
 
@@ -251,7 +261,7 @@ final class AgentMonitorPanelModel: ObservableObject {
     func visibleTasks(for group: AgentMonitorTaskGroup) -> [AgentMonitorTask] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let filtered = snapshot.tasks.filter { task in
-            guard task.group == group else {
+            guard group.includes(task.group) else {
                 return false
             }
             if let sourceFilter, task.source != sourceFilter {
@@ -278,18 +288,7 @@ final class AgentMonitorPanelModel: ObservableObject {
             return searchable.contains { $0.lowercased().contains(query) }
         }
         return filtered.sorted { lhs, rhs in
-            if group == .pending, lhs.phase != rhs.phase {
-                if lhs.phase == .waitingApproval {
-                    return true
-                }
-                if rhs.phase == .waitingApproval {
-                    return false
-                }
-            }
-            if lhs.updatedAt != rhs.updatedAt {
-                return lhs.updatedAt > rhs.updatedAt
-            }
-            return lhs.id < rhs.id
+            taskSortPrecedes(lhs, rhs, group: group)
         }
     }
 
@@ -561,25 +560,32 @@ final class AgentMonitorPanelModel: ObservableObject {
             guard task.hostAlias == hostKey,
                   task.source == source,
                   taskMatchesCurrentFilters(task, query: query),
-                  task.group == targetGroup else {
+                  targetGroup.includes(task.group) else {
                 return false
             }
             return true
         }
         return filtered.sorted { lhs, rhs in
-            if targetGroup == .pending, lhs.phase != rhs.phase {
-                if lhs.phase == .waitingApproval {
-                    return true
-                }
-                if rhs.phase == .waitingApproval {
-                    return false
-                }
-            }
-            if lhs.updatedAt != rhs.updatedAt {
-                return lhs.updatedAt > rhs.updatedAt
-            }
-            return lhs.id < rhs.id
+            taskSortPrecedes(lhs, rhs, group: targetGroup)
         }
+    }
+
+    private func taskSortPrecedes(
+        _ lhs: AgentMonitorTask,
+        _ rhs: AgentMonitorTask,
+        group: AgentMonitorTaskGroup
+    ) -> Bool {
+        if group == .pending || group == .all {
+            let lhsWaitingApproval = lhs.phase == .waitingApproval
+            let rhsWaitingApproval = rhs.phase == .waitingApproval
+            if lhsWaitingApproval != rhsWaitingApproval {
+                return lhsWaitingApproval
+            }
+        }
+        if lhs.updatedAt != rhs.updatedAt {
+            return lhs.updatedAt > rhs.updatedAt
+        }
+        return lhs.id < rhs.id
     }
 
     func openHost(_ hostKey: String) {
@@ -848,7 +854,7 @@ final class AgentMonitorPanelModel: ObservableObject {
                 && $0.hostAlias == hostKey
                 && $0.source == source
         }
-        if agentTasks.contains(where: { $0.group == selectedGroup }) {
+        if agentTasks.contains(where: { selectedGroup.includes($0.group) }) {
             return
         }
         if let fallback = [AgentMonitorTaskGroup.pending, .running, .abnormal, .ended]
@@ -1203,6 +1209,25 @@ final class AgentMonitorPanelModel: ObservableObject {
         }
     }
 
+    var observerNegotiatedSafeMetadata: Bool {
+        guard let status = observerRuntimeObservation?.status else {
+            return false
+        }
+        return AgentMonitorSafeMetadataPolicy.supportsSafeMetadata(status)
+    }
+
+    var observerAllowsSafeMetadata: Bool {
+        guard let status = observerRuntimeObservation?.status else {
+            return false
+        }
+        return AgentMonitorSafeMetadataPolicy.allowsLabels(
+            status: status,
+            authorizations: snapshot.authorizations,
+            role: .observer,
+            now: referenceTime
+        )
+    }
+
     // MARK: - UI Selection & Filters
 
     func selectSection(_ section: AgentMonitorPanelSection) {
@@ -1214,7 +1239,7 @@ final class AgentMonitorPanelModel: ObservableObject {
 
     func selectGroup(_ group: AgentMonitorTaskGroup) {
         selectedGroup = group
-        if let selectedTask, selectedTask.group != group {
+        if let selectedTask, !group.includes(selectedTask.group) {
             selectedTaskID = nil
         }
         if !isTaskHierarchyLeafActive {
@@ -2131,7 +2156,7 @@ final class AgentMonitorPanelModel: ObservableObject {
         let previousStreamID = snapshot.streamID
         let previousTaskIDs = Set(snapshot.tasks.map(\.id))
         let previousSelectedGroupHadTasks = snapshot.tasks.contains {
-            $0.group == selectedGroup
+            selectedGroup.includes($0.group)
         }
         let previousActionableIDs = Set(
             AgentMonitorActionableBadge.actionableTasks(
@@ -2259,7 +2284,7 @@ final class AgentMonitorPanelModel: ObservableObject {
             .map(\.id)
         )
         let previousSelectedGroupHadTasks = snapshot.tasks.contains {
-            $0.group == selectedGroup
+            selectedGroup.includes($0.group)
         }
 
         var updated = snapshot
@@ -2434,7 +2459,7 @@ final class AgentMonitorPanelModel: ObservableObject {
     ) {
         guard shouldSwitchWhenCurrentGroupEmpty,
               !tasks.isEmpty,
-              !tasks.contains(where: { $0.group == selectedGroup }),
+              !tasks.contains(where: { selectedGroup.includes($0.group) }),
               let fallback = [AgentMonitorTaskGroup.pending, .running, .abnormal, .ended]
                   .first(where: { group in tasks.contains { $0.group == group } }) else {
             return
@@ -2457,7 +2482,7 @@ final class AgentMonitorPanelModel: ObservableObject {
 
     private func selectFirstAvailableTaskInCurrentGroup(clearUnread: Bool) {
         guard selectedTaskID == nil
-                || !(selectedTask.map { $0.group == selectedGroup } ?? false) else {
+                || !(selectedTask.map { selectedGroup.includes($0.group) } ?? false) else {
             return
         }
         let first = contextVisibleTasks(for: selectedGroup).first
@@ -2468,7 +2493,7 @@ final class AgentMonitorPanelModel: ObservableObject {
     }
 
     private func ensureSelectionAvailable(clearUnread: Bool) {
-        if let selectedTask, selectedTask.group == selectedGroup {
+        if let selectedTask, selectedGroup.includes(selectedTask.group) {
             if let leaf = leafVisibleTasks(for: selectedGroup) {
                 if leaf.contains(where: { $0.id == selectedTask.id }) {
                     return
