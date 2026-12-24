@@ -700,6 +700,8 @@ struct AgentMonitorTask: Identifiable, Codable, Equatable, Sendable {
     let authorizationRevision: Int
     let turns: [AgentMonitorTurn]
     let timeline: [AgentMonitorTimelineEvent]
+    var projectLabel: String? = nil
+    var taskLabel: String? = nil
 
     var group: AgentMonitorTaskGroup {
         switch resolution {
@@ -710,8 +712,26 @@ struct AgentMonitorTask: Identifiable, Codable, Equatable, Sendable {
         }
     }
 
+    var displayProjectName: String {
+        if case .valid(let label) = AgentMonitorCodexMetadataStore.validateDisplayLabel(
+            projectLabel
+        ) {
+            return label
+        }
+        return projectAlias
+    }
+
+    var displayTaskName: String {
+        if case .valid(let label) = AgentMonitorCodexMetadataStore.validateDisplayLabel(
+            taskLabel
+        ) {
+            return label
+        }
+        return sessionAlias
+    }
+
     var title: String {
-        "\(projectAlias) · \(sessionAlias)"
+        "\(displayProjectName) · \(displayTaskName)"
     }
 
     var isActionableCandidate: Bool {
@@ -810,6 +830,7 @@ struct AgentMonitorAuthorization: Identifiable, Codable, Equatable, Sendable {
     var revokedAt: Date?
     var revokedReason: String?
     var runtimeRole: AgentMonitorRuntimeRole? = nil
+    var hostDeviceID: String? = nil
 
     var isRevoked: Bool {
         revokedAt != nil
@@ -817,6 +838,10 @@ struct AgentMonitorAuthorization: Identifiable, Codable, Equatable, Sendable {
 
     var scopeSummary: String {
         scopes.isEmpty ? "未声明范围" : scopes.joined(separator: "、")
+    }
+
+    func includes(scope: String) -> Bool {
+        scopes.contains(scope)
     }
 
     func isValid(at now: Date) -> Bool {
@@ -837,6 +862,44 @@ struct AgentMonitorAuthorization: Identifiable, Codable, Equatable, Sendable {
             return .muted
         }
         return .active
+    }
+}
+
+enum AgentMonitorSafeMetadataPolicy {
+    static let safeMetadataFeatureBit = 1 << 6
+    static let metadataReadScope = "metadata.read"
+
+    static func supportsSafeMetadata(_ status: AgentMonitorRuntimeStatus) -> Bool {
+        guard let features = status.negotiatedFeatures else {
+            return false
+        }
+        return (features & safeMetadataFeatureBit) != 0
+    }
+
+    static func allowsLabels(
+        status: AgentMonitorRuntimeStatus,
+        authorizations: [AgentMonitorAuthorization],
+        role: AgentMonitorRuntimeRole,
+        now: Date
+    ) -> Bool {
+        guard status.connected,
+              status.logicalOpen,
+              status.authorized,
+              supportsSafeMetadata(status),
+              let grantID = status.grantID,
+              !grantID.isEmpty,
+              let revision = status.grantRevision else {
+            return false
+        }
+        guard let authorization = authorizations.first(where: {
+            $0.id == grantID
+                && $0.revision == revision
+                && $0.runtimeRole == role
+                && $0.isValid(at: now)
+        }) else {
+            return false
+        }
+        return authorization.includes(scope: metadataReadScope)
     }
 }
 

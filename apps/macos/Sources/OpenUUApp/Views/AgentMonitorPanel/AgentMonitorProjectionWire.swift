@@ -26,6 +26,8 @@ struct AgentMonitorProjectionTaskPayload: Decodable, Equatable, Sendable {
     let lastProgressAtMs: UInt64
     let actionable: Bool
     let stale: Bool
+    var projectLabel: String? = nil
+    var taskLabel: String? = nil
 }
 
 struct AgentMonitorProjectionNotificationPayload: Decodable, Equatable, Sendable {
@@ -109,6 +111,7 @@ struct AgentMonitorProjectionMappingContext: Equatable, Sendable {
     let connection: AgentMonitorConnectionSummary
     let notifications: [AgentMonitorNotificationReference]
     let now: Date
+    let allowsSafeMetadata: Bool
 
     init(
         preferredAuthorizationID: String? = nil,
@@ -116,7 +119,8 @@ struct AgentMonitorProjectionMappingContext: Equatable, Sendable {
         authorizations: [AgentMonitorAuthorization],
         connection: AgentMonitorConnectionSummary,
         notifications: [AgentMonitorNotificationReference] = [],
-        now: Date = Date()
+        now: Date = Date(),
+        allowsSafeMetadata: Bool = false
     ) {
         self.preferredAuthorizationID = preferredAuthorizationID
         self.preferredAuthorizationRevision = preferredAuthorizationRevision
@@ -124,6 +128,7 @@ struct AgentMonitorProjectionMappingContext: Equatable, Sendable {
         self.connection = connection
         self.notifications = notifications
         self.now = now
+        self.allowsSafeMetadata = allowsSafeMetadata
     }
 }
 
@@ -131,6 +136,8 @@ enum AgentMonitorProjectionWireMapper {
     private struct AuthorizationIdentity {
         let id: String
         let revision: Int
+        let hasMetadataScope: Bool
+        let hostAlias: String
 
         func isValid(in authorizations: [AgentMonitorAuthorization], at now: Date) -> Bool {
             authorizations.contains {
@@ -208,7 +215,14 @@ enum AgentMonitorProjectionWireMapper {
                   isEligibleObserverAuthorization(authorization, at: context.now) else {
                 return nil
             }
-            return AuthorizationIdentity(id: id, revision: revision)
+            return AuthorizationIdentity(
+                id: id,
+                revision: revision,
+                hasMetadataScope: authorization.scopes.contains(
+                    AgentMonitorSafeMetadataPolicy.metadataReadScope
+                ),
+                hostAlias: authorization.hostAlias
+            )
         }
         guard let authorization = context.authorizations.first(where: {
             isEligibleObserverAuthorization($0, at: context.now)
@@ -217,7 +231,11 @@ enum AgentMonitorProjectionWireMapper {
         }
         return AuthorizationIdentity(
             id: authorization.id,
-            revision: authorization.revision
+            revision: authorization.revision,
+            hasMetadataScope: authorization.scopes.contains(
+                AgentMonitorSafeMetadataPolicy.metadataReadScope
+            ),
+            hostAlias: authorization.hostAlias
         )
     }
 
@@ -318,6 +336,13 @@ enum AgentMonitorProjectionWireMapper {
             default:
                 nil
             }
+            guard case .valid(let projectLabel, let taskLabel) = mapTaskLabels(
+                payload,
+                identity: identity,
+                context: context
+            ) else {
+                return nil
+            }
             let turn = AgentMonitorTurn(
                 id: payload.turnId,
                 number: 1,
@@ -335,11 +360,16 @@ enum AgentMonitorProjectionWireMapper {
                 waitReason: waitReason,
                 confidence: confidence
             )
+            let authorizationHostAlias = identity.hostAlias
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedHostAlias = authorizationHostAlias.isEmpty
+                ? payload.hostAlias
+                : authorizationHostAlias
             result.append(
                 AgentMonitorTask(
                     id: payload.taskId,
                     source: source,
-                    hostAlias: payload.hostAlias,
+                    hostAlias: resolvedHostAlias,
                     projectAlias: payload.projectAlias,
                     sessionAlias: payload.sessionAlias,
                     phase: phase,
@@ -355,11 +385,58 @@ enum AgentMonitorProjectionWireMapper {
                     authorizationID: identity.id,
                     authorizationRevision: identity.revision,
                     turns: [turn],
-                    timeline: [timeline]
+                    timeline: [timeline],
+                    projectLabel: projectLabel,
+                    taskLabel: taskLabel
                 )
             )
         }
         return result
+    }
+
+    private enum TaskLabelMapping {
+        case valid(projectLabel: String?, taskLabel: String?)
+        case invalid
+    }
+
+    private static func mapTaskLabels(
+        _ payload: AgentMonitorProjectionTaskPayload,
+        identity: AuthorizationIdentity,
+        context: AgentMonitorProjectionMappingContext
+    ) -> TaskLabelMapping {
+        let projectResult = AgentMonitorCodexMetadataStore.validateDisplayLabel(
+            payload.projectLabel
+        )
+        let taskResult = AgentMonitorCodexMetadataStore.validateDisplayLabel(
+            payload.taskLabel
+        )
+
+        let projectLabel: String?
+        switch projectResult {
+        case .absent:
+            projectLabel = nil
+        case .valid(let value):
+            projectLabel = value
+        case .invalid:
+            return .invalid
+        }
+
+        let taskLabel: String?
+        switch taskResult {
+        case .absent:
+            taskLabel = nil
+        case .valid(let value):
+            taskLabel = value
+        case .invalid:
+            return .invalid
+        }
+
+        if projectLabel != nil || taskLabel != nil {
+            guard context.allowsSafeMetadata, identity.hasMetadataScope else {
+                return .invalid
+            }
+        }
+        return .valid(projectLabel: projectLabel, taskLabel: taskLabel)
     }
 
     private static func mapSource(_ value: String) -> AgentMonitorSource? {

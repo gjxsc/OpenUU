@@ -20,6 +20,9 @@ final class AgentMonitorRuntimeCoordinator {
     private var lastLoggedRuntimeErrorAt: Date?
     private var didReportStaleBundle = false
     private var codexCollector: AgentMonitorCodexCollector?
+    private var hostApprovalBroker: AgentMonitorApprovalHostBroker?
+    private var hostApprovalSocketServer: AgentMonitorApprovalSocketServer?
+    private var didRequestObserverApprovalGrant = false
     private let projectionQueue = DispatchQueue(
         label: "ren.onekb.openuu.agent-projection",
         qos: .utility
@@ -46,6 +49,7 @@ final class AgentMonitorRuntimeCoordinator {
         isStarted = true
         lastReportedRuntimeError = nil
         OpenUULogger.shared.info("AGENT", "runtime_started")
+        startHostApprovalBridgeIfNeeded()
 
         let configureCode = hostBridge.configureAgentHost(true) { [weak self] frameJSON in
             MainActor.assumeIsolated {
@@ -69,6 +73,8 @@ final class AgentMonitorRuntimeCoordinator {
         isStarted = false
         resetCodingModeState()
         resetHostProjectionCollector()
+        stopHostApprovalBridge()
+        didRequestObserverApprovalGrant = false
         pollTask?.cancel()
         pollTask = nil
 
@@ -143,17 +149,61 @@ final class AgentMonitorRuntimeCoordinator {
         }
         let grantsJSON = hostBridge.agentGrantsJSON()
         let pendingJSON = hostBridge.agentPendingSubscriptionJSON()
+        let now = Date()
         let applied = model.applyHostRuntimeState(
             statusJSON: statusJSON,
             grantsJSON: grantsJSON,
             pendingJSON: pendingJSON,
-            now: Date()
+            now: now
+        )
+        _ = model.applyHostPendingApprovalGrantJSON(
+            hostBridge.agentPendingApprovalGrantJSON(),
+            now: now
         )
         if applied {
             lastReportedRuntimeError = nil
             updateHostProjectionRuntimeState()
         }
         return applied
+    }
+
+    private func startHostApprovalBridgeIfNeeded() {
+        guard hostApprovalBroker == nil,
+              hostApprovalSocketServer == nil else {
+            return
+        }
+        let broker = AgentMonitorApprovalHostBroker()
+        let bridge = hostBridge
+        broker.configure(
+            sendRequest: { requestJSON in
+                bridge.sendAgentApprovalRequestJSON(requestJSON)
+            },
+            withdrawRequest: { approvalID in
+                _ = bridge.withdrawAgentApproval(
+                    approvalID: approvalID,
+                    reasonCode: "expired"
+                )
+            }
+        )
+        let server = AgentMonitorApprovalSocketServer { payload in
+            broker.submit(payload)
+        }
+        hostApprovalBroker = broker
+        hostApprovalSocketServer = server
+        guard server.start() else {
+            model.reportRuntimeIssue(
+                "无法启动本机审批桥接；远程审批将保持不可用。"
+            )
+            return
+        }
+        OpenUULogger.shared.info("AGENT", "approval_bridge_listening")
+    }
+
+    private func stopHostApprovalBridge() {
+        hostApprovalSocketServer?.stop()
+        hostApprovalSocketServer = nil
+        hostApprovalBroker?.clearHandlers()
+        hostApprovalBroker = nil
     }
 
     private func refreshObserverRuntimeState() -> Bool {
@@ -221,8 +271,56 @@ final class AgentMonitorRuntimeCoordinator {
             refreshRuntimeState()
         case 15, 16:
             _ = refreshHostRuntimeState()
+        case 22:
+            handleHostApprovalDecisionFrame(frame)
+            _ = refreshHostRuntimeState()
         default:
             _ = refreshHostRuntimeState()
+        }
+    }
+
+    private func handleHostApprovalDecisionFrame(
+        _ frame: AgentMonitorFrameEnvelope
+    ) {
+        guard let b64 = frame.frameProtobufB64,
+              let frameData = Data(base64Encoded: b64),
+              let decodedJSON = hostBridge.decodeAgentApprovalFrameJSON(
+                  frameTag: 22,
+                  frameBytes: frameData
+              ) else {
+            reportRuntimeErrorOnce(
+                "无法解码远端审批决定；已拒绝执行。",
+                logCode: "host_approval_decode"
+            )
+            return
+        }
+        let approvalID = AgentMonitorApprovalFrameDecoder.decodeDecisionApprovalID(
+            decodedJSON
+        )
+        guard let resolvedJSON = hostBridge.resolveAgentApprovalDecisionJSON(
+            decodedJSON
+        ),
+            let result = AgentMonitorApprovalWireCodec.decodeResult(resolvedJSON) else {
+            if let approvalID, !approvalID.isEmpty {
+                hostApprovalBroker?.resolve(
+                    AgentMonitorApprovalResult(
+                        approvalID: approvalID,
+                        choice: nil,
+                        status: .rejectedUnavailable,
+                        resolvedAtMS: nil,
+                        revision: nil
+                    )
+                )
+            }
+            reportRuntimeErrorOnce(
+                "远端审批决定未通过核心校验；审批保持失败关闭。",
+                logCode: "host_approval_resolve"
+            )
+            return
+        }
+        hostApprovalBroker?.resolve(result)
+        if result.status == .deliveryFailed {
+            model.reportRuntimeInfo("审批结果发送失败；请求保持待处理，可稍后重试。")
         }
     }
 
@@ -267,6 +365,7 @@ final class AgentMonitorRuntimeCoordinator {
             let authorized = model.observerRuntimeObservation?.status.authorized == true
             if authorized {
                 model.reportRuntimeInfo("Host 已批准订阅；观察端授权已写入本机授权库。")
+                requestApprovalGrantForCodingModeIfNeeded()
             } else {
                 model.reportRuntimeIssue("Host 未批准该订阅请求；未写入授权。")
             }
@@ -284,9 +383,128 @@ final class AgentMonitorRuntimeCoordinator {
             _ = refreshObserverRuntimeState()
             reconcileCodingModeWithRuntime()
             handleObserverProjectionFrame(frame)
+        case 21:
+            handleObserverApprovalRequestFrame(frame)
+        case 23:
+            handleObserverApprovalResultFrame(frame)
+        case 24:
+            handleObserverApprovalWithdrawFrame(frame)
         default:
             _ = refreshObserverRuntimeState()
         }
+    }
+
+    private func requestApprovalGrantForCodingModeIfNeeded() {
+        guard codingModeDeviceID != nil,
+              !didRequestObserverApprovalGrant,
+              model.canRequestObserverApprovalGrant,
+              let observerBridge else {
+            return
+        }
+        didRequestObserverApprovalGrant = true
+        let code = observerBridge.requestAgentApprovalGrant(ttlMS: 240_000)
+        _ = refreshObserverRuntimeState()
+        if code == 0 {
+            model.reportRuntimeInfo(
+                "已申请远程审批授权（最长 4 分钟）；等待 Host 明确批准后生效。"
+            )
+        } else {
+            model.reportRuntimeInfo(
+                "远程审批授权尚未可用：\(Self.describeError(code))。"
+            )
+        }
+    }
+
+    private func decodedApprovalFrameJSON(
+        _ frame: AgentMonitorFrameEnvelope,
+        bridge: OpenUUBridge
+    ) -> String? {
+        guard let b64 = frame.frameProtobufB64,
+              let frameData = Data(base64Encoded: b64) else {
+            return nil
+        }
+        return bridge.decodeAgentApprovalFrameJSON(
+            frameTag: UInt32(frame.frameTag),
+            frameBytes: frameData
+        )
+    }
+
+    private func handleObserverApprovalRequestFrame(
+        _ frame: AgentMonitorFrameEnvelope
+    ) {
+        guard let observerBridge,
+              let decodedJSON = decodedApprovalFrameJSON(
+                  frame,
+                  bridge: observerBridge
+              ),
+              let request = AgentMonitorApprovalFrameDecoder.decodeRequestFrame(
+                  decodedJSON
+              ) else {
+            reportRuntimeErrorOnce(
+                "远端审批请求格式无效；已忽略。",
+                logCode: "observer_approval_request_decode"
+            )
+            return
+        }
+        guard let status = model.observerRuntimeObservation?.status,
+              status.connected,
+              status.logicalOpen,
+              status.authorized,
+              model.hasActiveApprovalGrant else {
+            reportRuntimeErrorOnce(
+                "收到审批请求但缺少有效 NativeAction 授权；已拒绝展示。",
+                logCode: "observer_approval_request_auth"
+            )
+            return
+        }
+        if model.upsertApprovalRequest(request) {
+            model.reportRuntimeInfo(
+                "收到远端审批请求：\(request.kind.displayName)。请在“授权”中核对后决定。"
+            )
+        }
+    }
+
+    private func handleObserverApprovalResultFrame(
+        _ frame: AgentMonitorFrameEnvelope
+    ) {
+        guard let observerBridge,
+              let decodedJSON = decodedApprovalFrameJSON(
+                  frame,
+                  bridge: observerBridge
+              ),
+              let result = AgentMonitorApprovalFrameDecoder.decodeResultFrame(
+                  decodedJSON
+              ) else {
+            reportRuntimeErrorOnce(
+                "远端审批回执格式无效；未更新审批状态。",
+                logCode: "observer_approval_result_decode"
+            )
+            return
+        }
+        model.applyApprovalResult(result)
+    }
+
+    private func handleObserverApprovalWithdrawFrame(
+        _ frame: AgentMonitorFrameEnvelope
+    ) {
+        guard let observerBridge,
+              let decodedJSON = decodedApprovalFrameJSON(
+                  frame,
+                  bridge: observerBridge
+              ),
+              let withdraw = AgentMonitorApprovalFrameDecoder.decodeWithdrawFrame(
+                  decodedJSON
+              ) else {
+            reportRuntimeErrorOnce(
+                "远端审批撤回格式无效；未更新审批状态。",
+                logCode: "observer_approval_withdraw_decode"
+            )
+            return
+        }
+        model.withdrawApprovalRequest(
+            approvalID: withdraw.approvalID,
+            reasonCode: withdraw.reasonCode
+        )
     }
 
     private func handleObserverStatus(_ message: String) {
@@ -342,7 +560,13 @@ final class AgentMonitorRuntimeCoordinator {
             authorizations: model.snapshot.authorizations,
             connection: model.snapshot.connection,
             notifications: model.snapshot.notifications,
-            now: now
+            now: now,
+            allowsSafeMetadata: AgentMonitorSafeMetadataPolicy.allowsLabels(
+                status: status,
+                authorizations: model.snapshot.authorizations,
+                role: .observer,
+                now: now
+            )
         )
         switch payload {
         case .snapshot(let snapshotPayload):
@@ -389,6 +613,89 @@ final class AgentMonitorRuntimeCoordinator {
     }
 
     // MARK: - Host approval/revoke actions
+
+    func approvePendingApprovalGrant() -> AgentMonitorRuntimeActionResult {
+        guard model.pendingApprovalGrantIsActive else {
+            return .failure("审批授权请求已失效，未执行批准。")
+        }
+        let hookStatus = AgentMonitorApprovalHookConfigInstaller.status()
+        var installedHookNow = false
+        do {
+            if !hookStatus.isInstalled {
+                let preview = try AgentMonitorApprovalHookConfigInstaller.previewInstall()
+                try AgentMonitorApprovalHookConfigInstaller.apply(preview)
+                installedHookNow = preview.addedHookCount > 0
+                if preview.addedHookCount > 0 {
+                    OpenUULogger.shared.info("AGENT", "approval_hook_installed")
+                }
+            }
+        } catch {
+            return .failure("无法安装本机 Codex 审批 Hook，未授予远程审批权限。")
+        }
+        let code = hostBridge.approveAgentApprovalGrant()
+        if code != 0, installedHookNow {
+            if let rollback = try? AgentMonitorApprovalHookConfigInstaller.previewUninstall() {
+                try? AgentMonitorApprovalHookConfigInstaller.apply(rollback)
+            }
+        }
+        _ = refreshHostRuntimeState()
+        guard code == 0 else {
+            return .failure("批准远程审批授权失败：\(Self.describeError(code))")
+        }
+        return .success("已批准远程审批授权并安装本机 Codex Hook；请重新打开 Codex 会话使 Hook 生效。")
+    }
+
+    func rejectPendingApprovalGrant() -> AgentMonitorRuntimeActionResult {
+        guard model.pendingApprovalGrant != nil else {
+            return .failure("当前没有待处理的远程审批授权请求。")
+        }
+        let code = hostBridge.rejectAgentApprovalGrant(reasonCode: "user_denied")
+        _ = refreshHostRuntimeState()
+        guard code == 0 else {
+            return .failure("拒绝远程审批授权失败：\(Self.describeError(code))")
+        }
+        return .success("已拒绝观察端的远程审批授权；未授予任何审批能力。")
+    }
+
+    func requestObserverApprovalGrant(
+        ttlMS: UInt64
+    ) -> AgentMonitorRuntimeActionResult {
+        guard let observerBridge else {
+            return .failure("当前没有已创建的观察端运行时，未申请审批授权。")
+        }
+        guard model.canRequestObserverApprovalGrant else {
+            return .failure("观察端未授权、未协商审批能力或已有有效审批授权。")
+        }
+        let code = observerBridge.requestAgentApprovalGrant(ttlMS: ttlMS)
+        _ = refreshObserverRuntimeState()
+        guard code == 0 else {
+            return .failure("申请远程审批授权失败：\(Self.describeError(code))")
+        }
+        return .success("已向 Host 申请远程审批授权；等待 Host 明确批准。")
+    }
+
+    func sendApprovalDecision(
+        _ payload: AgentMonitorApprovalDecisionPayload
+    ) -> AgentMonitorRuntimeActionResult {
+        guard let observerBridge else {
+            return .failure("观察端运行时尚未就绪，未发送审批决定。")
+        }
+        guard let status = model.observerRuntimeObservation?.status,
+              status.connected,
+              status.logicalOpen,
+              status.authorized,
+              model.hasActiveApprovalGrant else {
+            return .failure("远程审批授权无效或已过期，未发送决定。")
+        }
+        guard let json = AgentMonitorApprovalWireCodec.encodeDecision(payload) else {
+            return .failure("审批决定编码失败，未发送。")
+        }
+        let code = observerBridge.sendAgentApprovalDecisionJSON(json)
+        guard code == 0 else {
+            return .failure("发送审批决定失败：\(Self.describeError(code))")
+        }
+        return .success("已发送审批决定；等待 Host 回执，不会自动重试。")
+    }
 
     func approvePendingSubscription(
         _ pending: AgentMonitorPendingSubscription
@@ -603,7 +910,22 @@ final class AgentMonitorRuntimeCoordinator {
     private func makeHostCodexCollector() -> AgentMonitorCodexCollector {
         let streamID = "codex-jsonl-\(UUID().uuidString.lowercased())"
         return AgentMonitorCodexCollector(
-            configuration: AgentMonitorCodexCollectorConfiguration(streamID: streamID)
+            configuration: AgentMonitorCodexCollectorConfiguration(
+                streamID: streamID,
+                metadataStore: AgentMonitorCodexMetadataStore()
+            )
+        )
+    }
+
+    private func hostSafeMetadataAllowed() -> Bool {
+        guard let status = model.hostRuntimeObservation?.status else {
+            return false
+        }
+        return AgentMonitorSafeMetadataPolicy.allowsLabels(
+            status: status,
+            authorizations: model.snapshot.authorizations,
+            role: .host,
+            now: model.referenceTime
         )
     }
 
@@ -636,9 +958,10 @@ final class AgentMonitorRuntimeCoordinator {
             return
         }
         let generation = projectionGeneration
+        let includeMetadata = hostSafeMetadataAllowed()
         projectionPollScheduled = true
         projectionQueue.async { [weak self, collector] in
-            let snapshotJSON = collector.poll()
+            let snapshotJSON = collector.poll(includeMetadata: includeMetadata)
             Task { @MainActor [weak self] in
                 self?.finishHostProjectionPoll(
                     generation: generation,
@@ -698,6 +1021,7 @@ final class AgentMonitorRuntimeCoordinator {
     private func resetCodingModeState() {
         codingModeTimeoutTask?.cancel()
         codingModeTimeoutTask = nil
+        didRequestObserverApprovalGrant = false
         applyCodingMode(deviceID: nil, phase: .idle)
     }
 

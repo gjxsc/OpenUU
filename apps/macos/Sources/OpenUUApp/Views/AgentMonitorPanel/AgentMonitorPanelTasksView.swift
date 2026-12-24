@@ -6,42 +6,78 @@ struct AgentMonitorTasksSection: View {
     let palette: AgentMonitorSurfacePalette
     let reduceMotion: Bool
 
+    private var currentHost: AgentMonitorHostSummary? {
+        guard let hostKey = model.selectedHostKey else {
+            return nil
+        }
+        return model.controlledHostSummaries.first(where: { $0.hostKey == hostKey })
+    }
+
+    private var currentAgent: AgentMonitorAgentSummary? {
+        guard let hostKey = model.selectedHostKey,
+              let source = model.selectedAgentSource else {
+            return nil
+        }
+        return model.agentSummary(hostKey: hostKey, source: source)
+    }
+
+    private var isAtTaskList: Bool {
+        currentHost != nil && currentAgent != nil
+    }
+
     var body: some View {
-        VStack(spacing: 9) {
+        VStack(spacing: 8) {
             AgentMonitorTaskFilterBar(model: model, palette: palette)
-            AgentMonitorGroupTabs(
+            AgentMonitorHierarchyHeader(
                 model: model,
+                host: currentHost,
+                agent: currentAgent,
                 palette: palette,
                 reduceMotion: reduceMotion
             )
+            if isAtTaskList {
+                AgentMonitorGroupTabs(
+                    model: model,
+                    palette: palette,
+                    reduceMotion: reduceMotion
+                )
+            }
 
             GeometryReader { proxy in
                 if proxy.size.width >= 540 {
                     HStack(alignment: .top, spacing: 12) {
-                        AgentMonitorTaskListView(
+                        AgentMonitorHierarchyListPane(
                             model: model,
+                            host: currentHost,
+                            agent: currentAgent,
                             palette: palette,
                             reduceMotion: reduceMotion
                         )
-                        .frame(width: 228)
+                        .frame(width: 240)
 
-                        AgentMonitorTaskDetailView(
+                        AgentMonitorHierarchyDetailPane(
                             model: model,
+                            host: currentHost,
+                            agent: currentAgent,
                             palette: palette
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     }
                 } else {
                     VStack(spacing: 10) {
-                        AgentMonitorTaskListView(
+                        AgentMonitorHierarchyListPane(
                             model: model,
+                            host: currentHost,
+                            agent: currentAgent,
                             palette: palette,
                             reduceMotion: reduceMotion
                         )
-                        .frame(height: min(220, max(140, proxy.size.height * 0.38)))
+                        .frame(height: min(240, max(150, proxy.size.height * 0.40)))
 
-                        AgentMonitorTaskDetailView(
+                        AgentMonitorHierarchyDetailPane(
                             model: model,
+                            host: currentHost,
+                            agent: currentAgent,
                             palette: palette
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -51,6 +87,705 @@ struct AgentMonitorTasksSection: View {
         }
         .padding(.horizontal, 14)
         .padding(.bottom, 12)
+    }
+}
+
+struct AgentMonitorHierarchyHeader: View {
+    @ObservedObject var model: AgentMonitorPanelModel
+    let host: AgentMonitorHostSummary?
+    let agent: AgentMonitorAgentSummary?
+    let palette: AgentMonitorSurfacePalette
+    let reduceMotion: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if host != nil {
+                Button {
+                    withOptionalMotion(reduceMotion) {
+                        if agent != nil {
+                            model.navigateToHostAgents()
+                        } else {
+                            model.navigateToControlledHosts()
+                        }
+                    }
+                } label: {
+                    Label("返回", systemImage: "chevron.left")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(palette.accent)
+                .help(agent != nil ? "返回 Coding Agent 列表" : "返回被控主机列表")
+                .accessibilityLabel(agent != nil ? "返回该主机的 Coding Agent 列表" : "返回被控主机列表")
+            }
+
+            Button {
+                withOptionalMotion(reduceMotion) {
+                    model.navigateToControlledHosts()
+                }
+            } label: {
+                Text("被控主机")
+                    .font(.system(size: 11.5, weight: host == nil ? .semibold : .medium))
+                    .foregroundStyle(host == nil ? Color.primary : palette.accent)
+                    .lineLimit(1)
+            }
+            .buttonStyle(.plain)
+            .disabled(host == nil)
+            .accessibilityLabel("被控主机列表")
+
+            if let host {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                Button {
+                    withOptionalMotion(reduceMotion) {
+                        model.navigateToHostAgents()
+                    }
+                } label: {
+                    Text(host.displayName)
+                        .font(.system(size: 11.5, weight: agent == nil ? .semibold : .medium))
+                        .foregroundStyle(agent == nil ? Color.primary : palette.accent)
+                        .lineLimit(1)
+                }
+                .buttonStyle(.plain)
+                .disabled(agent == nil)
+                .accessibilityLabel("\(host.displayName) 的 Coding Agent 列表")
+            }
+
+            if let agent {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                Text(agent.displayName)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 6) {
+                ForEach(AgentMonitorTaskHighlight.allCases, id: \.rawValue) { highlight in
+                    HStack(spacing: 3) {
+                        Circle()
+                            .fill(agentHighlightColor(highlight, palette: palette))
+                            .frame(width: 6, height: 6)
+                            .overlay(
+                                Circle()
+                                    .stroke(Color.black.opacity(0.18), lineWidth: 0.5)
+                            )
+                        Text(highlight.displayName)
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("亮点图例：待处理黄色，进行中绿色，已结束红色")
+        }
+        .frame(minHeight: 18)
+    }
+}
+
+struct AgentMonitorHierarchyListPane: View {
+    @ObservedObject var model: AgentMonitorPanelModel
+    let host: AgentMonitorHostSummary?
+    let agent: AgentMonitorAgentSummary?
+    let palette: AgentMonitorSurfacePalette
+    let reduceMotion: Bool
+
+    var body: some View {
+        Group {
+            if let host, let agent {
+                AgentMonitorHierarchyTaskList(
+                    model: model,
+                    host: host,
+                    agent: agent,
+                    palette: palette,
+                    reduceMotion: reduceMotion
+                )
+            } else if let host {
+                AgentMonitorHierarchyAgentList(
+                    model: model,
+                    host: host,
+                    palette: palette,
+                    reduceMotion: reduceMotion
+                )
+            } else {
+                AgentMonitorHierarchyHostList(
+                    model: model,
+                    palette: palette,
+                    reduceMotion: reduceMotion
+                )
+            }
+        }
+        .frame(maxHeight: .infinity, alignment: .top)
+    }
+}
+
+struct AgentMonitorHierarchyDetailPane: View {
+    @ObservedObject var model: AgentMonitorPanelModel
+    let host: AgentMonitorHostSummary?
+    let agent: AgentMonitorAgentSummary?
+    let palette: AgentMonitorSurfacePalette
+
+    private var contextTask: AgentMonitorTask? {
+        guard let host, let agent, let task = model.selectedTask,
+              task.hostAlias == host.hostKey,
+              task.source == agent.source else {
+            return nil
+        }
+        return task
+    }
+
+    var body: some View {
+        Group {
+            if let task = contextTask {
+                AgentMonitorTaskDetailContent(
+                    model: model,
+                    task: task,
+                    palette: palette
+                )
+            } else if let host, let agent {
+                AgentMonitorAgentOverview(
+                    model: model,
+                    host: host,
+                    agent: agent,
+                    palette: palette
+                )
+            } else if let host {
+                AgentMonitorHostOverview(
+                    model: model,
+                    host: host,
+                    palette: palette
+                )
+            } else {
+                AgentMonitorEmptyStateView(
+                    icon: "desktopcomputer",
+                    title: "选择被控主机",
+                    message: "默认展示当前被控主机列表；已启动状态取自 OpenUU 运行应用列表，未启动的不显示。进入主机后可继续查看 Coding Agent 与任务列表。",
+                    palette: palette
+                )
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(palette.cardFill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(palette.border, lineWidth: palette.borderWidth)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+}
+
+struct AgentMonitorHierarchyHostList: View {
+    @ObservedObject var model: AgentMonitorPanelModel
+    let palette: AgentMonitorSurfacePalette
+    let reduceMotion: Bool
+
+    private var hosts: [AgentMonitorHostSummary] {
+        model.filteredHostSummaries
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(spacing: 6) {
+                if hosts.isEmpty {
+                    AgentMonitorEmptyStateView(
+                        icon: model.hasActiveTaskFilters
+                            ? "line.3.horizontal.decrease.circle"
+                            : "desktopcomputer",
+                        title: model.hasActiveTaskFilters
+                            ? "没有符合条件的被控主机"
+                            : "暂无被控主机",
+                        message: model.hasActiveTaskFilters
+                            ? "调整搜索、来源或未读筛选后再试。"
+                            : "连接被控设备并按 Coding 模式授权后，这里会显示被控主机与已启动的 Coding Agent。",
+                        palette: palette
+                    )
+                } else {
+                    ForEach(hosts) { host in
+                        AgentMonitorHostRow(
+                            model: model,
+                            host: host,
+                            palette: palette,
+                            reduceMotion: reduceMotion
+                        )
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+            .padding(.trailing, 4)
+        }
+        .frame(maxHeight: .infinity, alignment: .top)
+    }
+}
+
+struct AgentMonitorHostRow: View {
+    @ObservedObject var model: AgentMonitorPanelModel
+    let host: AgentMonitorHostSummary
+    let palette: AgentMonitorSurfacePalette
+    let reduceMotion: Bool
+
+    @FocusState private var isFocused: Bool
+    @State private var isHovered = false
+    @Environment(\.agentMonitorShowsKeyboardFocus) private var showsKeyboardFocus
+
+    private var showsFocusRing: Bool {
+        showsKeyboardFocus && isFocused
+    }
+
+    private var accessibilityText: String {
+        let agentsText = host.agents.isEmpty
+            ? "暂无已启动的 Coding Agent"
+            : "\(host.agents.count) 个已启动的 Coding Agent：\(host.agents.map(\.displayName).joined(separator: "、"))"
+        return "\(host.displayName)，\(agentsText)，\(host.highlights.accessibilityText)"
+    }
+
+    var body: some View {
+        Button {
+            withOptionalMotion(reduceMotion) {
+                model.openHost(host.hostKey)
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 7) {
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.accent)
+                        .accessibilityHidden(true)
+                    Text(host.displayName)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 2)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+                HStack(spacing: 5) {
+                    Text(
+                        host.agents.isEmpty
+                            ? "暂无已启动的 Coding Agent"
+                            : "\(host.agents.count) 个已启动的 Coding Agent"
+                    )
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    Spacer(minLength: 0)
+                    AgentMonitorHighlightDots(
+                        counts: host.highlights,
+                        palette: palette
+                    )
+                }
+                if !host.agents.isEmpty {
+                    Text(host.agents.map(\.displayName).joined(separator: " · "))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(isHovered ? palette.subtleFill : palette.cardFill)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(
+                        showsFocusRing
+                            ? palette.accent
+                            : palette.border,
+                        lineWidth: showsFocusRing
+                            ? (palette.increaseContrast ? 3 : 2)
+                            : palette.borderWidth
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .focusable()
+        .focused($isFocused)
+        .onHover { isHovered = $0 }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(accessibilityText))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityHint(Text("进入该主机的 Coding Agent 列表"))
+    }
+}
+
+struct AgentMonitorHierarchyAgentList: View {
+    @ObservedObject var model: AgentMonitorPanelModel
+    let host: AgentMonitorHostSummary
+    let palette: AgentMonitorSurfacePalette
+    let reduceMotion: Bool
+
+    private var agents: [AgentMonitorAgentSummary] {
+        model.filteredHostSummaries
+            .first(where: { $0.hostKey == host.hostKey })?
+            .agents ?? []
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(spacing: 6) {
+                if agents.isEmpty {
+                    AgentMonitorEmptyStateView(
+                        icon: model.hasActiveTaskFilters
+                            ? "line.3.horizontal.decrease.circle"
+                            : "play.circle",
+                        title: model.hasActiveTaskFilters
+                            ? "没有符合条件的 Coding Agent"
+                            : "该主机暂无已启动的 Coding Agent",
+                        message: model.hasActiveTaskFilters
+                            ? "调整搜索、来源或未读筛选后再试。"
+                            : "仅显示被控端当前运行中的 Coding Agent；未打开或已关闭的应用不会显示。请确认远端已开启 Coding 模式。",
+                        palette: palette
+                    )
+                } else {
+                    ForEach(agents) { agent in
+                        AgentMonitorAgentRow(
+                            model: model,
+                            agent: agent,
+                            palette: palette,
+                            reduceMotion: reduceMotion
+                        )
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+            .padding(.trailing, 4)
+        }
+        .frame(maxHeight: .infinity, alignment: .top)
+    }
+}
+
+struct AgentMonitorAgentRow: View {
+    @ObservedObject var model: AgentMonitorPanelModel
+    let agent: AgentMonitorAgentSummary
+    let palette: AgentMonitorSurfacePalette
+    let reduceMotion: Bool
+
+    @FocusState private var isFocused: Bool
+    @State private var isHovered = false
+    @Environment(\.agentMonitorShowsKeyboardFocus) private var showsKeyboardFocus
+
+    private var showsFocusRing: Bool {
+        showsKeyboardFocus && isFocused
+    }
+
+    private var updatedText: String {
+        AgentMonitorRelativeTime.string(
+            from: agent.latestUpdatedAt,
+            to: model.referenceTime
+        )
+    }
+
+    private var accessibilityText: String {
+        "\(agent.displayName)，\(agent.taskCount) 个任务，\(agent.highlights.accessibilityText)"
+    }
+
+    var body: some View {
+        Button {
+            withOptionalMotion(reduceMotion) {
+                model.openAgent(hostKey: agent.hostKey, source: agent.source)
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: agent.source.symbolName)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                    .frame(width: 16)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(agent.displayName)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text("\(agent.taskCount) 个任务 · \(updatedText)")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 2)
+                AgentMonitorHighlightDots(
+                    counts: agent.highlights,
+                    palette: palette
+                )
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(isHovered ? palette.subtleFill : palette.cardFill)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(
+                        showsFocusRing ? palette.accent : palette.border,
+                        lineWidth: showsFocusRing
+                            ? (palette.increaseContrast ? 3 : 2)
+                            : palette.borderWidth
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .focusable()
+        .focused($isFocused)
+        .onHover { isHovered = $0 }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(accessibilityText))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityHint(Text("进入该 Coding Agent 的任务列表"))
+    }
+}
+
+struct AgentMonitorHierarchyTaskList: View {
+    @ObservedObject var model: AgentMonitorPanelModel
+    let host: AgentMonitorHostSummary
+    let agent: AgentMonitorAgentSummary
+    let palette: AgentMonitorSurfacePalette
+    let reduceMotion: Bool
+
+    private var tasks: [AgentMonitorTask] {
+        model.hierarchyTasks(hostKey: host.hostKey, source: agent.source)
+    }
+
+    private var emptyMessage: String {
+        if model.hasActiveTaskFilters {
+            return "调整搜索、来源或未读筛选后再试；不会显示样例或虚构任务。"
+        }
+        switch model.selectedGroup {
+        case .pending:
+            return "该 Coding Agent 当前没有等待批准或等待回复的任务。"
+        case .abnormal:
+            return "该 Coding Agent 当前没有异常、失败或受限任务。"
+        case .running:
+            return "该 Coding Agent 当前没有进行中的任务。"
+        case .ended:
+            return "该 Coding Agent 当前没有已结束的任务。"
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(spacing: 6) {
+                if tasks.isEmpty {
+                    AgentMonitorEmptyStateView(
+                        icon: model.selectedGroup == .pending
+                            ? "bell.badge"
+                            : "tray",
+                        title: "当前分组暂无任务",
+                        message: emptyMessage,
+                        palette: palette
+                    )
+                } else {
+                    ForEach(tasks) { task in
+                        AgentMonitorTaskRow(
+                            model: model,
+                            task: task,
+                            palette: palette,
+                            reduceMotion: reduceMotion
+                        )
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+            .padding(.trailing, 4)
+        }
+        .frame(maxHeight: .infinity, alignment: .top)
+    }
+}
+
+struct AgentMonitorHostOverview: View {
+    @ObservedObject var model: AgentMonitorPanelModel
+    let host: AgentMonitorHostSummary
+    let palette: AgentMonitorSurfacePalette
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(spacing: 8) {
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(palette.accent)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(host.displayName)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        Text(host.isAuthorized ? "已建立 Agent 监控授权" : "任务投影来源")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    AgentMonitorHighlightDots(
+                        counts: host.highlights,
+                        palette: palette
+                    )
+                }
+
+                HStack(spacing: 8) {
+                    AgentMonitorSummaryPill(
+                        icon: "app.badge",
+                        text: "\(host.agents.count) 个已启动的 Coding Agent",
+                        tone: host.agents.isEmpty ? .neutral : .accent,
+                        palette: palette
+                    )
+                    AgentMonitorSummaryPill(
+                        icon: "checklist",
+                        text: "\(host.agents.reduce(0) { $0 + $1.taskCount }) 个任务",
+                        tone: .neutral,
+                        palette: palette
+                    )
+                }
+
+                if host.agents.isEmpty {
+                    Text("该主机当前没有已启动的 Coding Agent；未启动的来源不展示。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        AgentMonitorDetailSectionHeader(
+                            title: "已启动的 Coding Agent",
+                            count: host.agents.count,
+                            palette: palette
+                        )
+                        ForEach(host.agents) { agent in
+                            HStack(spacing: 7) {
+                                Image(systemName: agent.source.symbolName)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(palette.accent)
+                                    .frame(width: 15)
+                                    .accessibilityHidden(true)
+                                Text(agent.displayName)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                Text("\(agent.taskCount) 个任务")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                                Spacer(minLength: 0)
+                                AgentMonitorHighlightDots(
+                                    counts: agent.highlights,
+                                    palette: palette
+                                )
+                            }
+                            .padding(.vertical, 5)
+                            .padding(.horizontal, 8)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(palette.subtleFill.opacity(0.7))
+                            )
+                        }
+                    }
+                }
+
+                Text("点击左侧 Coding Agent 可查看它的任务列表。亮点：待处理黄色、进行中绿色、已结束红色；未启动的 Agent 不显示。")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(12)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
+struct AgentMonitorAgentOverview: View {
+    @ObservedObject var model: AgentMonitorPanelModel
+    let host: AgentMonitorHostSummary
+    let agent: AgentMonitorAgentSummary
+    let palette: AgentMonitorSurfacePalette
+
+    private var health: AgentMonitorSourceHealth {
+        model.sourceHealth(for: agent.source)
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(spacing: 8) {
+                    Image(systemName: agent.source.symbolName)
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(palette.accent)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(agent.displayName)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        Text(host.displayName)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    AgentMonitorStatusChip(
+                        text: health.status.displayName,
+                        color: agentSourceStatusColor(health.status, palette: palette),
+                        palette: palette
+                    )
+                }
+
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(), alignment: .leading),
+                        GridItem(.flexible(), alignment: .leading),
+                    ],
+                    alignment: .leading,
+                    spacing: 6
+                ) {
+                    AgentMonitorSummaryPill(
+                        icon: "checklist",
+                        text: "\(agent.taskCount) 个任务",
+                        tone: .neutral,
+                        palette: palette
+                    )
+                    AgentMonitorSummaryPill(
+                        icon: "bell.badge",
+                        text: "待处理 \(agent.highlights.pending)",
+                        tone: agent.highlights.pending > 0 ? .attention : .neutral,
+                        palette: palette
+                    )
+                    AgentMonitorSummaryPill(
+                        icon: "play.circle",
+                        text: "进行中 \(agent.highlights.running)",
+                        tone: agent.highlights.running > 0 ? .success : .neutral,
+                        palette: palette
+                    )
+                    AgentMonitorSummaryPill(
+                        icon: "checkmark.circle",
+                        text: "已结束 \(agent.highlights.ended)",
+                        tone: .neutral,
+                        palette: palette
+                    )
+                }
+
+                Text("从左侧任务列表选择一个任务查看详情。查看已结束任务后，该任务的红色亮点与各层级对应计数会消除；待处理任务处理完成后，黄色亮点会消除。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Text("仅展示任务状态、项目/任务名、阶段与时间线；不读取提示词、回复、完整会话或文件路径。")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(12)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
 
@@ -68,7 +803,7 @@ struct AgentMonitorTaskFilterBar: View {
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
                 TextField(
-                    "搜索来源、主机或安全别名",
+                    "搜索来源、主机、项目/任务名或别名",
                     text: Binding(
                         get: { model.searchText },
                         set: { model.setSearchText($0) }
@@ -78,7 +813,7 @@ struct AgentMonitorTaskFilterBar: View {
                     .font(.system(size: 12))
                     .focused($searchFocused)
                     .accessibilityLabel("搜索任务")
-                    .accessibilityHint("只搜索脱敏安全别名、来源、主机和状态，不搜索正文")
+                    .accessibilityHint("只搜索已授权项目/任务名、安全别名、来源、主机和状态，不搜索正文")
                 if !model.searchText.isEmpty {
                     Button {
                         model.setSearchText("")
@@ -374,10 +1109,13 @@ struct AgentMonitorTaskRow: View {
         var parts: [String] = [
             task.title,
             task.source.displayName,
-            task.hostAlias,
+            model.displayHostName(forHostAlias: task.hostAlias),
             task.phase.displayName,
             AgentMonitorRelativeTime.string(from: task.updatedAt, to: model.referenceTime),
         ]
+        for highlight in model.highlights(for: task) {
+            parts.append("\(highlight.displayName)亮点")
+        }
         if model.isTaskUnread(task.id) {
             parts.append("未读")
         }
@@ -413,6 +1151,27 @@ struct AgentMonitorTaskRow: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     Spacer(minLength: 2)
+                    ForEach(
+                        model.highlights(for: task),
+                        id: \.rawValue
+                    ) { highlight in
+                        Circle()
+                            .fill(
+                                agentHighlightColor(
+                                    highlight,
+                                    palette: palette
+                                )
+                            )
+                            .frame(width: 7, height: 7)
+                            .overlay(
+                                Circle()
+                                    .stroke(
+                                        Color.black.opacity(0.18),
+                                        lineWidth: 0.5
+                                    )
+                            )
+                            .accessibilityHidden(true)
+                    }
                     if model.isTaskUnread(task.id) {
                         Circle()
                             .fill(palette.accent)
@@ -456,7 +1215,7 @@ struct AgentMonitorTaskRow: View {
                 }
 
                 HStack(spacing: 4) {
-                    Text(task.hostAlias)
+                    Text(model.displayHostName(forHostAlias: task.hostAlias))
                         .lineLimit(1)
                     Text("·")
                     Text(AgentMonitorRelativeTime.string(from: task.updatedAt, to: model.referenceTime))
@@ -496,7 +1255,7 @@ struct AgentMonitorTaskRow: View {
         .accessibilityValue(Text(task.confidence.displayName))
         .accessibilityAddTraits(.isButton)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .accessibilityHint(Text("按下可查看脱敏详情"))
+        .accessibilityHint(Text("按下可查看项目/任务名、阶段、轮次与时间线"))
         .help("查看任务安全别名、阶段、轮次与时间线")
     }
 }
@@ -649,8 +1408,12 @@ struct AgentMonitorTaskDetailContent: View {
                     spacing: 8
                 ) {
                     AgentMonitorMetadataItem(label: "来源", value: task.source.displayName)
-                    AgentMonitorMetadataItem(label: "主机", value: task.hostAlias)
-                    AgentMonitorMetadataItem(label: "项目安全别名", value: task.projectAlias)
+                    AgentMonitorMetadataItem(
+                        label: "主机",
+                        value: model.displayHostName(forHostAlias: task.hostAlias)
+                    )
+                    AgentMonitorMetadataItem(label: "项目", value: task.displayProjectName)
+                    AgentMonitorMetadataItem(label: "任务", value: task.displayTaskName)
                     AgentMonitorMetadataItem(label: "会话安全别名", value: task.sessionAlias)
                     AgentMonitorMetadataItem(
                         label: "等待/中断分类",

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use agent_monitor::auth::{
     AuthContext, AuthError, Direction, GrantEngine, GrantRecord, GrantRequest, GrantStatus,
-    Purpose,
+    Purpose, MAX_APPROVAL_TTL_MS, MAX_GRANT_TTL_MS,
 };
 use agent_monitor::store::{Store, StoreError};
 use thiserror::Error;
@@ -102,6 +102,7 @@ impl AgentGrantStore {
         now_ms: u64,
     ) -> Result<GrantRecord, AgentAuthError> {
         self.ensure_loaded()?;
+        validate_grant_lifetime(request.purpose, now_ms, request.expires_at_ms)?;
         if let Some(store) = self.store.as_mut() {
             let record = store.approve_and_save_grant(context, request, now_ms)?;
             self.engine = store.load_grants()?;
@@ -122,6 +123,7 @@ impl AgentGrantStore {
             return Err(AuthError::Unauthorized.into());
         }
         let record = grant_record_from_wire(grant, logical.host_generation())?;
+        validate_grant_lifetime(record.purpose, record.issued_at_ms, record.expires_at_ms)?;
         let context = logical.auth_context();
         GrantEngine::validate_received_grant(&record, &context, now_ms)?;
         if let Some(existing) = self.engine.get(&record.grant_id) {
@@ -250,13 +252,25 @@ impl AgentGrantStore {
         logical: &AgentLogicalSession,
         now_ms: u64,
     ) -> Result<(bool, Option<GrantRecord>), AgentAuthError> {
+        self.active_grant_status_for(logical, Purpose::StatusProjection, now_ms)
+    }
+
+    pub fn active_grant_status_for(
+        &mut self,
+        logical: &AgentLogicalSession,
+        purpose: Purpose,
+        now_ms: u64,
+    ) -> Result<(bool, Option<GrantRecord>), AgentAuthError> {
         self.ensure_loaded()?;
-        let Some(active) = logical.active_grant() else {
+        let Some(active) = logical.active_grant_for(purpose) else {
             return Ok((false, None));
         };
         let Some(record) = self.engine.get(&active.grant_id).cloned() else {
             return Ok((false, None));
         };
+        if record.purpose != purpose {
+            return Ok((false, Some(record)));
+        }
         let context = logical.auth_context();
         let authorized = record.is_active(now_ms)
             && record.scopes.first().is_some_and(|scope| match logical.role() {
@@ -287,10 +301,16 @@ impl AgentGrantStore {
         let mut revokes = Vec::new();
         for record in self.engine.records() {
             if record.status != GrantStatus::Revoked
-                || record.direction != Direction::HostToObserver
-                || record.purpose != Purpose::StatusProjection
                 || record.host_generation != context.host_generation
             {
+                continue;
+            }
+            let direction_matches = matches!(
+                (record.purpose, record.direction),
+                (Purpose::StatusProjection, Direction::HostToObserver)
+                    | (Purpose::NativeAction, Direction::ObserverToHost)
+            );
+            if !direction_matches {
                 continue;
             }
             let identity_matches = match logical.role() {
@@ -405,19 +425,51 @@ pub fn pb_grant_from_record(record: &GrantRecord) -> pb::AgentSubscriptionGrant 
 }
 
 pub fn pb_rejected_grant(reason_code: &str) -> pb::AgentSubscriptionGrant {
+    pb_rejected_grant_for(reason_code, Purpose::StatusProjection)
+}
+
+pub fn pb_rejected_grant_for(
+    reason_code: &str,
+    purpose: Purpose,
+) -> pb::AgentSubscriptionGrant {
+    let direction = match purpose {
+        Purpose::StatusProjection => pb::AgentDirection::HostToObserver,
+        Purpose::NativeAction => pb::AgentDirection::ObserverToHost,
+    };
     pb::AgentSubscriptionGrant {
         accepted: false,
         reason_code: reason_code.to_string(),
         grant_id: String::new(),
         subject_device_id: String::new(),
         issuer_device_id: String::new(),
-        direction: pb::AgentDirection::HostToObserver as i32,
-        purpose: pb::AgentPurpose::StatusProjection as i32,
+        direction: direction as i32,
+        purpose: match purpose {
+            Purpose::StatusProjection => pb::AgentPurpose::StatusProjection as i32,
+            Purpose::NativeAction => pb::AgentPurpose::NativeAction as i32,
+        },
         revision: 0,
         issued_at_ms: 0,
         expires_at_ms: 0,
         scopes: Vec::new(),
     }
+}
+
+fn validate_grant_lifetime(
+    purpose: Purpose,
+    issued_at_ms: u64,
+    expires_at_ms: u64,
+) -> Result<(), AuthError> {
+    if issued_at_ms == 0 || expires_at_ms <= issued_at_ms {
+        return Err(AuthError::InvalidLifetime);
+    }
+    let max_ttl = match purpose {
+        Purpose::StatusProjection => MAX_GRANT_TTL_MS,
+        Purpose::NativeAction => MAX_APPROVAL_TTL_MS,
+    };
+    if expires_at_ms - issued_at_ms > max_ttl {
+        return Err(AuthError::InvalidLifetime);
+    }
+    Ok(())
 }
 
 pub fn validate_reason_code(raw: &str, default: &str) -> Result<String, AuthError> {
@@ -547,5 +599,99 @@ mod tests {
         );
         drop(restarted);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn native_action_grant_is_separate_bounded_and_replayed_on_revoke() {
+        let context = AuthContext {
+            local_device_id: "host-test".into(),
+            peer_device_id: "observer-test".into(),
+            peer_paired: true,
+            host_generation: 1,
+            negotiated: Some(NegotiatedCapabilities {
+                version: 1,
+                features: agent_monitor::auth::M1_READ_ONLY_FEATURES
+                    | agent_monitor::auth::FEATURE_APPROVAL_BRIDGE,
+            }),
+        };
+        let mut store = AgentGrantStore::new(None);
+        let status = store
+            .approve(
+                &context,
+                &GrantRequest {
+                    device_id: "observer-test".into(),
+                    direction: Direction::HostToObserver,
+                    purpose: Purpose::StatusProjection,
+                    expected_revision: 0,
+                    expires_at_ms: 61_000,
+                    scopes: vec!["codex".into()],
+                    nonce: vec![1; 16],
+                },
+                1_000,
+            )
+            .unwrap();
+        let native = store
+            .approve(
+                &context,
+                &GrantRequest {
+                    device_id: "observer-test".into(),
+                    direction: Direction::ObserverToHost,
+                    purpose: Purpose::NativeAction,
+                    expected_revision: 0,
+                    expires_at_ms: 61_000,
+                    scopes: vec!["approval.decide".into(), "approval.read".into()],
+                    nonce: vec![2; 16],
+                },
+                1_000,
+            )
+            .unwrap();
+        assert_ne!(status.grant_id, native.grant_id);
+        assert_eq!(native.purpose, Purpose::NativeAction);
+        assert_eq!(native.direction, Direction::ObserverToHost);
+        assert_eq!(
+            native.scopes,
+            vec!["approval.decide".to_string(), "approval.read".to_string()]
+        );
+
+        assert_eq!(
+            store
+                .approve(
+                    &context,
+                    &GrantRequest {
+                        device_id: "observer-test".into(),
+                        direction: Direction::ObserverToHost,
+                        purpose: Purpose::NativeAction,
+                        expected_revision: 0,
+                        expires_at_ms: 301_001,
+                        scopes: vec!["approval.decide".into(), "approval.read".into()],
+                        nonce: vec![3; 16],
+                    },
+                    1_000,
+                )
+                .unwrap_err()
+                .auth_error(),
+            Some(&AuthError::InvalidLifetime)
+        );
+        assert_eq!(
+            validate_grant_lifetime(Purpose::NativeAction, 1_000, 301_000),
+            Ok(())
+        );
+        assert_eq!(
+            validate_grant_lifetime(Purpose::NativeAction, 1_000, 301_001),
+            Err(AuthError::InvalidLifetime)
+        );
+
+        let revoked = store
+            .revoke(&native.grant_id, 1, 2_000, "user_revoked")
+            .unwrap();
+        assert_eq!(revoked.purpose, Purpose::NativeAction);
+        let logical = AgentLogicalSession::test_host_session();
+        let revocations = store.revoked_revocations(&logical).unwrap();
+        assert!(revocations
+            .iter()
+            .any(|revoke| revoke.grant_id == native.grant_id));
+        assert!(revocations
+            .iter()
+            .all(|revoke| revoke.grant_id != status.grant_id));
     }
 }

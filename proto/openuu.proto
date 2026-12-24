@@ -137,6 +137,10 @@ message AgentMonitorEnvelope {
     AgentHeartbeat heartbeat = 18;
     AgentHeartbeatAck heartbeat_ack = 19;
     AgentControl control = 20;
+    AgentApprovalRequest approval_request = 21;
+    AgentApprovalDecision approval_decision = 22;
+    AgentApprovalResult approval_result = 23;
+    AgentApprovalWithdraw approval_withdraw = 24;
   }
 }
 
@@ -199,6 +203,33 @@ enum AgentPurpose {
   AGENT_PURPOSE_UNSPECIFIED = 0;
   AGENT_PURPOSE_STATUS_PROJECTION = 1;
   AGENT_PURPOSE_NATIVE_ACTION = 2;
+}
+
+enum AgentApprovalKind {
+  AGENT_APPROVAL_KIND_UNSPECIFIED = 0;
+  AGENT_APPROVAL_KIND_COMMAND = 1;
+  AGENT_APPROVAL_KIND_FILE_CHANGE = 2;
+  AGENT_APPROVAL_KIND_PERMISSIONS = 3;
+  AGENT_APPROVAL_KIND_OTHER = 4;
+}
+
+enum AgentApprovalChoice {
+  AGENT_APPROVAL_CHOICE_UNSPECIFIED = 0;
+  AGENT_APPROVAL_CHOICE_APPROVE = 1;
+  AGENT_APPROVAL_CHOICE_DENY = 2;
+}
+
+enum AgentApprovalResultStatus {
+  AGENT_APPROVAL_RESULT_UNSPECIFIED = 0;
+  AGENT_APPROVAL_RESULT_APPLIED = 1;
+  AGENT_APPROVAL_RESULT_REJECTED_UNAUTHORIZED = 2;
+  AGENT_APPROVAL_RESULT_REJECTED_EXPIRED = 3;
+  AGENT_APPROVAL_RESULT_REJECTED_STALE = 4;
+  AGENT_APPROVAL_RESULT_REJECTED_DUPLICATE = 5;
+  AGENT_APPROVAL_RESULT_REJECTED_CONFLICT = 6;
+  AGENT_APPROVAL_RESULT_REJECTED_UNAVAILABLE = 7;
+  AGENT_APPROVAL_RESULT_WITHDRAWN = 8;
+  AGENT_APPROVAL_RESULT_DELIVERY_FAILED = 9;
 }
 
 enum AgentNotificationKind {
@@ -281,6 +312,11 @@ message AgentTaskProjection {
   uint64 last_progress_at_ms = 14;
   bool actionable = 15;
   bool stale = 16;
+  // Optional sanitized display labels. Only sent under the explicit
+  // metadata.read scope and safe-metadata capability; never raw paths,
+  // prompts, previews, or conversation content.
+  string project_label = 17;
+  string task_label = 18;
 }
 
 message AgentNotification {
@@ -342,6 +378,45 @@ message AgentControl {
   string detail_code = 2;
   uint64 watermark = 3;
   uint32 revision = 4;
+}
+
+// Approval payloads are the only native-action content allowed on the Agent
+// Monitor channel. They carry the minimum request material needed to decide
+// one pending approval and never include prompts, conversation history,
+// transcript paths, or tool output.
+message AgentApprovalRequest {
+  string approval_id = 1;
+  string task_id = 2;
+  string turn_id = 3;
+  string item_id = 4;
+  AgentApprovalKind kind = 5;
+  string title = 6;
+  string detail = 7;
+  uint64 revision = 8;
+  uint64 created_at_ms = 9;
+  uint64 expires_at_ms = 10;
+}
+
+message AgentApprovalDecision {
+  string approval_id = 1;
+  uint64 expected_revision = 2;
+  AgentApprovalChoice choice = 3;
+  string idempotency_key = 4;
+  uint64 decided_at_ms = 5;
+}
+
+message AgentApprovalResult {
+  string approval_id = 1;
+  uint64 revision = 2;
+  AgentApprovalChoice choice = 3;
+  AgentApprovalResultStatus status = 4;
+  uint64 resolved_at_ms = 5;
+}
+
+message AgentApprovalWithdraw {
+  string approval_id = 1;
+  uint64 revision = 2;
+  string reason_code = 3;
 }
 
 message AppWindowBrief {

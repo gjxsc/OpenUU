@@ -8,7 +8,7 @@
 //! `agent-monitor` `GrantEngine` for the local role (issuer for Host,
 //! subject for Observer).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use agent_monitor::auth::{
     AuthContext, AuthError, Direction, GrantEngine, GrantRecord, GrantStatus,
@@ -18,7 +18,8 @@ use agent_monitor::model::SourceKind;
 
 use crate::agent_wire::{
     subscription_id_is_valid, validate_agent_envelope, validate_frame_features,
-    wrap_agent_envelope, NegotiatedCapabilities, AGENT_PROTOCOL_VERSION,
+    wrap_agent_envelope, NegotiatedCapabilities, AGENT_FEATURE_APPROVAL_BRIDGE,
+    AGENT_PROTOCOL_VERSION, APPROVAL_DECIDE_SCOPE, APPROVAL_READ_SCOPE, METADATA_READ_SCOPE,
 };
 use crate::error::{OpenUUError, Result};
 use crate::protocol::pb;
@@ -44,6 +45,9 @@ impl AgentRole {
                     | Frame::Heartbeat(_)
                     | Frame::HeartbeatAck(_)
                     | Frame::Control(_)
+                    | Frame::ApprovalRequest(_)
+                    | Frame::ApprovalResult(_)
+                    | Frame::ApprovalWithdraw(_)
             ),
             AgentRole::Observer => matches!(
                 frame,
@@ -54,6 +58,7 @@ impl AgentRole {
                     | Frame::Heartbeat(_)
                     | Frame::HeartbeatAck(_)
                     | Frame::Control(_)
+                    | Frame::ApprovalDecision(_)
             ),
         }
     }
@@ -80,7 +85,9 @@ pub struct AgentLogicalSession {
     hello_ack_reason_code: String,
     hello_ack_supported_sources: Vec<i32>,
     pending_subscription: Option<pb::AgentSubscriptionRequest>,
+    pending_approval_subscription: Option<pb::AgentSubscriptionRequest>,
     active_grant: Option<ActiveAgentGrant>,
+    active_approval_grant: Option<ActiveAgentGrant>,
     next_sequence: u64,
     last_inbound_sequence: u64,
     closed: bool,
@@ -150,7 +157,9 @@ impl AgentLogicalSession {
             hello_ack_reason_code: String::new(),
             hello_ack_supported_sources: Vec::new(),
             pending_subscription: None,
+            pending_approval_subscription: None,
             active_grant: None,
+            active_approval_grant: None,
             next_sequence: 1,
             last_inbound_sequence: 0,
             closed: false,
@@ -212,7 +221,9 @@ impl AgentLogicalSession {
             hello_ack_reason_code: String::new(),
             hello_ack_supported_sources: Vec::new(),
             pending_subscription: None,
+            pending_approval_subscription: None,
             active_grant: None,
+            active_approval_grant: None,
             next_sequence: 1,
             last_inbound_sequence: 0,
             closed: false,
@@ -234,8 +245,23 @@ impl AgentLogicalSession {
         self.pending_subscription.as_ref()
     }
 
+    pub fn pending_approval_subscription(&self) -> Option<&pb::AgentSubscriptionRequest> {
+        self.pending_approval_subscription.as_ref()
+    }
+
     pub fn active_grant(&self) -> Option<&ActiveAgentGrant> {
         self.active_grant.as_ref()
+    }
+
+    pub fn active_approval_grant(&self) -> Option<&ActiveAgentGrant> {
+        self.active_approval_grant.as_ref()
+    }
+
+    pub fn active_grant_for(&self, purpose: Purpose) -> Option<&ActiveAgentGrant> {
+        match purpose {
+            Purpose::StatusProjection => self.active_grant.as_ref(),
+            Purpose::NativeAction => self.active_approval_grant.as_ref(),
+        }
     }
 
     pub fn negotiated(&self) -> NegotiatedCapabilities {
@@ -261,8 +287,14 @@ impl AgentLogicalSession {
                 "Agent Monitor logical session is closed".into(),
             ));
         }
-        if record.direction != Direction::HostToObserver
-            || record.purpose != Purpose::StatusProjection
+        let direction_matches = match record.purpose {
+            Purpose::StatusProjection => record.direction == Direction::HostToObserver,
+            Purpose::NativeAction => {
+                record.direction == Direction::ObserverToHost
+                    && (self.negotiated.features & AGENT_FEATURE_APPROVAL_BRIDGE) != 0
+            }
+        };
+        if !direction_matches
             || record.host_generation != self.host_generation
             || record.status != GrantStatus::Active
         {
@@ -285,15 +317,30 @@ impl AgentLogicalSession {
                 "Agent Monitor grant identities do not match the logical session".into(),
             ));
         }
-        self.active_grant = Some(ActiveAgentGrant {
+        let active = ActiveAgentGrant {
             grant_id: record.grant_id.clone(),
             revision: record.revision,
-        });
+        };
+        match record.purpose {
+            Purpose::StatusProjection => self.active_grant = Some(active),
+            Purpose::NativeAction => self.active_approval_grant = Some(active),
+        }
         Ok(())
     }
 
     pub fn clear_pending_subscription(&mut self) {
         self.pending_subscription = None;
+    }
+
+    pub fn clear_pending_approval_subscription(&mut self) {
+        self.pending_approval_subscription = None;
+    }
+
+    pub fn clear_grant(&mut self, purpose: Purpose) {
+        match purpose {
+            Purpose::StatusProjection => self.active_grant = None,
+            Purpose::NativeAction => self.active_approval_grant = None,
+        }
     }
 
     pub fn requires_grant(frame: &pb::agent_monitor_envelope::Frame) -> bool {
@@ -306,7 +353,22 @@ impl AgentLogicalSession {
                 | Frame::Heartbeat(_)
                 | Frame::HeartbeatAck(_)
                 | Frame::Control(_)
+                | Frame::ApprovalRequest(_)
+                | Frame::ApprovalDecision(_)
+                | Frame::ApprovalResult(_)
+                | Frame::ApprovalWithdraw(_)
         )
+    }
+
+    fn frame_purpose(frame: &pb::agent_monitor_envelope::Frame) -> Purpose {
+        use pb::agent_monitor_envelope::Frame;
+        match frame {
+            Frame::ApprovalRequest(_)
+            | Frame::ApprovalDecision(_)
+            | Frame::ApprovalResult(_)
+            | Frame::ApprovalWithdraw(_) => Purpose::NativeAction,
+            _ => Purpose::StatusProjection,
+        }
     }
 
     pub fn authorize_frame(
@@ -318,10 +380,16 @@ impl AgentLogicalSession {
         if !Self::requires_grant(frame) {
             return Err(AuthError::Unauthorized);
         }
-        let active = self.active_grant.as_ref().ok_or(AuthError::Unauthorized)?;
+        let purpose = Self::frame_purpose(frame);
+        let active = self
+            .active_grant_for(purpose)
+            .ok_or(AuthError::Unauthorized)?;
         let record = engine
             .get(&active.grant_id)
             .ok_or(AuthError::Unauthorized)?;
+        if record.purpose != purpose {
+            return Err(AuthError::UnauthorizedPurpose);
+        }
         let first_scope = record.scopes.first().ok_or(AuthError::InvalidScope)?;
         let context = self.auth_context();
         self.authorize_scope(engine, &context, &active.grant_id, active.revision, first_scope, now_ms)?;
@@ -376,8 +444,16 @@ impl AgentLogicalSession {
 
     fn frame_required_scopes(frame: &pb::agent_monitor_envelope::Frame) -> Vec<&'static str> {
         use pb::agent_monitor_envelope::Frame;
+        match frame {
+            Frame::ApprovalRequest(_)
+            | Frame::ApprovalResult(_)
+            | Frame::ApprovalWithdraw(_) => return vec![APPROVAL_READ_SCOPE],
+            Frame::ApprovalDecision(_) => return vec![APPROVAL_DECIDE_SCOPE],
+            _ => {}
+        }
         let mut sources = BTreeSet::new();
         let mut requires_status_read = false;
+        let mut requires_metadata_read = false;
         let mut push_source = |source: i32| {
             if let Ok(kind) = pb::AgentSourceKind::try_from(source) {
                 let mapped = match kind {
@@ -399,6 +475,9 @@ impl AgentLogicalSession {
                 }
                 for record in &snapshot.records {
                     push_source(record.source);
+                    if !record.project_label.is_empty() || !record.task_label.is_empty() {
+                        requires_metadata_read = true;
+                    }
                 }
             }
             Frame::Delta(delta) => {
@@ -407,6 +486,9 @@ impl AgentLogicalSession {
                 }
                 for record in &delta.upserted {
                     push_source(record.source);
+                    if !record.project_label.is_empty() || !record.task_label.is_empty() {
+                        requires_metadata_read = true;
+                    }
                 }
                 requires_status_read =
                     !delta.resolved_task_ids.is_empty() || !delta.notifications.is_empty();
@@ -417,6 +499,9 @@ impl AgentLogicalSession {
             sources.into_iter().map(SourceKind::scope).collect();
         if requires_status_read {
             required.push(STATUS_READ_SCOPE);
+        }
+        if requires_metadata_read {
+            required.push(METADATA_READ_SCOPE);
         }
         required
     }
@@ -565,9 +650,27 @@ impl AgentLogicalSession {
                         "Agent Monitor subscription grant requires a host hello".into(),
                     ));
                 }
-                if self.pending_subscription.is_none() {
+                let pending = match pb::AgentPurpose::try_from(grant.purpose) {
+                    Ok(pb::AgentPurpose::StatusProjection) => {
+                        self.pending_subscription.as_ref()
+                    }
+                    Ok(pb::AgentPurpose::NativeAction) => {
+                        self.pending_approval_subscription.as_ref()
+                    }
+                    _ => None,
+                };
+                let Some(pending) = pending else {
                     return Err(OpenUUError::Protocol(
                         "Agent Monitor subscription grant requires a pending request".into(),
+                    ));
+                };
+                if pending.device_id != self.peer_device_id
+                    || pending.direction != grant.direction
+                    || pending.purpose != grant.purpose
+                {
+                    return Err(OpenUUError::Protocol(
+                        "Agent Monitor subscription grant does not match the pending request"
+                            .into(),
                     ));
                 }
                 if grant.accepted
@@ -590,7 +693,7 @@ impl AgentLogicalSession {
                 }
             }
             _ if Self::requires_grant(frame) => {
-                if self.active_grant.is_none() {
+                if self.active_grant_for(Self::frame_purpose(frame)).is_none() {
                     return Err(OpenUUError::Protocol(
                         "Agent Monitor frame requires an authorized grant".into(),
                     ));
@@ -663,6 +766,54 @@ impl AgentLogicalSession {
     ) -> Result<pb::AgentMonitorEnvelope> {
         self.send_frame(session, pb::agent_monitor_envelope::Frame::Delta(delta))
             .await
+    }
+
+    pub async fn send_approval_request(
+        &mut self,
+        session: &PeerSession,
+        request: pb::AgentApprovalRequest,
+    ) -> Result<pb::AgentMonitorEnvelope> {
+        self.send_frame(
+            session,
+            pb::agent_monitor_envelope::Frame::ApprovalRequest(request),
+        )
+        .await
+    }
+
+    pub async fn send_approval_decision(
+        &mut self,
+        session: &PeerSession,
+        decision: pb::AgentApprovalDecision,
+    ) -> Result<pb::AgentMonitorEnvelope> {
+        self.send_frame(
+            session,
+            pb::agent_monitor_envelope::Frame::ApprovalDecision(decision),
+        )
+        .await
+    }
+
+    pub async fn send_approval_result(
+        &mut self,
+        session: &PeerSession,
+        result: pb::AgentApprovalResult,
+    ) -> Result<pb::AgentMonitorEnvelope> {
+        self.send_frame(
+            session,
+            pb::agent_monitor_envelope::Frame::ApprovalResult(result),
+        )
+        .await
+    }
+
+    pub async fn send_approval_withdraw(
+        &mut self,
+        session: &PeerSession,
+        withdraw: pb::AgentApprovalWithdraw,
+    ) -> Result<pb::AgentMonitorEnvelope> {
+        self.send_frame(
+            session,
+            pb::agent_monitor_envelope::Frame::ApprovalWithdraw(withdraw),
+        )
+        .await
     }
 
     pub async fn send_ack(
@@ -846,7 +997,7 @@ impl AgentLogicalSession {
                 }
             }
             _ if Self::requires_grant(frame) => {
-                if self.active_grant.is_none() {
+                if self.active_grant_for(Self::frame_purpose(frame)).is_none() {
                     return Err(OpenUUError::Protocol(
                         "Agent Monitor inbound frame requires an authorized grant".into(),
                     ));
@@ -883,7 +1034,15 @@ impl AgentLogicalSession {
                 self.hello_ack_supported_sources = ack.supported_sources.clone();
             }
             Frame::SubscribeRequest(request) => {
-                self.pending_subscription = Some(request.clone());
+                match pb::AgentPurpose::try_from(request.purpose) {
+                    Ok(pb::AgentPurpose::StatusProjection) => {
+                        self.pending_subscription = Some(request.clone());
+                    }
+                    Ok(pb::AgentPurpose::NativeAction) => {
+                        self.pending_approval_subscription = Some(request.clone());
+                    }
+                    _ => {}
+                }
             }
             _ => {}
         }
@@ -892,10 +1051,583 @@ impl AgentLogicalSession {
     }
 }
 
+pub const MAX_PENDING_APPROVALS: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalPhase {
+    Pending,
+    DecisionQueued,
+    Applied,
+    Withdrawn,
+    RejectedUnauthorized,
+    RejectedExpired,
+    RejectedStale,
+    RejectedDuplicate,
+    RejectedConflict,
+    RejectedUnavailable,
+    DeliveryFailed,
+}
+
+impl ApprovalPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::DecisionQueued => "decision_queued",
+            Self::Applied => "applied",
+            Self::Withdrawn => "withdrawn",
+            Self::RejectedUnauthorized => "rejected_unauthorized",
+            Self::RejectedExpired => "rejected_expired",
+            Self::RejectedStale => "rejected_stale",
+            Self::RejectedDuplicate => "rejected_duplicate",
+            Self::RejectedConflict => "rejected_conflict",
+            Self::RejectedUnavailable => "rejected_unavailable",
+            Self::DeliveryFailed => "delivery_failed",
+        }
+    }
+
+    pub fn from_result_status(status: pb::AgentApprovalResultStatus) -> Self {
+        match status {
+            pb::AgentApprovalResultStatus::AgentApprovalResultApplied => Self::Applied,
+            pb::AgentApprovalResultStatus::AgentApprovalResultRejectedUnauthorized => {
+                Self::RejectedUnauthorized
+            }
+            pb::AgentApprovalResultStatus::AgentApprovalResultRejectedExpired => {
+                Self::RejectedExpired
+            }
+            pb::AgentApprovalResultStatus::AgentApprovalResultRejectedStale => {
+                Self::RejectedStale
+            }
+            pb::AgentApprovalResultStatus::AgentApprovalResultRejectedDuplicate => {
+                Self::RejectedDuplicate
+            }
+            pb::AgentApprovalResultStatus::AgentApprovalResultRejectedConflict => {
+                Self::RejectedConflict
+            }
+            pb::AgentApprovalResultStatus::AgentApprovalResultRejectedUnavailable => {
+                Self::RejectedUnavailable
+            }
+            pb::AgentApprovalResultStatus::AgentApprovalResultWithdrawn => Self::Withdrawn,
+            pb::AgentApprovalResultStatus::AgentApprovalResultDeliveryFailed => {
+                Self::DeliveryFailed
+            }
+            pb::AgentApprovalResultStatus::AgentApprovalResultUnspecified => Self::DeliveryFailed,
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, Self::Pending | Self::DecisionQueued)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalError {
+    Duplicate,
+    Conflict,
+    Expired,
+    Stale,
+    Unavailable,
+    Limit,
+    Invalid,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentApprovalEntry {
+    pub request: pb::AgentApprovalRequest,
+    pub peer_device_id: String,
+    pub host_generation: u32,
+    pub phase: ApprovalPhase,
+    pub decision: Option<pb::AgentApprovalDecision>,
+    pub result: Option<pb::AgentApprovalResult>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ApprovalDecisionOutcome {
+    Accepted {
+        request: pb::AgentApprovalRequest,
+        decision: pb::AgentApprovalDecision,
+        result: pb::AgentApprovalResult,
+    },
+    Rejected {
+        result: pb::AgentApprovalResult,
+    },
+    Unknown,
+}
+
+#[derive(Debug, Default)]
+pub struct AgentApprovalStore {
+    entries: BTreeMap<String, AgentApprovalEntry>,
+}
+
+impl AgentApprovalStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn get(&self, approval_id: &str) -> Option<&AgentApprovalEntry> {
+        self.entries.get(approval_id)
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = &AgentApprovalEntry> {
+        self.entries.values()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn prune_for_capacity(&mut self) -> std::result::Result<(), ApprovalError> {
+        while self.entries.len() >= MAX_PENDING_APPROVALS {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(_, entry)| entry.phase.is_terminal())
+                .min_by_key(|(id, entry)| (entry.request.created_at_ms, (*id).clone()))
+                .map(|(id, _)| id.clone());
+            let Some(victim) = victim else {
+                return Err(ApprovalError::Limit);
+            };
+            self.entries.remove(&victim);
+        }
+        Ok(())
+    }
+
+    pub fn record_host_request(
+        &mut self,
+        request: pb::AgentApprovalRequest,
+        peer_device_id: impl Into<String>,
+        host_generation: u32,
+    ) -> std::result::Result<(), ApprovalError> {
+        if self.entries.contains_key(&request.approval_id) {
+            return Err(ApprovalError::Conflict);
+        }
+        self.prune_for_capacity()?;
+        let approval_id = request.approval_id.clone();
+        self.entries.insert(
+            approval_id,
+            AgentApprovalEntry {
+                request,
+                peer_device_id: peer_device_id.into(),
+                host_generation,
+                phase: ApprovalPhase::Pending,
+                decision: None,
+                result: None,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn record_observer_request(
+        &mut self,
+        request: pb::AgentApprovalRequest,
+        peer_device_id: impl Into<String>,
+        host_generation: u32,
+        now_ms: u64,
+    ) -> std::result::Result<bool, ApprovalError> {
+        if request.expires_at_ms <= now_ms {
+            return Err(ApprovalError::Expired);
+        }
+        let peer_device_id = peer_device_id.into();
+        if let Some(existing) = self.entries.get(&request.approval_id) {
+            if existing.request == request
+                && existing.peer_device_id == peer_device_id
+                && existing.host_generation == host_generation
+            {
+                return Ok(false);
+            }
+            return Err(ApprovalError::Conflict);
+        }
+        self.prune_for_capacity()?;
+        let approval_id = request.approval_id.clone();
+        self.entries.insert(
+            approval_id,
+            AgentApprovalEntry {
+                request,
+                peer_device_id,
+                host_generation,
+                phase: ApprovalPhase::Pending,
+                decision: None,
+                result: None,
+            },
+        );
+        Ok(true)
+    }
+
+    pub fn remove_pending_request(&mut self, approval_id: &str) {
+        if self
+            .entries
+            .get(approval_id)
+            .is_some_and(|entry| entry.phase == ApprovalPhase::Pending && entry.decision.is_none())
+        {
+            self.entries.remove(approval_id);
+        }
+    }
+
+    pub fn validate_observer_decision(
+        &self,
+        approval_id: &str,
+        expected_revision: u64,
+        choice: i32,
+        idempotency_key: &str,
+        now_ms: u64,
+    ) -> std::result::Result<(), ApprovalError> {
+        if !valid_idempotency_key(idempotency_key)
+            || !matches!(
+                pb::AgentApprovalChoice::try_from(choice),
+                Ok(pb::AgentApprovalChoice::Approve | pb::AgentApprovalChoice::Deny)
+            )
+        {
+            return Err(ApprovalError::Invalid);
+        }
+        let entry = self.entries.get(approval_id).ok_or(ApprovalError::Stale)?;
+        match entry.phase {
+            ApprovalPhase::Pending => {
+                if now_ms >= entry.request.expires_at_ms {
+                    return Err(ApprovalError::Expired);
+                }
+                if expected_revision != entry.request.revision {
+                    return Err(ApprovalError::Stale);
+                }
+                Ok(())
+            }
+            ApprovalPhase::DecisionQueued | ApprovalPhase::Applied => {
+                if entry
+                    .decision
+                    .as_ref()
+                    .is_some_and(|decision| decision.idempotency_key == idempotency_key)
+                {
+                    Err(ApprovalError::Duplicate)
+                } else {
+                    Err(ApprovalError::Conflict)
+                }
+            }
+            ApprovalPhase::RejectedExpired => Err(ApprovalError::Expired),
+            ApprovalPhase::RejectedUnavailable | ApprovalPhase::DeliveryFailed => {
+                Err(ApprovalError::Unavailable)
+            }
+            _ => Err(ApprovalError::Stale),
+        }
+    }
+
+    pub fn queue_decision(
+        &mut self,
+        approval_id: &str,
+        expected_revision: u64,
+        choice: i32,
+        idempotency_key: &str,
+        decided_at_ms: u64,
+        now_ms: u64,
+    ) -> std::result::Result<pb::AgentApprovalDecision, ApprovalError> {
+        self.validate_observer_decision(
+            approval_id,
+            expected_revision,
+            choice,
+            idempotency_key,
+            now_ms,
+        )?;
+        let entry = self.entries.get_mut(approval_id).ok_or(ApprovalError::Stale)?;
+        let decision = pb::AgentApprovalDecision {
+            approval_id: approval_id.to_string(),
+            expected_revision,
+            choice,
+            idempotency_key: idempotency_key.to_string(),
+            decided_at_ms,
+        };
+        entry.decision = Some(decision.clone());
+        entry.phase = ApprovalPhase::DecisionQueued;
+        Ok(decision)
+    }
+
+    pub fn cancel_queued_decision(&mut self, approval_id: &str, idempotency_key: &str) {
+        if let Some(entry) = self.entries.get_mut(approval_id) {
+            if entry.phase == ApprovalPhase::DecisionQueued
+                && entry
+                    .decision
+                    .as_ref()
+                    .is_some_and(|decision| decision.idempotency_key == idempotency_key)
+            {
+                entry.decision = None;
+                entry.phase = ApprovalPhase::Pending;
+            }
+        }
+    }
+
+    pub fn mark_withdrawn(&mut self, approval_id: &str, now_ms: u64) -> std::result::Result<(), ApprovalError> {
+        let entry = self.entries.get_mut(approval_id).ok_or(ApprovalError::Stale)?;
+        match entry.phase {
+            ApprovalPhase::Pending if now_ms < entry.request.expires_at_ms => {
+                entry.phase = ApprovalPhase::Withdrawn;
+                Ok(())
+            }
+            ApprovalPhase::Pending => {
+                entry.phase = ApprovalPhase::RejectedExpired;
+                Err(ApprovalError::Expired)
+            }
+            ApprovalPhase::DecisionQueued | ApprovalPhase::Applied => Err(ApprovalError::Stale),
+            ApprovalPhase::RejectedExpired => Err(ApprovalError::Expired),
+            _ => Err(ApprovalError::Stale),
+        }
+    }
+
+    pub fn restore_pending(&mut self, approval_id: &str) {
+        if let Some(entry) = self.entries.get_mut(approval_id) {
+            if entry.phase == ApprovalPhase::Withdrawn && entry.result.is_none() {
+                entry.phase = ApprovalPhase::Pending;
+            }
+        }
+    }
+
+    fn result_for(
+        approval_id: &str,
+        revision: u64,
+        choice: i32,
+        status: pb::AgentApprovalResultStatus,
+        resolved_at_ms: u64,
+    ) -> pb::AgentApprovalResult {
+        pb::AgentApprovalResult {
+            approval_id: approval_id.to_string(),
+            revision,
+            choice,
+            status: status as i32,
+            resolved_at_ms,
+        }
+    }
+
+    pub fn evaluate_incoming_decision(
+        &mut self,
+        decision: &pb::AgentApprovalDecision,
+        peer_device_id: &str,
+        host_generation: u32,
+        now_ms: u64,
+    ) -> ApprovalDecisionOutcome {
+        if !valid_idempotency_key(&decision.idempotency_key) {
+            return ApprovalDecisionOutcome::Unknown;
+        }
+        let Some(entry) = self.entries.get_mut(&decision.approval_id) else {
+            return ApprovalDecisionOutcome::Unknown;
+        };
+        if entry.peer_device_id != peer_device_id || entry.host_generation != host_generation {
+            let result = Self::result_for(
+                &decision.approval_id,
+                entry.request.revision,
+                decision.choice,
+                pb::AgentApprovalResultStatus::AgentApprovalResultRejectedUnauthorized,
+                now_ms,
+            );
+            return ApprovalDecisionOutcome::Rejected { result };
+        }
+        match entry.phase {
+            ApprovalPhase::Pending => {
+                if now_ms >= entry.request.expires_at_ms {
+                    entry.phase = ApprovalPhase::RejectedExpired;
+                    let result = Self::result_for(
+                        &decision.approval_id,
+                        entry.request.revision,
+                        decision.choice,
+                        pb::AgentApprovalResultStatus::AgentApprovalResultRejectedExpired,
+                        now_ms,
+                    );
+                    entry.result = Some(result.clone());
+                    return ApprovalDecisionOutcome::Rejected { result };
+                }
+                if decision.expected_revision != entry.request.revision {
+                    let result = Self::result_for(
+                        &decision.approval_id,
+                        entry.request.revision,
+                        decision.choice,
+                        pb::AgentApprovalResultStatus::AgentApprovalResultRejectedStale,
+                        now_ms,
+                    );
+                    return ApprovalDecisionOutcome::Rejected { result };
+                }
+                let result = Self::result_for(
+                    &decision.approval_id,
+                    entry.request.revision,
+                    decision.choice,
+                    pb::AgentApprovalResultStatus::AgentApprovalResultApplied,
+                    now_ms,
+                );
+                ApprovalDecisionOutcome::Accepted {
+                    request: entry.request.clone(),
+                    decision: decision.clone(),
+                    result,
+                }
+            }
+            ApprovalPhase::Withdrawn => ApprovalDecisionOutcome::Rejected {
+                result: Self::result_for(
+                    &decision.approval_id,
+                    entry.request.revision,
+                    decision.choice,
+                    pb::AgentApprovalResultStatus::AgentApprovalResultRejectedStale,
+                    now_ms,
+                ),
+            },
+            ApprovalPhase::RejectedExpired => ApprovalDecisionOutcome::Rejected {
+                result: Self::result_for(
+                    &decision.approval_id,
+                    entry.request.revision,
+                    decision.choice,
+                    pb::AgentApprovalResultStatus::AgentApprovalResultRejectedExpired,
+                    now_ms,
+                ),
+            },
+            ApprovalPhase::RejectedUnavailable | ApprovalPhase::DeliveryFailed => {
+                ApprovalDecisionOutcome::Rejected {
+                    result: Self::result_for(
+                        &decision.approval_id,
+                        entry.request.revision,
+                        decision.choice,
+                        pb::AgentApprovalResultStatus::AgentApprovalResultRejectedUnavailable,
+                        now_ms,
+                    ),
+                }
+            }
+            _ => {
+                let duplicate = entry.decision.as_ref().is_some_and(|existing| {
+                    existing.idempotency_key == decision.idempotency_key
+                        && existing.choice == decision.choice
+                });
+                let status = if duplicate {
+                    pb::AgentApprovalResultStatus::AgentApprovalResultRejectedDuplicate
+                } else {
+                    pb::AgentApprovalResultStatus::AgentApprovalResultRejectedConflict
+                };
+                ApprovalDecisionOutcome::Rejected {
+                    result: Self::result_for(
+                        &decision.approval_id,
+                        entry.request.revision,
+                        decision.choice,
+                        status,
+                        now_ms,
+                    ),
+                }
+            }
+        }
+    }
+
+    pub fn commit_applied_decision(
+        &mut self,
+        decision: &pb::AgentApprovalDecision,
+        now_ms: u64,
+    ) -> Option<pb::AgentApprovalResult> {
+        if !valid_idempotency_key(&decision.idempotency_key) {
+            return None;
+        }
+        let entry = self.entries.get_mut(&decision.approval_id)?;
+        if entry.phase != ApprovalPhase::Pending
+            || now_ms >= entry.request.expires_at_ms
+            || decision.expected_revision != entry.request.revision
+        {
+            return None;
+        }
+        let result = Self::result_for(
+            &decision.approval_id,
+            entry.request.revision,
+            decision.choice,
+            pb::AgentApprovalResultStatus::AgentApprovalResultApplied,
+            now_ms,
+        );
+        entry.decision = Some(decision.clone());
+        entry.result = Some(result.clone());
+        entry.phase = ApprovalPhase::Applied;
+        Some(result)
+    }
+
+    pub fn apply_incoming_decision(
+        &mut self,
+        decision: &pb::AgentApprovalDecision,
+        peer_device_id: &str,
+        host_generation: u32,
+        now_ms: u64,
+    ) -> ApprovalDecisionOutcome {
+        match self.evaluate_incoming_decision(
+            decision,
+            peer_device_id,
+            host_generation,
+            now_ms,
+        ) {
+            ApprovalDecisionOutcome::Accepted {
+                request,
+                decision: accepted,
+                result,
+            } => {
+                self.commit_applied_decision(&accepted, now_ms);
+                ApprovalDecisionOutcome::Accepted {
+                    request,
+                    decision: accepted,
+                    result,
+                }
+            }
+            other => other,
+        }
+    }
+
+    pub fn apply_incoming_result(&mut self, result: &pb::AgentApprovalResult) -> bool {
+        let Ok(status) = pb::AgentApprovalResultStatus::try_from(result.status) else {
+            return false;
+        };
+        if status == pb::AgentApprovalResultStatus::AgentApprovalResultUnspecified {
+            return false;
+        }
+        let Some(entry) = self.entries.get_mut(&result.approval_id) else {
+            return false;
+        };
+        if entry
+            .result
+            .as_ref()
+            .is_some_and(|existing| {
+                existing.status == pb::AgentApprovalResultStatus::AgentApprovalResultApplied as i32
+                    && status != pb::AgentApprovalResultStatus::AgentApprovalResultApplied
+            })
+        {
+            return false;
+        }
+        entry.phase = ApprovalPhase::from_result_status(status);
+        entry.result = Some(result.clone());
+        true
+    }
+
+    pub fn apply_incoming_withdraw(
+        &mut self,
+        withdraw: &pb::AgentApprovalWithdraw,
+        now_ms: u64,
+    ) -> bool {
+        let Some(entry) = self.entries.get_mut(&withdraw.approval_id) else {
+            return false;
+        };
+        match entry.phase {
+            ApprovalPhase::Pending | ApprovalPhase::DecisionQueued => {
+                entry.phase = ApprovalPhase::Withdrawn;
+                if let Some(decision) = entry.decision.as_ref() {
+                    entry.result = Some(Self::result_for(
+                        &withdraw.approval_id,
+                        entry.request.revision,
+                        decision.choice,
+                        pb::AgentApprovalResultStatus::AgentApprovalResultWithdrawn,
+                        now_ms,
+                    ));
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+}
+
+fn valid_idempotency_key(value: &str) -> bool {
+    (16..=80).contains(&value.len())
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':' | b'@' | b'#' | b'|')
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent_wire::M1_READ_ONLY_FEATURES;
+    use crate::agent_wire::{M1_READ_ONLY_FEATURES, R8_READ_ONLY_FEATURES};
     use agent_monitor::auth::GrantRequest;
 
     fn observer_session() -> AgentLogicalSession {
@@ -916,7 +1648,9 @@ mod tests {
             hello_ack_reason_code: String::new(),
             hello_ack_supported_sources: Vec::new(),
             pending_subscription: None,
+            pending_approval_subscription: None,
             active_grant: None,
+            active_approval_grant: None,
             next_sequence: 1,
             last_inbound_sequence: 0,
             closed: false,
@@ -941,7 +1675,9 @@ mod tests {
             hello_ack_reason_code: String::new(),
             hello_ack_supported_sources: Vec::new(),
             pending_subscription: None,
+            pending_approval_subscription: None,
             active_grant: None,
+            active_approval_grant: None,
             next_sequence: 1,
             last_inbound_sequence: 0,
             closed: false,
@@ -1312,5 +2048,454 @@ mod tests {
                 .unwrap(),
             QueuedFrameAuth::StopSession
         );
+    }
+
+    fn native_request_projection() -> pb::AgentApprovalRequest {
+        pb::AgentApprovalRequest {
+            approval_id: "approval-1".into(),
+            task_id: "task-1".into(),
+            turn_id: "turn-1".into(),
+            item_id: "item-1".into(),
+            kind: pb::AgentApprovalKind::Command as i32,
+            title: "Run tests".into(),
+            detail: "cargo test --lib".into(),
+            revision: 1,
+            created_at_ms: 1_000,
+            expires_at_ms: 61_000,
+        }
+    }
+
+    fn native_decision(
+        approval_id: &str,
+        key: &str,
+        choice: pb::AgentApprovalChoice,
+    ) -> pb::AgentApprovalDecision {
+        pb::AgentApprovalDecision {
+            approval_id: approval_id.into(),
+            expected_revision: 1,
+            choice: choice as i32,
+            idempotency_key: key.into(),
+            decided_at_ms: 2_000,
+        }
+    }
+
+    #[test]
+    fn approval_store_enforces_single_applied_decision_and_expiry() {
+        let mut store = AgentApprovalStore::new();
+        store
+            .record_host_request(native_request_projection(), "observer-test", 1)
+            .unwrap();
+
+        let decision = native_decision(
+            "approval-1",
+            "idem-key-0000000001",
+            pb::AgentApprovalChoice::Approve,
+        );
+        let accepted = store.apply_incoming_decision(&decision, "observer-test", 1, 2_000);
+        match accepted {
+            ApprovalDecisionOutcome::Accepted {
+                request,
+                decision,
+                result,
+            } => {
+                assert_eq!(request.approval_id, "approval-1");
+                assert_eq!(decision.choice, pb::AgentApprovalChoice::Approve as i32);
+                assert_eq!(
+                    result.status,
+                    pb::AgentApprovalResultStatus::AgentApprovalResultApplied as i32
+                );
+            }
+            other => panic!("expected applied decision, got {other:?}"),
+        }
+        assert_eq!(store.get("approval-1").unwrap().phase, ApprovalPhase::Applied);
+
+        let duplicate = store.apply_incoming_decision(&decision, "observer-test", 1, 2_100);
+        match duplicate {
+            ApprovalDecisionOutcome::Rejected { result } => assert_eq!(
+                result.status,
+                pb::AgentApprovalResultStatus::AgentApprovalResultRejectedDuplicate as i32
+            ),
+            other => panic!("expected duplicate rejection, got {other:?}"),
+        }
+        let conflicting = native_decision(
+            "approval-1",
+            "idem-key-0000000002",
+            pb::AgentApprovalChoice::Deny,
+        );
+        match store.apply_incoming_decision(&conflicting, "observer-test", 1, 2_200) {
+            ApprovalDecisionOutcome::Rejected { result } => assert_eq!(
+                result.status,
+                pb::AgentApprovalResultStatus::AgentApprovalResultRejectedConflict as i32
+            ),
+            other => panic!("expected conflict rejection, got {other:?}"),
+        }
+        assert_eq!(store.get("approval-1").unwrap().phase, ApprovalPhase::Applied);
+
+        let wrong_peer = native_decision(
+            "approval-1",
+            "idem-key-0000000003",
+            pb::AgentApprovalChoice::Approve,
+        );
+        match store.apply_incoming_decision(&wrong_peer, "other-observer", 1, 2_300) {
+            ApprovalDecisionOutcome::Rejected { result } => assert_eq!(
+                result.status,
+                pb::AgentApprovalResultStatus::AgentApprovalResultRejectedUnauthorized as i32
+            ),
+            other => panic!("expected unauthorized rejection, got {other:?}"),
+        }
+
+        let mut expired_request = native_request_projection();
+        expired_request.approval_id = "approval-expired".into();
+        store
+            .record_host_request(expired_request, "observer-test", 1)
+            .unwrap();
+        let expired_decision = native_decision(
+            "approval-expired",
+            "idem-key-0000000004",
+            pb::AgentApprovalChoice::Approve,
+        );
+        match store.apply_incoming_decision(&expired_decision, "observer-test", 1, 61_000) {
+            ApprovalDecisionOutcome::Rejected { result } => assert_eq!(
+                result.status,
+                pb::AgentApprovalResultStatus::AgentApprovalResultRejectedExpired as i32
+            ),
+            other => panic!("expected expiry rejection, got {other:?}"),
+        }
+
+        let mut withdrawn_request = native_request_projection();
+        withdrawn_request.approval_id = "approval-withdrawn".into();
+        store
+            .record_host_request(withdrawn_request, "observer-test", 1)
+            .unwrap();
+        store.mark_withdrawn("approval-withdrawn", 1_100).unwrap();
+        let withdrawn_decision = native_decision(
+            "approval-withdrawn",
+            "idem-key-0000000005",
+            pb::AgentApprovalChoice::Approve,
+        );
+        match store.apply_incoming_decision(&withdrawn_decision, "observer-test", 1, 1_200) {
+            ApprovalDecisionOutcome::Rejected { result } => assert_eq!(
+                result.status,
+                pb::AgentApprovalResultStatus::AgentApprovalResultRejectedStale as i32
+            ),
+            other => panic!("expected stale rejection, got {other:?}"),
+        }
+        assert_eq!(
+            store.get("approval-withdrawn").unwrap().phase,
+            ApprovalPhase::Withdrawn
+        );
+
+        store.reset();
+        assert_eq!(store.len(), 0);
+        assert!(matches!(
+            store.apply_incoming_decision(&decision, "observer-test", 1, 2_400),
+            ApprovalDecisionOutcome::Unknown
+        ));
+    }
+
+    #[test]
+    fn approval_store_stages_host_resolution_until_commit() {
+        let mut store = AgentApprovalStore::new();
+        store
+            .record_host_request(native_request_projection(), "observer-test", 1)
+            .unwrap();
+        let decision = native_decision(
+            "approval-1",
+            "idem-key-0000000001",
+            pb::AgentApprovalChoice::Approve,
+        );
+        assert!(matches!(
+            store.evaluate_incoming_decision(&decision, "observer-test", 1, 2_000),
+            ApprovalDecisionOutcome::Accepted { .. }
+        ));
+        assert_eq!(store.get("approval-1").unwrap().phase, ApprovalPhase::Pending);
+        assert!(store.get("approval-1").unwrap().result.is_none());
+
+        let applied = store
+            .commit_applied_decision(&decision, 2_000)
+            .expect("pending decision must commit");
+        assert_eq!(
+            applied.status,
+            pb::AgentApprovalResultStatus::AgentApprovalResultApplied as i32
+        );
+        assert_eq!(store.get("approval-1").unwrap().phase, ApprovalPhase::Applied);
+        assert!(store.commit_applied_decision(&decision, 2_100).is_none());
+
+        let mut expiring = native_request_projection();
+        expiring.approval_id = "approval-expiring".into();
+        store
+            .record_host_request(expiring, "observer-test", 1)
+            .unwrap();
+        let expiring_decision = native_decision(
+            "approval-expiring",
+            "idem-key-0000000002",
+            pb::AgentApprovalChoice::Approve,
+        );
+        assert!(matches!(
+            store.evaluate_incoming_decision(
+                &expiring_decision,
+                "observer-test",
+                1,
+                2_000
+            ),
+            ApprovalDecisionOutcome::Accepted { .. }
+        ));
+        assert!(
+            store
+                .commit_applied_decision(&expiring_decision, 61_000)
+                .is_none(),
+            "a decision cannot commit after the request expiry"
+        );
+        assert_eq!(
+            store.get("approval-expiring").unwrap().phase,
+            ApprovalPhase::Pending
+        );
+    }
+
+    #[test]
+    fn observer_decision_is_single_use_and_validated_against_request() {
+        let mut store = AgentApprovalStore::new();
+        assert!(store
+            .record_observer_request(native_request_projection(), "host-test", 1, 1_100)
+            .unwrap());
+        assert!(!store
+            .record_observer_request(native_request_projection(), "host-test", 1, 1_200)
+            .unwrap());
+        assert_eq!(
+            store.validate_observer_decision(
+                "approval-1",
+                1,
+                pb::AgentApprovalChoice::Approve as i32,
+                "idem-key-0000000001",
+                2_000
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            store.validate_observer_decision(
+                "approval-1",
+                2,
+                pb::AgentApprovalChoice::Approve as i32,
+                "idem-key-0000000001",
+                2_000
+            ),
+            Err(ApprovalError::Stale)
+        );
+        assert_eq!(
+            store.queue_decision(
+                "approval-1",
+                1,
+                pb::AgentApprovalChoice::Approve as i32,
+                "short",
+                2_000,
+                2_000
+            ),
+            Err(ApprovalError::Invalid)
+        );
+        let decision = store
+            .queue_decision(
+                "approval-1",
+                1,
+                pb::AgentApprovalChoice::Approve as i32,
+                "idem-key-0000000001",
+                2_000,
+                2_000,
+            )
+            .unwrap();
+        assert_eq!(decision.expected_revision, 1);
+        assert_eq!(
+            store.validate_observer_decision(
+                "approval-1",
+                1,
+                pb::AgentApprovalChoice::Approve as i32,
+                "idem-key-0000000001",
+                2_100
+            ),
+            Err(ApprovalError::Duplicate)
+        );
+        store.cancel_queued_decision("approval-1", "idem-key-0000000001");
+        assert_eq!(store.get("approval-1").unwrap().phase, ApprovalPhase::Pending);
+        store
+            .queue_decision(
+                "approval-1",
+                1,
+                pb::AgentApprovalChoice::Deny as i32,
+                "idem-key-0000000002",
+                3_000,
+                3_000,
+            )
+            .unwrap();
+        assert_eq!(store.get("approval-1").unwrap().phase, ApprovalPhase::DecisionQueued);
+
+        let mut expired_request = native_request_projection();
+        expired_request.approval_id = "approval-expired".into();
+        store
+            .record_observer_request(expired_request, "host-test", 1, 1_100)
+            .unwrap();
+        assert_eq!(
+            store.queue_decision(
+                "approval-expired",
+                1,
+                pb::AgentApprovalChoice::Approve as i32,
+                "idem-key-0000000003",
+                61_000,
+                61_000
+            ),
+            Err(ApprovalError::Expired)
+        );
+
+        let withdraw = pb::AgentApprovalWithdraw {
+            approval_id: "approval-1".into(),
+            revision: 1,
+            reason_code: "user_withdrawn".into(),
+        };
+        assert!(store.apply_incoming_withdraw(&withdraw, 4_000));
+        assert_eq!(store.get("approval-1").unwrap().phase, ApprovalPhase::Withdrawn);
+    }
+
+    #[test]
+    fn withdrawn_host_request_can_restore_pending_after_enqueue_failure() {
+        let mut store = AgentApprovalStore::new();
+        store
+            .record_host_request(native_request_projection(), "observer-test", 1)
+            .unwrap();
+        store.mark_withdrawn("approval-1", 2_000).unwrap();
+        assert_eq!(store.get("approval-1").unwrap().phase, ApprovalPhase::Withdrawn);
+        store.restore_pending("approval-1");
+        assert_eq!(store.get("approval-1").unwrap().phase, ApprovalPhase::Pending);
+
+        let decision = native_decision(
+            "approval-1",
+            "idem-key-0000000010",
+            pb::AgentApprovalChoice::Approve,
+        );
+        assert!(matches!(
+            store.evaluate_incoming_decision(&decision, "observer-test", 1, 2_100),
+            ApprovalDecisionOutcome::Accepted { .. }
+        ));
+        let applied = store.commit_applied_decision(&decision, 2_100).unwrap();
+        assert_eq!(applied.revision, 1);
+        store.restore_pending("approval-1");
+        assert_eq!(store.get("approval-1").unwrap().phase, ApprovalPhase::Applied);
+    }
+
+    #[test]
+    fn host_and_observer_hold_separate_projection_and_approval_grants() {
+        let features = R8_READ_ONLY_FEATURES;
+        let context = AuthContext {
+            local_device_id: "host-test".into(),
+            peer_device_id: "observer-test".into(),
+            peer_paired: true,
+            host_generation: 1,
+            negotiated: Some(AuthNegotiatedCapabilities {
+                version: AGENT_PROTOCOL_VERSION,
+                features,
+            }),
+        };
+        let mut engine = GrantEngine::new();
+        let status_request = GrantRequest {
+            device_id: "observer-test".into(),
+            direction: Direction::HostToObserver,
+            purpose: Purpose::StatusProjection,
+            expected_revision: 0,
+            expires_at_ms: 61_000,
+            scopes: vec!["codex".into(), METADATA_READ_SCOPE.into()],
+            nonce: vec![1; 16],
+        };
+        let status_grant = engine.approve(&context, &status_request, 1_000).unwrap();
+        let native_request = GrantRequest {
+            device_id: "observer-test".into(),
+            direction: Direction::ObserverToHost,
+            purpose: Purpose::NativeAction,
+            expected_revision: 0,
+            expires_at_ms: 61_000,
+            scopes: vec![APPROVAL_DECIDE_SCOPE.into(), APPROVAL_READ_SCOPE.into()],
+            nonce: vec![2; 16],
+        };
+        let native_grant = engine.approve(&context, &native_request, 1_000).unwrap();
+
+        let mut host = host_session();
+        host.negotiated.features = features;
+        host.install_grant(&status_grant).unwrap();
+        host.install_grant(&native_grant).unwrap();
+        assert_eq!(
+            host.active_grant().map(|grant| grant.grant_id.as_str()),
+            Some(status_grant.grant_id.as_str())
+        );
+        assert_eq!(
+            host.active_approval_grant()
+                .map(|grant| grant.grant_id.as_str()),
+            Some(native_grant.grant_id.as_str())
+        );
+
+        let mut observer = observer_session();
+        observer.negotiated.features = features;
+        observer.install_grant(&status_grant).unwrap();
+        observer.install_grant(&native_grant).unwrap();
+
+        let snapshot = pb::agent_monitor_envelope::Frame::Snapshot(pb::AgentSnapshot {
+            stream_id: "stream-1".into(),
+            watermark: 1,
+            earliest_replayable: 0,
+            generated_at_ms: 2_000,
+            sources: Vec::new(),
+            records: vec![pb::AgentTaskProjection {
+                task_id: "task-1".into(),
+                canonical_session_id: "session-1".into(),
+                turn_id: "turn-1".into(),
+                source: pb::AgentSourceKind::AgentSourceCodex as i32,
+                host_alias: "host".into(),
+                project_alias: "project".into(),
+                session_alias: "session".into(),
+                phase: pb::AgentPhase::Running as i32,
+                wait_reason: pb::AgentWaitReason::AgentWaitUnspecified as i32,
+                confidence: pb::AgentConfidence::Confirmed as i32,
+                coverage: "live".into(),
+                observed_at_ms: 2_000,
+                updated_at_ms: 2_000,
+                last_progress_at_ms: 2_000,
+                actionable: false,
+                stale: false,
+                project_label: "OpenUU".into(),
+                task_label: "Approval tests".into(),
+            }],
+        });
+        assert!(observer.authorize_frame(&engine, &snapshot, 2_000).is_ok());
+        assert!(host.authorize_frame(&engine, &snapshot, 2_000).is_ok());
+
+        let decision_frame =
+            pb::agent_monitor_envelope::Frame::ApprovalDecision(native_decision(
+                "approval-1",
+                "idem-key-0000000001",
+                pb::AgentApprovalChoice::Approve,
+            ));
+        assert!(observer
+            .authorize_frame(&engine, &decision_frame, 2_000)
+            .is_ok());
+        assert!(host
+            .authorize_frame(&engine, &decision_frame, 2_000)
+            .is_ok());
+
+        let mut missing_metadata = engine.clone();
+        let renewed = missing_metadata
+            .approve(
+                &context,
+                &GrantRequest {
+                    expected_revision: 1,
+                    scopes: vec!["codex".into()],
+                    nonce: vec![3; 16],
+                    ..status_request.clone()
+                },
+                1_100,
+            )
+            .unwrap();
+        observer.install_grant(&renewed).unwrap();
+        assert_eq!(
+            observer.authorize_frame(&missing_metadata, &snapshot, 2_000),
+            Err(AuthError::Unauthorized)
+        );
+
+        let mut old_host = host_session();
+        assert!(old_host.install_grant(&native_grant).is_err());
     }
 }

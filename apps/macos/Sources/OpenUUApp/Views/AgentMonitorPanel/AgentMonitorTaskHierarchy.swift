@@ -1,0 +1,156 @@
+import Foundation
+
+struct AgentMonitorRunningApp: Equatable, Sendable {
+    let bundleID: String
+    let name: String
+    let isInstalledOnly: Bool
+
+    init(
+        bundleID: String,
+        name: String,
+        isInstalledOnly: Bool = false
+    ) {
+        self.bundleID = bundleID
+        self.name = name
+        self.isInstalledOnly = isInstalledOnly
+    }
+}
+
+enum AgentMonitorRunningAppClassifier {
+    static func source(for app: AgentMonitorRunningApp) -> AgentMonitorSource? {
+        guard !app.isInstalledOnly else {
+            return nil
+        }
+        let bundle = app.bundleID
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let name = app.name
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        if bundle == "com.openai.codex"
+            || bundle.hasPrefix("com.openai.codex.")
+            || name == "codex"
+            || name.hasPrefix("codex ") {
+            return .codex
+        }
+        if bundle == "com.google.antigravity"
+            || bundle.hasPrefix("com.google.antigravity.")
+            || name == "antigravity"
+            || name.hasPrefix("antigravity ") {
+            return .antigravity
+        }
+        if bundle == "com.stablyai.orca"
+            || bundle.hasPrefix("com.stablyai.orca.")
+            || name == "orca"
+            || name.hasPrefix("orca ") {
+            return .orca
+        }
+        if bundle == "com.anthropic.claudefordesktop"
+            || bundle == "ai.usemagpie.claude-desktop"
+            || bundle.contains("claudecode")
+            || bundle.contains("claude.code")
+            || bundle.contains("claude-code")
+            || name == "claude"
+            || name == "claude magpie"
+            || name.contains("claude code")
+            || name.contains("claude-code") {
+            return .claudeCode
+        }
+        return nil
+    }
+}
+
+enum AgentMonitorTaskHighlight: String, CaseIterable, Sendable {
+    case pending
+    case running
+    case ended
+
+    var displayName: String {
+        switch self {
+        case .pending: return "待处理"
+        case .running: return "进行中"
+        case .ended: return "已结束"
+        }
+    }
+}
+
+struct AgentMonitorHighlightCounts: Equatable, Sendable {
+    var pending: Int = 0
+    var running: Int = 0
+    var ended: Int = 0
+
+    var total: Int {
+        pending + running + ended
+    }
+
+    var hasAny: Bool {
+        total > 0
+    }
+
+    var ordered: [(highlight: AgentMonitorTaskHighlight, count: Int)] {
+        [
+            (.pending, pending),
+            (.running, running),
+            (.ended, ended),
+        ].filter { $0.count > 0 }
+    }
+
+    mutating func add(_ highlight: AgentMonitorTaskHighlight) {
+        switch highlight {
+        case .pending:
+            pending += 1
+        case .running:
+            running += 1
+        case .ended:
+            ended += 1
+        }
+    }
+
+    static func + (lhs: AgentMonitorHighlightCounts, rhs: AgentMonitorHighlightCounts) -> AgentMonitorHighlightCounts {
+        AgentMonitorHighlightCounts(
+            pending: lhs.pending + rhs.pending,
+            running: lhs.running + rhs.running,
+            ended: lhs.ended + rhs.ended
+        )
+    }
+
+    var accessibilityText: String {
+        let parts = ordered.map { "\($0.highlight.displayName) \($0.count)" }
+        return parts.isEmpty ? "无状态提示" : parts.joined(separator: "，")
+    }
+}
+
+struct AgentMonitorAgentSummary: Identifiable, Equatable, Sendable {
+    let hostKey: String
+    let hostDisplayName: String
+    let source: AgentMonitorSource
+    let taskCount: Int
+    let highlights: AgentMonitorHighlightCounts
+    let latestUpdatedAt: Date
+
+    var id: String {
+        "\(hostKey)|\(source.rawValue)"
+    }
+
+    var displayName: String {
+        source.displayName
+    }
+}
+
+struct AgentMonitorHostSummary: Identifiable, Equatable, Sendable {
+    let hostKey: String
+    let displayName: String
+    let agents: [AgentMonitorAgentSummary]
+    let highlights: AgentMonitorHighlightCounts
+    let latestUpdatedAt: Date?
+    let isAuthorized: Bool
+
+    var id: String {
+        hostKey
+    }
+
+    var hasStartedAgents: Bool {
+        !agents.isEmpty
+    }
+}

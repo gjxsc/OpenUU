@@ -110,6 +110,60 @@ func agentBannerSymbol(_ style: AgentMonitorPanelBanner.Style) -> String {
     }
 }
 
+func agentHighlightColor(
+    _ highlight: AgentMonitorTaskHighlight,
+    palette: AgentMonitorSurfacePalette
+) -> Color {
+    switch highlight {
+    case .pending:
+        return Color(nsColor: .systemYellow)
+    case .running:
+        return Color(nsColor: .systemGreen)
+    case .ended:
+        return Color(nsColor: .systemRed)
+    }
+}
+
+struct AgentMonitorHighlightDots: View {
+    let counts: AgentMonitorHighlightCounts
+    let palette: AgentMonitorSurfacePalette
+
+    var body: some View {
+        if counts.hasAny {
+            HStack(spacing: 5) {
+                ForEach(
+                    Array(counts.ordered.enumerated()),
+                    id: \.element.highlight
+                ) { _, item in
+                    HStack(spacing: 2) {
+                        Circle()
+                            .fill(
+                                agentHighlightColor(
+                                    item.highlight,
+                                    palette: palette
+                                )
+                            )
+                            .frame(width: 7, height: 7)
+                            .overlay(
+                                Circle()
+                                    .stroke(
+                                        Color.black.opacity(0.18),
+                                        lineWidth: 0.5
+                                    )
+                            )
+                        if item.count > 1 {
+                            Text("\(item.count)")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            .accessibilityHidden(true)
+        }
+    }
+}
+
 extension View {
     func agentCard(
         palette: AgentMonitorSurfacePalette,

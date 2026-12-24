@@ -8,15 +8,20 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use openuu_core::ffi::{
-    openuu_agent_accept_hello, openuu_agent_approve_coding_grant, openuu_agent_approve_grant,
-    openuu_agent_configure_host, openuu_agent_connect_client,
-    openuu_agent_decode_projection_frame_json, openuu_agent_disconnect,
-    openuu_agent_grants_json, openuu_agent_pending_subscription_json,
-    openuu_agent_reject_grant, openuu_agent_request_subscription, openuu_agent_revoke_grant,
-    openuu_agent_send_frame, openuu_agent_send_projection_snapshot_json,
-    openuu_agent_status_json, openuu_connect_client, openuu_disconnect, openuu_free_string,
-    openuu_get_identity_json, openuu_runtime_create_with_dir, openuu_runtime_destroy,
-    openuu_send_badge_update, openuu_start_host, openuu_stop_host, OpenUURuntime,
+    openuu_agent_accept_hello, openuu_agent_approve_approval_grant,
+    openuu_agent_approve_coding_grant, openuu_agent_approve_grant, openuu_agent_configure_host,
+    openuu_agent_connect_client, openuu_agent_decode_approval_frame_json,
+    openuu_agent_decode_projection_frame_json, openuu_agent_disconnect, openuu_agent_grants_json,
+    openuu_agent_pending_approval_grant_json, openuu_agent_pending_subscription_json,
+    openuu_agent_reject_grant, openuu_agent_request_approval_grant,
+    openuu_agent_request_subscription, openuu_agent_resolve_approval_decision_json,
+    openuu_agent_revoke_grant, openuu_agent_send_approval_decision_json,
+    openuu_agent_send_approval_request_json, openuu_agent_send_frame,
+    openuu_agent_send_projection_snapshot_json, openuu_agent_status_json,
+    openuu_agent_withdraw_approval_json, openuu_connect_client, openuu_disconnect,
+    openuu_free_string, openuu_get_identity_json, openuu_runtime_create_with_dir,
+    openuu_runtime_destroy, openuu_send_badge_update, openuu_start_host, openuu_stop_host,
+    OpenUURuntime,
 };
 use openuu_core::identity::now_epoch_ms;
 use openuu_core::protocol::pb;
@@ -98,6 +103,35 @@ fn wait_for_frame(receiver: &Receiver<String>, expected_tag: u32) -> serde_json:
     }
 }
 
+fn frame_payload_bytes(frame: &serde_json::Value) -> Vec<u8> {
+    let encoded = frame["frame_protobuf_b64"]
+        .as_str()
+        .expect("Agent frame payload must be base64");
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .expect("Agent frame payload base64 must decode")
+}
+
+fn has_frame_with_tag(receiver: &Receiver<String>, tag: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        match receiver.recv_timeout(remaining) {
+            Ok(message) => {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&message) {
+                    if value["frame_tag"].as_u64() == Some(tag as u64) {
+                        return true;
+                    }
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
 fn wait_for_control_event(receiver: &Receiver<String>, marker: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
@@ -154,12 +188,7 @@ unsafe fn agent_pending(runtime: *mut OpenUURuntime) -> serde_json::Value {
 }
 
 fn decode_frame_payload<T: Message + Default>(frame: &serde_json::Value) -> T {
-    let encoded = frame["frame_protobuf_b64"]
-        .as_str()
-        .expect("frame payload must be base64");
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .expect("frame payload base64 must decode");
+    let bytes = frame_payload_bytes(frame);
     T::decode(bytes.as_slice()).expect("frame payload protobuf must decode")
 }
 
@@ -179,6 +208,26 @@ unsafe fn decode_projection_ffi(
     openuu_free_string(ptr);
     text.map(|text| {
         let value = serde_json::from_str(&text).expect("projection JSON must parse");
+        (text, value)
+    })
+}
+
+unsafe fn decode_approval_ffi(
+    frame_tag: u32,
+    frame_bytes: &[u8],
+) -> Option<(String, serde_json::Value)> {
+    let ptr = openuu_agent_decode_approval_frame_json(
+        frame_tag,
+        frame_bytes.as_ptr(),
+        frame_bytes.len(),
+    );
+    if ptr.is_null() {
+        return None;
+    }
+    let text = CStr::from_ptr(ptr).to_str().ok().map(str::to_owned);
+    openuu_free_string(ptr);
+    text.map(|text| {
+        let value = serde_json::from_str(&text).expect("approval frame JSON must parse");
         (text, value)
     })
 }
@@ -207,6 +256,8 @@ fn sample_snapshot(source: pb::AgentSourceKind, watermark: u64) -> pb::AgentSnap
             last_progress_at_ms: 1_700_000_000_000,
             actionable: false,
             stale: false,
+            project_label: String::new(),
+            task_label: String::new(),
         }],
     }
 }
@@ -1208,6 +1259,7 @@ fn high_level_hello_and_subscription_helpers_roundtrip_and_renew() {
             vec![
                 "claude".to_string(),
                 "codex".to_string(),
+                "metadata.read".to_string(),
                 "status.read".to_string(),
             ]
         );
@@ -1221,7 +1273,7 @@ fn high_level_hello_and_subscription_helpers_roundtrip_and_renew() {
         assert_eq!(pending["supported_sources_mask"], 5);
         assert_eq!(
             pending["scopes"],
-            serde_json::json!(["claude", "codex", "status.read"])
+            serde_json::json!(["claude", "codex", "metadata.read", "status.read"])
         );
         assert_eq!(pending["expected_revision"], 0);
         assert_eq!(pending["expires_at_ms"], request.expires_at_ms);
@@ -1263,6 +1315,7 @@ fn high_level_hello_and_subscription_helpers_roundtrip_and_renew() {
                 "antigravity".to_string(),
                 "claude".to_string(),
                 "codex".to_string(),
+                "metadata.read".to_string(),
                 "orca".to_string(),
                 "status.read".to_string(),
             ]
@@ -1292,7 +1345,14 @@ fn high_level_hello_and_subscription_helpers_roundtrip_and_renew() {
         assert_eq!(records[0]["status"], "active");
         assert_eq!(
             records[0]["scopes"],
-            serde_json::json!(["antigravity", "claude", "codex", "orca", "status.read"])
+            serde_json::json!([
+                "antigravity",
+                "claude",
+                "codex",
+                "metadata.read",
+                "orca",
+                "status.read"
+            ])
         );
         assert_eq!(agent_pending(host_rt)["pending"], false);
 
@@ -3397,6 +3457,8 @@ fn coding_snapshot_ffi_roundtrip_preserves_viewer_and_validates_inputs() {
                 "last_progress_at_ms": 1_700_000_000_600u64,
                 "actionable": false,
                 "stale": false,
+                "project_label": "OpenUU Workspace",
+                "task_label": "Coding Monitor",
             }, {
                 "task_id": "task-completed",
                 "canonical_session_id": "session-projection-2",
@@ -3414,6 +3476,8 @@ fn coding_snapshot_ffi_roundtrip_preserves_viewer_and_validates_inputs() {
                 "last_progress_at_ms": 1_700_000_000_700u64,
                 "actionable": false,
                 "stale": true,
+                "project_label": "OpenUU Workspace",
+                "task_label": "Completed checkout",
             }],
         });
         let snapshot_c = CString::new(snapshot_value.to_string()).unwrap();
@@ -3630,6 +3694,8 @@ fn projection_frame_decode_is_strict_and_covers_delta_enums() {
             last_progress_at_ms: 1_700_000_000_850,
             actionable: true,
             stale: false,
+            project_label: "OpenUU Workspace".into(),
+            task_label: "Coding Monitor".into(),
         }],
         resolved_task_ids: vec!["task-resolved".into()],
         notifications: vec![pb::AgentNotification {
@@ -3677,6 +3743,8 @@ fn projection_frame_decode_is_strict_and_covers_delta_enums() {
                     "last_progress_at_ms": 1_700_000_000_850u64,
                     "actionable": true,
                     "stale": false,
+                    "project_label": "OpenUU Workspace",
+                    "task_label": "Coding Monitor",
                 }],
                 "resolved_task_ids": ["task-resolved"],
                 "notifications": [{
@@ -3740,5 +3808,792 @@ fn projection_frame_decode_is_strict_and_covers_delta_enums() {
         };
         let invalid_snapshot_bytes = invalid_snapshot.encode_to_vec();
         assert!(decode_projection_ffi(15, &invalid_snapshot_bytes).is_none());
+    }
+}
+
+#[test]
+fn approval_bridge_roundtrip_is_single_use_and_requires_native_grant() {
+    let unique = uuid::Uuid::new_v4().to_string();
+    let root = std::env::temp_dir().join(format!("openuu-agent-approval-{unique}"));
+    let host_dir = CString::new(root.join("host").to_string_lossy().as_ref()).unwrap();
+    let observer_dir = CString::new(root.join("observer").to_string_lossy().as_ref()).unwrap();
+    let host_name = CString::new("Approval-Host").unwrap();
+    let observer_name = CString::new("Approval-Observer").unwrap();
+    let (host_frames, host_frame_rx) = ChannelCtx::new();
+    let (host_statuses, host_status_rx) = ChannelCtx::new();
+    let (observer_events, observer_event_rx) = ChannelCtx::new();
+
+    unsafe {
+        let host_rt = openuu_runtime_create_with_dir(host_name.as_ptr(), host_dir.as_ptr());
+        let observer_rt =
+            openuu_runtime_create_with_dir(observer_name.as_ptr(), observer_dir.as_ptr());
+        assert!(!host_rt.is_null() && !observer_rt.is_null());
+        let host_device_id = runtime_device_id(host_rt);
+        let observer_device_id = runtime_device_id(observer_rt);
+        assert_eq!(
+            openuu_agent_configure_host(
+                host_rt,
+                true,
+                Some(agent_frame_callback),
+                host_frames.pointer(),
+            ),
+            0
+        );
+        let mut pin_buf = [0 as c_char; 16];
+        let host_port = openuu_start_host(
+            host_rt,
+            0,
+            pin_buf.as_mut_ptr(),
+            pin_buf.len(),
+            Some(control_callback),
+            None,
+            Some(status_callback),
+            host_statuses.pointer(),
+        );
+        assert!(host_port > 0);
+        let pin = CStr::from_ptr(pin_buf.as_ptr()).to_str().unwrap().to_string();
+        let host_ip = CString::new("127.0.0.1").unwrap();
+        let pin_c = CString::new(pin).unwrap();
+        let subscription = CString::new("sub-approval-1").unwrap();
+        assert_eq!(
+            openuu_agent_connect_client(
+                observer_rt,
+                host_ip.as_ptr(),
+                host_port,
+                pin_c.as_ptr(),
+                subscription.as_ptr(),
+                1,
+                1,
+                Some(agent_frame_callback),
+                Some(status_callback),
+                observer_events.pointer(),
+            ),
+            0
+        );
+        let _ = wait_for_prefix(&observer_event_rx, "connected to host:");
+        let _ = wait_for_prefix(&host_status_rx, "Agent Monitor connected:");
+        let _ = acknowledge_hello(
+            host_rt,
+            &host_device_id,
+            &host_frame_rx,
+            &observer_event_rx,
+        );
+
+        let _ = request_and_approve_grant(
+            host_rt,
+            observer_rt,
+            &observer_device_id,
+            0,
+            &["status.read", "codex"],
+            &host_frame_rx,
+            &observer_event_rx,
+        );
+        assert_eq!(agent_status(host_rt)["authorized"], true);
+        assert_eq!(agent_status(observer_rt)["authorized"], true);
+        assert_eq!(agent_status(host_rt)["approval_authorized"], false);
+        assert_eq!(agent_status(observer_rt)["approval_authorized"], false);
+
+        let approval_request_value = serde_json::json!({
+            "approval_id": "approval-ffi-1",
+            "task_id": "task-ffi-1",
+            "turn_id": "turn-ffi-1",
+            "item_id": "item-ffi-1",
+            "kind": "command",
+            "title": "Run tests",
+            "detail": "cargo test -p openuu-core",
+            "ttl_ms": 60_000u64,
+        });
+        let approval_request_c = CString::new(approval_request_value.to_string()).unwrap();
+        assert_eq!(
+            openuu_agent_send_approval_request_json(host_rt, approval_request_c.as_ptr()),
+            -6,
+            "approval request requires an installed native action grant"
+        );
+        assert_eq!(
+            openuu_agent_send_approval_request_json(observer_rt, approval_request_c.as_ptr()),
+            -6,
+            "only the Host may originate approval requests"
+        );
+        assert_eq!(
+            openuu_agent_send_approval_request_json(std::ptr::null_mut(), approval_request_c.as_ptr()),
+            -1
+        );
+        assert_eq!(
+            openuu_agent_send_approval_request_json(host_rt, std::ptr::null()),
+            -1
+        );
+        let invalid_utf8 = CString::from_vec_with_nul(vec![0xff, 0]).unwrap();
+        assert_eq!(
+            openuu_agent_send_approval_request_json(host_rt, invalid_utf8.as_ptr()),
+            -2
+        );
+
+        for invalid in [
+            "not-json".to_string(),
+            {
+                let mut value = approval_request_value.clone();
+                value["ttl_ms"] = serde_json::json!(0);
+                value.to_string()
+            },
+            {
+                let mut value = approval_request_value.clone();
+                value["ttl_ms"] = serde_json::json!(300_001u64);
+                value.to_string()
+            },
+            {
+                let mut value = approval_request_value.clone();
+                value["kind"] = serde_json::json!("shell");
+                value.to_string()
+            },
+            {
+                let mut value = approval_request_value.clone();
+                value["title"] = serde_json::json!("Run\ntests");
+                value.to_string()
+            },
+            {
+                let mut value = approval_request_value.clone();
+                value["prompt"] = serde_json::json!("must-not-pass");
+                value.to_string()
+            },
+            {
+                let mut value = approval_request_value.clone();
+                value["title"] = serde_json::json!("x".repeat(81));
+                value.to_string()
+            },
+        ] {
+            let invalid_c = CString::new(invalid).unwrap();
+            assert_eq!(
+                openuu_agent_send_approval_request_json(host_rt, invalid_c.as_ptr()),
+                -4
+            );
+        }
+
+        let decision_1_value = serde_json::json!({
+            "approval_id": "approval-ffi-1",
+            "expected_revision": 1,
+            "choice": "approve",
+            "idempotency_key": "idem-approval-0001",
+        });
+        let decision_1_c = CString::new(decision_1_value.to_string()).unwrap();
+        assert_eq!(
+            openuu_agent_send_approval_decision_json(observer_rt, decision_1_c.as_ptr()),
+            -6,
+            "approval decision requires an installed native action grant and request"
+        );
+        assert_eq!(
+            openuu_agent_send_approval_decision_json(host_rt, decision_1_c.as_ptr()),
+            -6,
+            "only the Observer may send approval decisions"
+        );
+        assert_eq!(
+            openuu_agent_send_approval_decision_json(std::ptr::null_mut(), decision_1_c.as_ptr()),
+            -1
+        );
+
+        assert_eq!(openuu_agent_request_approval_grant(observer_rt, 0), -4);
+        assert_eq!(
+            openuu_agent_request_approval_grant(observer_rt, 300_001),
+            -4
+        );
+        assert_eq!(
+            openuu_agent_request_approval_grant(host_rt, 60_000),
+            -6
+        );
+        assert_eq!(
+            openuu_agent_request_approval_grant(observer_rt, 60_000),
+            0
+        );
+        let _ = wait_for_frame(&host_frame_rx, 12);
+        let pending_approval_ptr = openuu_agent_pending_approval_grant_json(host_rt);
+        assert!(!pending_approval_ptr.is_null());
+        let pending_approval: serde_json::Value =
+            serde_json::from_str(CStr::from_ptr(pending_approval_ptr).to_str().unwrap()).unwrap();
+        openuu_free_string(pending_approval_ptr);
+        assert_eq!(pending_approval["pending"], true);
+        assert_eq!(
+            pending_approval["subject_device_id"],
+            observer_device_id.as_str()
+        );
+        assert_eq!(
+            pending_approval["scopes"],
+            serde_json::json!(["approval.decide", "approval.read"])
+        );
+        assert_eq!(pending_approval["direction"], "observer_to_host");
+        assert_eq!(pending_approval["purpose"], "native_action");
+        assert_eq!(pending_approval["host_generation"], 1);
+        let host_pending = agent_status(host_rt);
+        assert_eq!(host_pending["pending_approval_grant"], true);
+        assert_eq!(host_pending["approval_authorized"], false);
+        assert_eq!(host_pending["approval_grant_state"], "none");
+        assert_eq!(openuu_agent_approve_approval_grant(observer_rt), -6);
+        assert_eq!(openuu_agent_approve_approval_grant(host_rt), 0);
+        let _ = wait_for_frame(&observer_event_rx, 13);
+        let host_approved = agent_status(host_rt);
+        let observer_approved = agent_status(observer_rt);
+        assert_eq!(host_approved["pending_approval_grant"], false);
+        assert_eq!(host_approved["approval_authorized"], true);
+        assert_eq!(host_approved["approval_grant_state"], "active");
+        assert_eq!(host_approved["authorized"], true);
+        let approval_grant_id = host_approved["approval_grant_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let approval_grant_revision = host_approved["approval_grant_revision"]
+            .as_u64()
+            .unwrap() as u32;
+        assert!(!approval_grant_id.is_empty());
+        assert_eq!(observer_approved["authorized"], true);
+        assert_eq!(observer_approved["approval_authorized"], true);
+        assert_eq!(observer_approved["approval_grant_state"], "active");
+        assert_eq!(
+            observer_approved["approval_grant_id"].as_str(),
+            Some(approval_grant_id.as_str())
+        );
+        assert_eq!(
+            observer_approved["approval_grant_revision"].as_u64(),
+            Some(approval_grant_revision as u64)
+        );
+
+        let bypass_request = pb::AgentApprovalRequest {
+            approval_id: "approval-bypass".into(),
+            task_id: "task-ffi-1".into(),
+            turn_id: "turn-ffi-1".into(),
+            item_id: "item-ffi-1".into(),
+            kind: pb::AgentApprovalKind::Command as i32,
+            title: "Bypass generic send".into(),
+            detail: String::new(),
+            revision: 1,
+            created_at_ms: now_epoch_ms(),
+            expires_at_ms: now_epoch_ms() + 60_000,
+        };
+        assert_eq!(
+            send_agent_frame(host_rt, 21, &bypass_request),
+            -6,
+            "generic send_frame must not bypass approval authorization"
+        );
+
+        assert_eq!(
+            openuu_agent_send_approval_request_json(host_rt, approval_request_c.as_ptr()),
+            0
+        );
+        let request_frame = wait_for_frame(&observer_event_rx, 21);
+        let request_bytes = frame_payload_bytes(&request_frame);
+        let request_proto: pb::AgentApprovalRequest = decode_frame_payload(&request_frame);
+        assert_eq!(request_proto.approval_id, "approval-ffi-1");
+        assert_eq!(request_proto.task_id, "task-ffi-1");
+        assert_eq!(request_proto.turn_id, "turn-ffi-1");
+        assert_eq!(request_proto.item_id, "item-ffi-1");
+        assert_eq!(request_proto.kind, pb::AgentApprovalKind::Command as i32);
+        assert_eq!(request_proto.title, "Run tests");
+        assert_eq!(request_proto.detail, "cargo test -p openuu-core");
+        assert_eq!(request_proto.revision, 1);
+        assert!(request_proto.created_at_ms > 0);
+        assert!(request_proto.expires_at_ms > request_proto.created_at_ms);
+        let (_, decoded_request) = decode_approval_ffi(21, &request_bytes)
+            .expect("approval request frame must decode through FFI");
+        assert_eq!(decoded_request["frame_tag"], 21);
+        let request_object = decoded_request["approval_request"].as_object().unwrap();
+        assert_eq!(request_object.len(), 10);
+        assert_eq!(request_object["approval_id"], "approval-ffi-1");
+        assert_eq!(request_object["kind"], "command");
+        assert_eq!(request_object["title"], "Run tests");
+        assert_eq!(request_object["detail"], "cargo test -p openuu-core");
+        assert_eq!(request_object["revision"], 1);
+        assert_eq!(
+            request_object["created_at_ms"].as_u64(),
+            Some(request_proto.created_at_ms)
+        );
+        assert_eq!(
+            request_object["expires_at_ms"].as_u64(),
+            Some(request_proto.expires_at_ms)
+        );
+
+        assert_eq!(
+            openuu_agent_send_approval_decision_json(observer_rt, decision_1_c.as_ptr()),
+            0
+        );
+        let decision_frame = wait_for_frame(&host_frame_rx, 22);
+        let decision_bytes = frame_payload_bytes(&decision_frame);
+        let decision_proto: pb::AgentApprovalDecision = decode_frame_payload(&decision_frame);
+        assert_eq!(decision_proto.approval_id, "approval-ffi-1");
+        assert_eq!(decision_proto.expected_revision, 1);
+        assert_eq!(decision_proto.choice, pb::AgentApprovalChoice::Approve as i32);
+        assert_eq!(decision_proto.idempotency_key, "idem-approval-0001");
+        assert!(decision_proto.decided_at_ms > 0);
+        let (decoded_decision_text, decoded_decision) =
+            decode_approval_ffi(22, &decision_bytes)
+                .expect("approval decision frame must decode through FFI");
+        assert_eq!(decoded_decision["frame_tag"], 22);
+        let decision_object = decoded_decision["approval_decision"].as_object().unwrap();
+        assert_eq!(decision_object.len(), 5);
+        assert_eq!(decision_object["approval_id"], "approval-ffi-1");
+        assert_eq!(decision_object["expected_revision"], 1);
+        assert_eq!(decision_object["choice"], "approve");
+        assert_eq!(decision_object["idempotency_key"], "idem-approval-0001");
+        assert_eq!(
+            decision_object["decided_at_ms"].as_u64(),
+            Some(decision_proto.decided_at_ms)
+        );
+        assert_eq!(
+            openuu_agent_send_approval_decision_json(observer_rt, decision_1_c.as_ptr()),
+            -6,
+            "queued decisions must not be resent"
+        );
+        assert!(
+            !has_frame_with_tag(&host_frame_rx, 22, Duration::from_millis(250)),
+            "duplicate observer decision must not be retransmitted"
+        );
+
+        let decoded_decision_c = CString::new(decoded_decision_text).unwrap();
+        let resolved_ptr =
+            openuu_agent_resolve_approval_decision_json(host_rt, decoded_decision_c.as_ptr());
+        assert!(!resolved_ptr.is_null());
+        let resolved_text = CStr::from_ptr(resolved_ptr).to_str().unwrap().to_string();
+        openuu_free_string(resolved_ptr);
+        let resolved: serde_json::Value = serde_json::from_str(&resolved_text).unwrap();
+        let resolved_object = resolved.as_object().unwrap();
+        assert_eq!(resolved_object.len(), 4);
+        assert_eq!(resolved_object["approval_id"], "approval-ffi-1");
+        assert_eq!(resolved_object["choice"], "approve");
+        assert_eq!(resolved_object["status"], "applied");
+        let resolved_at_ms = resolved_object["resolved_at_ms"].as_u64().unwrap();
+        assert!(resolved_at_ms > 0);
+
+        let result_frame = wait_for_frame(&observer_event_rx, 23);
+        let result_bytes = frame_payload_bytes(&result_frame);
+        let result_proto: pb::AgentApprovalResult = decode_frame_payload(&result_frame);
+        assert_eq!(result_proto.approval_id, "approval-ffi-1");
+        assert_eq!(result_proto.revision, 1);
+        assert_eq!(result_proto.choice, pb::AgentApprovalChoice::Approve as i32);
+        assert_eq!(
+            result_proto.status,
+            pb::AgentApprovalResultStatus::AgentApprovalResultApplied as i32
+        );
+        assert_eq!(result_proto.resolved_at_ms, resolved_at_ms);
+        let (_, decoded_result) = decode_approval_ffi(23, &result_bytes)
+            .expect("approval result frame must decode through FFI");
+        assert_eq!(decoded_result["frame_tag"], 23);
+        let result_object = decoded_result["approval_result"].as_object().unwrap();
+        assert_eq!(result_object.len(), 5);
+        assert_eq!(result_object["approval_id"], "approval-ffi-1");
+        assert_eq!(result_object["revision"], 1);
+        assert_eq!(result_object["choice"], "approve");
+        assert_eq!(result_object["status"], "applied");
+        assert_eq!(
+            result_object["resolved_at_ms"].as_u64(),
+            Some(resolved_at_ms)
+        );
+
+        let bare_decision =
+            serde_json::to_string(&decoded_decision["approval_decision"]).unwrap();
+        let bare_decision_c = CString::new(bare_decision).unwrap();
+        let duplicate_ptr =
+            openuu_agent_resolve_approval_decision_json(host_rt, bare_decision_c.as_ptr());
+        assert!(!duplicate_ptr.is_null());
+        let duplicate_text = CStr::from_ptr(duplicate_ptr).to_str().unwrap().to_string();
+        openuu_free_string(duplicate_ptr);
+        let duplicate: serde_json::Value = serde_json::from_str(&duplicate_text).unwrap();
+        assert_eq!(duplicate["approval_id"], "approval-ffi-1");
+        assert_eq!(duplicate["choice"], "approve");
+        assert_eq!(duplicate["status"], "rejected_duplicate");
+        assert!(
+            !has_frame_with_tag(&observer_event_rx, 23, Duration::from_millis(250)),
+            "duplicate resolve must not replay the applied result frame"
+        );
+        assert_eq!(
+            openuu_agent_send_approval_decision_json(observer_rt, decision_1_c.as_ptr()),
+            -6,
+            "observer cannot re-decide after applied"
+        );
+        assert!(
+            !has_frame_with_tag(&host_frame_rx, 22, Duration::from_millis(250)),
+            "observer must not resend a decision after applied"
+        );
+        let conflict_decision = serde_json::json!({
+            "approval_id": "approval-ffi-1",
+            "expected_revision": 1,
+            "choice": "deny",
+            "idempotency_key": "idem-approval-0002",
+        });
+        let conflict_decision_c = CString::new(conflict_decision.to_string()).unwrap();
+        assert_eq!(
+            openuu_agent_send_approval_decision_json(observer_rt, conflict_decision_c.as_ptr()),
+            -6
+        );
+        assert!(
+            !has_frame_with_tag(&host_frame_rx, 22, Duration::from_millis(250)),
+            "conflicting observer decision must not be sent"
+        );
+
+        let approval_2_request = serde_json::json!({
+            "approval_id": "approval-ffi-2",
+            "task_id": "task-ffi-2",
+            "turn_id": "turn-ffi-2",
+            "item_id": "item-ffi-2",
+            "kind": "permissions",
+            "title": "Allow network access",
+            "detail": "",
+            "ttl_ms": 60_000u64,
+        });
+        let approval_2_c = CString::new(approval_2_request.to_string()).unwrap();
+        assert_eq!(
+            openuu_agent_send_approval_request_json(host_rt, approval_2_c.as_ptr()),
+            0
+        );
+        let _ = wait_for_frame(&observer_event_rx, 21);
+        let approval_2_id = CString::new("approval-ffi-2").unwrap();
+        let withdraw_reason = CString::new("user_withdrawn").unwrap();
+        let bad_reason = CString::new("bad reason!").unwrap();
+        assert_eq!(
+            openuu_agent_withdraw_approval_json(
+                host_rt,
+                approval_2_id.as_ptr(),
+                bad_reason.as_ptr()
+            ),
+            -4
+        );
+        assert_eq!(
+            openuu_agent_withdraw_approval_json(
+                observer_rt,
+                approval_2_id.as_ptr(),
+                withdraw_reason.as_ptr()
+            ),
+            -6
+        );
+        assert_eq!(
+            openuu_agent_withdraw_approval_json(
+                host_rt,
+                approval_2_id.as_ptr(),
+                withdraw_reason.as_ptr()
+            ),
+            0
+        );
+        let withdraw_frame = wait_for_frame(&observer_event_rx, 24);
+        let withdraw_bytes = frame_payload_bytes(&withdraw_frame);
+        let withdraw_proto: pb::AgentApprovalWithdraw = decode_frame_payload(&withdraw_frame);
+        assert_eq!(withdraw_proto.approval_id, "approval-ffi-2");
+        assert_eq!(withdraw_proto.revision, 1);
+        assert_eq!(withdraw_proto.reason_code, "user_withdrawn");
+        let (_, decoded_withdraw) = decode_approval_ffi(24, &withdraw_bytes)
+            .expect("approval withdraw frame must decode through FFI");
+        assert_eq!(decoded_withdraw["frame_tag"], 24);
+        let withdraw_object = decoded_withdraw["approval_withdraw"].as_object().unwrap();
+        assert_eq!(withdraw_object.len(), 3);
+        assert_eq!(withdraw_object["approval_id"], "approval-ffi-2");
+        assert_eq!(withdraw_object["revision"], 1);
+        assert_eq!(withdraw_object["reason_code"], "user_withdrawn");
+
+        let decision_2_c = CString::new(
+            serde_json::json!({
+                "approval_id": "approval-ffi-2",
+                "expected_revision": 1,
+                "choice": "approve",
+                "idempotency_key": "idem-approval-0003",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            openuu_agent_send_approval_decision_json(observer_rt, decision_2_c.as_ptr()),
+            -6
+        );
+        assert!(
+            !has_frame_with_tag(&host_frame_rx, 22, Duration::from_millis(250)),
+            "withdrawn approval must not emit a decision"
+        );
+        assert_eq!(
+            openuu_agent_withdraw_approval_json(
+                host_rt,
+                approval_2_id.as_ptr(),
+                withdraw_reason.as_ptr()
+            ),
+            -6
+        );
+        assert!(
+            !has_frame_with_tag(&observer_event_rx, 24, Duration::from_millis(250)),
+            "withdraw must not be replayed"
+        );
+        let missing_id = CString::new("approval-missing").unwrap();
+        assert_eq!(
+            openuu_agent_withdraw_approval_json(
+                host_rt,
+                missing_id.as_ptr(),
+                withdraw_reason.as_ptr()
+            ),
+            -3
+        );
+        let missing_decision = CString::new(
+            serde_json::json!({
+                "approval_id": "approval-missing",
+                "expected_revision": 1,
+                "choice": "approve",
+                "idempotency_key": "idem-approval-0004",
+                "decided_at_ms": 123u64,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            openuu_agent_resolve_approval_decision_json(host_rt, missing_decision.as_ptr())
+                .is_null()
+        );
+        let wrong_wrapper = CString::new(
+            serde_json::json!({
+                "frame_tag": 21,
+                "approval_decision": {
+                    "approval_id": "approval-ffi-1",
+                    "expected_revision": 1,
+                    "choice": "approve",
+                    "idempotency_key": "idem-approval-0001",
+                    "decided_at_ms": 123u64,
+                },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            openuu_agent_resolve_approval_decision_json(host_rt, wrong_wrapper.as_ptr())
+                .is_null()
+        );
+        assert_eq!(
+            openuu_agent_send_approval_decision_json(host_rt, invalid_utf8.as_ptr()),
+            -2
+        );
+        assert_eq!(
+            openuu_agent_withdraw_approval_json(host_rt, invalid_utf8.as_ptr(), std::ptr::null()),
+            -2
+        );
+        assert!(openuu_agent_resolve_approval_decision_json(host_rt, invalid_utf8.as_ptr())
+            .is_null());
+        assert!(
+            openuu_agent_resolve_approval_decision_json(std::ptr::null_mut(), missing_decision.as_ptr())
+                .is_null()
+        );
+
+        let native_grant_id_c = CString::new(approval_grant_id.clone()).unwrap();
+        let revoke_reason_c = CString::new("user_revoked").unwrap();
+        assert_eq!(
+            openuu_agent_revoke_grant(
+                host_rt,
+                native_grant_id_c.as_ptr(),
+                approval_grant_revision,
+                revoke_reason_c.as_ptr(),
+            ),
+            0
+        );
+        let revoke_frame = wait_for_frame(&observer_event_rx, 14);
+        let revoke_proto: pb::AgentSubscriptionRevoke = decode_frame_payload(&revoke_frame);
+        assert_eq!(revoke_proto.grant_id, approval_grant_id);
+        assert_eq!(revoke_proto.revision, approval_grant_revision + 1);
+        let host_revoked = agent_status(host_rt);
+        let observer_revoked = agent_status(observer_rt);
+        assert_eq!(host_revoked["authorized"], true);
+        assert_eq!(host_revoked["approval_authorized"], false);
+        assert!(host_revoked["approval_grant_id"].is_null());
+        assert_eq!(observer_revoked["authorized"], true);
+        assert_eq!(observer_revoked["approval_authorized"], false);
+        assert!(observer_revoked["approval_grant_id"].is_null());
+        assert_eq!(
+            openuu_agent_send_approval_request_json(host_rt, approval_request_c.as_ptr()),
+            -6,
+            "revoking the native action grant blocks new approval requests"
+        );
+        assert_eq!(
+            openuu_agent_request_approval_grant(observer_rt, 60_000),
+            -6,
+            "a revoked native action grant cannot be silently re-requested"
+        );
+
+        openuu_agent_disconnect(observer_rt);
+        openuu_disconnect(observer_rt);
+        openuu_stop_host(host_rt);
+        openuu_runtime_destroy(observer_rt);
+        openuu_runtime_destroy(host_rt);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn approval_frame_decode_is_strict_and_covers_all_tags() {
+    let request = pb::AgentApprovalRequest {
+        approval_id: "approval-decode-1".into(),
+        task_id: "task-decode-1".into(),
+        turn_id: "turn-decode-1".into(),
+        item_id: "item-decode-1".into(),
+        kind: pb::AgentApprovalKind::FileChange as i32,
+        title: "Edit config".into(),
+        detail: "line one\nline two".into(),
+        revision: 1,
+        created_at_ms: 1_000,
+        expires_at_ms: 61_000,
+    };
+    let decision = pb::AgentApprovalDecision {
+        approval_id: "approval-decode-1".into(),
+        expected_revision: 1,
+        choice: pb::AgentApprovalChoice::Deny as i32,
+        idempotency_key: "idem-decode-00000001".into(),
+        decided_at_ms: 2_000,
+    };
+    let result = pb::AgentApprovalResult {
+        approval_id: "approval-decode-1".into(),
+        revision: 1,
+        choice: pb::AgentApprovalChoice::Approve as i32,
+        status: pb::AgentApprovalResultStatus::AgentApprovalResultRejectedExpired as i32,
+        resolved_at_ms: 3_000,
+    };
+    let withdraw = pb::AgentApprovalWithdraw {
+        approval_id: "approval-decode-1".into(),
+        revision: 1,
+        reason_code: "user_withdrawn".into(),
+    };
+
+    unsafe {
+        let request_bytes = request.encode_to_vec();
+        let (_, decoded) = decode_approval_ffi(21, &request_bytes).unwrap();
+        assert_eq!(
+            decoded,
+            serde_json::json!({
+                "frame_tag": 21,
+                "approval_request": {
+                    "approval_id": "approval-decode-1",
+                    "task_id": "task-decode-1",
+                    "turn_id": "turn-decode-1",
+                    "item_id": "item-decode-1",
+                    "kind": "file_change",
+                    "title": "Edit config",
+                    "detail": "line one\nline two",
+                    "revision": 1,
+                    "created_at_ms": 1_000u64,
+                    "expires_at_ms": 61_000u64,
+                },
+            })
+        );
+        let decision_bytes = decision.encode_to_vec();
+        let (_, decoded) = decode_approval_ffi(22, &decision_bytes).unwrap();
+        assert_eq!(
+            decoded,
+            serde_json::json!({
+                "frame_tag": 22,
+                "approval_decision": {
+                    "approval_id": "approval-decode-1",
+                    "expected_revision": 1,
+                    "choice": "deny",
+                    "idempotency_key": "idem-decode-00000001",
+                    "decided_at_ms": 2_000u64,
+                },
+            })
+        );
+        let result_bytes = result.encode_to_vec();
+        let (_, decoded) = decode_approval_ffi(23, &result_bytes).unwrap();
+        assert_eq!(
+            decoded,
+            serde_json::json!({
+                "frame_tag": 23,
+                "approval_result": {
+                    "approval_id": "approval-decode-1",
+                    "revision": 1,
+                    "choice": "approve",
+                    "status": "rejected_expired",
+                    "resolved_at_ms": 3_000u64,
+                },
+            })
+        );
+        let withdraw_bytes = withdraw.encode_to_vec();
+        let (_, decoded) = decode_approval_ffi(24, &withdraw_bytes).unwrap();
+        assert_eq!(
+            decoded,
+            serde_json::json!({
+                "frame_tag": 24,
+                "approval_withdraw": {
+                    "approval_id": "approval-decode-1",
+                    "revision": 1,
+                    "reason_code": "user_withdrawn",
+                },
+            })
+        );
+
+        assert!(decode_approval_ffi(20, &request_bytes).is_none());
+        assert!(decode_approval_ffi(25, &request_bytes).is_none());
+        assert!(
+            openuu_agent_decode_approval_frame_json(
+                21,
+                std::ptr::null(),
+                1,
+            )
+            .is_null()
+        );
+        let checked = openuu_agent_decode_approval_frame_json(
+            21,
+            request_bytes.as_ptr(),
+            request_bytes.len(),
+        );
+        assert!(!checked.is_null());
+        openuu_free_string(checked);
+        let empty: [u8; 0] = [];
+        assert!(
+            openuu_agent_decode_approval_frame_json(
+                21,
+                empty.as_ptr(),
+                empty.len(),
+            )
+            .is_null()
+        );
+        let oversized = vec![0u8; 64 * 1024 + 1];
+        assert!(
+            openuu_agent_decode_approval_frame_json(
+                21,
+                oversized.as_ptr(),
+                oversized.len(),
+            )
+            .is_null()
+        );
+
+        let mut bad_kind = request.clone();
+        bad_kind.kind = 99;
+        assert!(decode_approval_ffi(21, &bad_kind.encode_to_vec()).is_none());
+        let mut unsafe_title = request.clone();
+        unsafe_title.title = "bad\ntitle".into();
+        assert!(decode_approval_ffi(21, &unsafe_title.encode_to_vec()).is_none());
+        let mut bad_revision = decision.clone();
+        bad_revision.expected_revision = 2;
+        assert!(decode_approval_ffi(22, &bad_revision.encode_to_vec()).is_none());
+        let mut short_key = decision.clone();
+        short_key.idempotency_key = "short".into();
+        assert!(decode_approval_ffi(22, &short_key.encode_to_vec()).is_none());
+        let mut unspecified_status = result.clone();
+        unspecified_status.status =
+            pb::AgentApprovalResultStatus::AgentApprovalResultUnspecified as i32;
+        assert!(decode_approval_ffi(23, &unspecified_status.encode_to_vec()).is_none());
+        let mut blank_reason = withdraw.clone();
+        blank_reason.reason_code = String::new();
+        assert!(decode_approval_ffi(24, &blank_reason.encode_to_vec()).is_none());
+
+        assert_eq!(
+            openuu_agent_send_approval_request_json(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            ),
+            -1
+        );
+        assert_eq!(
+            openuu_agent_withdraw_approval_json(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            ),
+            -1
+        );
+        assert_eq!(
+            openuu_agent_send_approval_decision_json(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            ),
+            -1
+        );
+        assert!(openuu_agent_resolve_approval_decision_json(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+        .is_null());
     }
 }

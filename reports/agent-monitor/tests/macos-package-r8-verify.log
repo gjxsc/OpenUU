@@ -1,0 +1,37 @@
+=== r8 package verification 2026-12-24T08:37:17Z ===
+== sha256 ==
+a1399abe15e7206f59f63fb51a2fe76031edef6fc042d9f36133a9f0b2e96ca8  build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r8.dmg
+c0a14473c41f5cdf89b6300ed11f7a3ae048175648752a5d3220d0cb91883d9d  build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r8.zip
+== hdiutil verify ==
+     GPT Header（Backup GPT Header：6）：已验证CRC32 $5B67474C
+已验证CRC32 $A84CF520
+hdiutil: verify: checksum of "build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r8.dmg" is VALID
+== unzip -t ==
+    testing: OpenUU.app/Contents/Resources/fr.lproj/InfoPlist.strings   OK
+    testing: OpenUU.app/Contents/Info.plist   OK
+No errors detected in compressed data of build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r8.zip.
+== dmg attach ==
+hdiutil: WARNING: 'hdiutil attach -nobrowse -readonly -mountpoint ...' is deprecated. Please use 'diskutil image attach --mountOptions nobrowse --readOnly --mountPoint ...' instead.
+== dmg app ==
+74ecbfd50f199b9b0ba9b72adc06d54ba1e9f8fcd986cbdf884b7ee1de0fc1e0  /private/tmp/openuu-r8-dmg-mount-final/OpenUU.app/Contents/MacOS/OpenUU
+0.12.5
+1208
+/private/tmp/openuu-r8-dmg-mount-final/OpenUU.app: valid on disk
+/private/tmp/openuu-r8-dmg-mount-final/OpenUU.app: satisfies its Designated Requirement
+/private/tmp/openuu-r8-dmg-mount-final/OpenUU.app/Contents/MacOS/OpenUU: Mach-O 64-bit executable arm64
+0000000100517460 T _openuu_agent_approve_approval_grant
+0000000100517fe4 T _openuu_agent_approve_coding_grant
+00000001005185fc T _openuu_agent_decode_approval_frame_json
+0000000100519978 T _openuu_agent_pending_approval_grant_json
+000000010051b6f0 T _openuu_agent_reject_approval_grant
+000000010051d500 T _openuu_agent_resolve_approval_decision_json
+000000010051f208 T _openuu_agent_send_approval_decision_json
+hdiutil: WARNING: 'hdiutil detach ...' is deprecated. Please use 'diskutil eject ...' instead.
+== zip extract ==
+74ecbfd50f199b9b0ba9b72adc06d54ba1e9f8fcd986cbdf884b7ee1de0fc1e0  /private/tmp/openuu-r8-zip-unpack-final/OpenUU.app/Contents/MacOS/OpenUU
+/private/tmp/openuu-r8-zip-unpack-final/OpenUU.app: valid on disk
+/private/tmp/openuu-r8-zip-unpack-final/OpenUU.app: satisfies its Designated Requirement
+== installed binary ==
+74ecbfd50f199b9b0ba9b72adc06d54ba1e9f8fcd986cbdf884b7ee1de0fc1e0  /Applications/OpenUU.app/Contents/MacOS/OpenUU
+== build binary ==
+74ecbfd50f199b9b0ba9b72adc06d54ba1e9f8fcd986cbdf884b7ee1de0fc1e0  build/OpenUU.app/Contents/MacOS/OpenUU

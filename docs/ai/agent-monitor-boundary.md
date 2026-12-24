@@ -263,3 +263,13 @@
 3. Coding 模式只在设备已连接时可用；点击后先校验已连接会话的远端设备身份与访问 PIN，必要时启用监控运行时，再以独立 Observer 连接发起 `coding-mode:<uuid>` 订阅。原远控 `active_session` 与 Viewer 生命周期不因监控或 Coding 观察者连接而被替换、断开或驱逐。
 4. 自动授权只能由 Host 端新 FFI `openuu_agent_approve_coding_grant` 完成：仅当本机为 Host、存在待审批订阅、订阅 ID 带 `coding-mode:` 前缀、pending 绑定设备与 Agent 逻辑对端一致，且 `rt.active_session` 为 `HostInbound` 且其 `peer_device_id` 一致时，才复用 `openuu_agent_approve_grant` 的真实 `GrantEngine` 校验、持久化、`install_grant` 与发 Grant 路径；任一条件不满足返回 `-6`，保留待审批状态与人工批准/拒绝入口。`SessionOrigin` 显式区分 Host 入站 Viewer 与 Client 出站连接，出站连接即使 peer id 相同也不能触发自动批准。
 5. 该例外的验证边界：Rust FFI/本机回环回归覆盖自动批准前置条件、身份/来源不匹配保留 pending、非 coding 订阅不自动批准、撤销后原 Viewer 仍存活与出站 Client 被拒绝；真实双机当前观察到的为旧 Host 人工批准路径，两端均为 r5 的自动批准双机路径仍为 `UNVERIFIED`。本节不授权放宽 §2 的其他冻结边界。
+
+## 13. r8 用户明确要求的“只要审批内容”例外（2026-12-24）
+
+用户随后要求“不用完整会话内容，只要审批内容”并扩展远程审批。为在保留隐私边界的前提下提供可判断的审批信息，r8 仅对 Codex `PermissionRequest` Hook 增加以下最小例外：
+
+1. 仅当 Host 已明确批准 `native_action` 远程审批授权、且 Codex 触发 `PermissionRequest` 时，审批请求才经既有授权通道临时传输；不传输提示词、回复正文、完整会话、transcript、工具输出、凭据或真实文件路径。
+2. 命令类只传固定审批类别与“命令文本、参数、路径与输出未传输”的安全摘要，不传输命令文本、参数值、URL、文件名或路径；权限类同样只传固定摘要，其他工具仅传经过长度上限和字符集校验的工具名。
+3. 文件修改类只传目标数量与固定说明，不传文件名或目录；项目/任务标签来自只读安全元数据与安全标签校验。
+4. 审批内容只存在于当前短时授权与内存请求中，不写入 Agent 数据库、日志或面板历史；决定仍须显式单次确认，拒绝/过期/非 `applied` 回执全部 fail-closed。
+5. Host 用户批准 `native_action` 授权时，安装保留第三方条目的 `~/.codex/hooks.json` 托管 `PermissionRequest` Hook；授权 FFI 失败时回滚本次新增条目。Hook 不具备自动批准能力；无有效授权时返回无决定并保留 Codex 原审批流程。

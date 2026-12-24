@@ -9,6 +9,8 @@ struct AgentMonitorCodexCollectorConfiguration {
     let terminalRetention: TimeInterval
     let runningStaleInterval: TimeInterval
     let maxLineBytes: Int
+    let metadataStore: AgentMonitorCodexMetadataStore?
+    let metadataRefreshInterval: TimeInterval
 
     init(
         sessionsDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
@@ -18,7 +20,9 @@ struct AgentMonitorCodexCollectorConfiguration {
         maxRecentFiles: Int = 24,
         terminalRetention: TimeInterval = 3600,
         runningStaleInterval: TimeInterval = 1800,
-        maxLineBytes: Int = 262144
+        maxLineBytes: Int = 262144,
+        metadataStore: AgentMonitorCodexMetadataStore? = nil,
+        metadataRefreshInterval: TimeInterval = 15
     ) {
         self.sessionsDirectory = sessionsDirectory
         self.hostAlias = hostAlias
@@ -27,6 +31,8 @@ struct AgentMonitorCodexCollectorConfiguration {
         self.terminalRetention = terminalRetention
         self.runningStaleInterval = runningStaleInterval
         self.maxLineBytes = maxLineBytes
+        self.metadataStore = metadataStore
+        self.metadataRefreshInterval = metadataRefreshInterval
     }
 }
 
@@ -46,6 +52,9 @@ final class AgentMonitorCodexCollector {
     private var lastSentHealth: Bool?
     private var lastSentRecords: [ProjectedRecord]?
     private var forcedSnapshotRequested = false
+    private var metadataCache: [String: AgentMonitorCodexMetadata] = [:]
+    private var metadataKnownSessionIDs: Set<String> = []
+    private var lastMetadataRefreshMs: UInt64?
 
     init(
         configuration: AgentMonitorCodexCollectorConfiguration = .init(),
@@ -65,7 +74,7 @@ final class AgentMonitorCodexCollector {
         self.iso8601FractionalFormatter = fractionalFormatter
     }
 
-    func poll() -> String? {
+    func poll(includeMetadata: Bool = false) -> String? {
         let nowMs = Self.millisecondsSinceEpoch(now())
         let scan = scanRecentFiles()
 
@@ -96,7 +105,10 @@ final class AgentMonitorCodexCollector {
             $0.hasOversizedLifecycleGap
         }
         sourceHealthy = scan.healthy && allFilesReadable && !hasOversizedLifecycleGap
-        let projectedRecords = makeProjectedRecords(nowMs: nowMs)
+        let baseRecords = makeProjectedRecords(nowMs: nowMs)
+        let projectedRecords = includeMetadata
+            ? applyingMetadata(to: baseRecords, nowMs: nowMs)
+            : baseRecords
         visibleTaskCount = projectedRecords.count
 
         let healthChanged = lastSentHealth != sourceHealthy
@@ -269,6 +281,8 @@ private extension AgentMonitorCodexCollector {
         let updatedAtMs: UInt64
         let lastProgressAtMs: UInt64
         let stale: Bool
+        let projectLabel: String?
+        let taskLabel: String?
 
         var payload: TaskPayload {
             TaskPayload(
@@ -287,7 +301,30 @@ private extension AgentMonitorCodexCollector {
                 updatedAtMs: updatedAtMs,
                 lastProgressAtMs: lastProgressAtMs,
                 actionable: false,
-                stale: stale
+                stale: stale,
+                projectLabel: projectLabel,
+                taskLabel: taskLabel
+            )
+        }
+
+        func applying(
+            projectLabel: String?,
+            taskLabel: String?
+        ) -> ProjectedRecord {
+            ProjectedRecord(
+                taskID: taskID,
+                canonicalSessionID: canonicalSessionID,
+                turnID: turnID,
+                hostAlias: hostAlias,
+                projectAlias: projectAlias,
+                sessionAlias: sessionAlias,
+                phase: phase,
+                observedAtMs: observedAtMs,
+                updatedAtMs: updatedAtMs,
+                lastProgressAtMs: lastProgressAtMs,
+                stale: stale,
+                projectLabel: projectLabel,
+                taskLabel: taskLabel
             )
         }
     }
@@ -345,6 +382,8 @@ private extension AgentMonitorCodexCollector {
         let lastProgressAtMs: UInt64
         let actionable: Bool
         let stale: Bool
+        let projectLabel: String?
+        let taskLabel: String?
 
         enum CodingKeys: String, CodingKey {
             case taskID = "task_id"
@@ -363,6 +402,8 @@ private extension AgentMonitorCodexCollector {
             case lastProgressAtMs = "last_progress_at_ms"
             case actionable
             case stale
+            case projectLabel = "project_label"
+            case taskLabel = "task_label"
         }
     }
 }
@@ -912,7 +953,9 @@ private extension AgentMonitorCodexCollector {
                     observedAtMs: observedAtMs,
                     updatedAtMs: updatedAtMs,
                     lastProgressAtMs: lastProgressAtMs,
-                    stale: stale
+                    stale: stale,
+                    projectLabel: nil,
+                    taskLabel: nil
                 )
 
                 if let existing = recordsByTaskID[record.taskID] {
@@ -940,6 +983,67 @@ private extension AgentMonitorCodexCollector {
             return lhs.taskID < rhs.taskID
         }
         return Array(sorted.prefix(Constants.maxVisibleRecords))
+    }
+
+    func applyingMetadata(
+        to records: [ProjectedRecord],
+        nowMs: UInt64
+    ) -> [ProjectedRecord] {
+        guard let store = configuration.metadataStore, !records.isEmpty else {
+            return records
+        }
+
+        let needed = Set(records.map(\.canonicalSessionID))
+        let refreshIntervalMs = UInt64(max(0, configuration.metadataRefreshInterval) * 1_000)
+        let isRefreshDue: Bool
+        if let lastMetadataRefreshMs {
+            isRefreshDue = refreshIntervalMs == 0
+                || (nowMs >= lastMetadataRefreshMs
+                    && nowMs - lastMetadataRefreshMs >= refreshIntervalMs)
+        } else {
+            isRefreshDue = true
+        }
+        let hasUnknownSession = needed.contains { !metadataKnownSessionIDs.contains($0) }
+
+        if isRefreshDue || hasUnknownSession {
+            let fetched = store.metadata(forSessionIdentifiers: Array(needed))
+            metadataKnownSessionIDs.formIntersection(needed)
+            metadataKnownSessionIDs.formUnion(needed)
+            metadataCache = metadataCache.filter { needed.contains($0.key) }
+            for identifier in needed {
+                metadataCache[identifier] = fetched[identifier]
+            }
+            lastMetadataRefreshMs = nowMs
+        }
+
+        return records.map { record in
+            guard let metadata = metadataCache[record.canonicalSessionID] else {
+                return record
+            }
+            let projectLabel: String?
+            if case .valid(let value) = AgentMonitorCodexMetadataStore.validateDisplayLabel(
+                metadata.projectName
+            ) {
+                projectLabel = value
+            } else {
+                projectLabel = nil
+            }
+            let taskLabel: String?
+            if case .valid(let value) = AgentMonitorCodexMetadataStore.validateDisplayLabel(
+                metadata.taskName
+            ) {
+                taskLabel = value
+            } else {
+                taskLabel = nil
+            }
+            guard projectLabel != nil || taskLabel != nil else {
+                return record
+            }
+            return record.applying(
+                projectLabel: projectLabel,
+                taskLabel: taskLabel
+            )
+        }
     }
 
     func priorityRank(_ record: ProjectedRecord) -> Int {

@@ -25,6 +25,8 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
     private var panelModelStorage: AgentMonitorPanelModel?
     private var hostBridge: OpenUUBridge?
     private var runtimeCoordinator: AgentMonitorRuntimeCoordinator?
+    private var remoteDeviceIDBySessionID: [String: String] = [:]
+    private var runningAppsByRemoteDeviceID: [String: [AgentMonitorRunningApp]] = [:]
 
     /// Lazily created so the default-disabled launch path does not construct a
     /// panel model, sample projection, timers, panels, or Combine observers.
@@ -63,6 +65,9 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
             snapshot: AgentMonitorSnapshot.waitingForRuntime(now: now),
             now: now
         )
+        for (deviceID, apps) in runningAppsByRemoteDeviceID {
+            model.updateRunningApps(deviceID: deviceID, apps: apps)
+        }
         model.leftClickOpensMenuPreference = leftClickOpensMenu
         model.onLeftClickPreferenceChanged = { [weak self] value in
             self?.setLeftClickOpensMenu(value)
@@ -87,6 +92,30 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
                 return .failure("Agent 运行时尚未启动，无法拒绝订阅。")
             }
             return runtimeCoordinator.rejectPendingSubscription(pending)
+        }
+        model.approveApprovalGrantHandler = { [weak self] in
+            guard let self, let runtimeCoordinator = self.runtimeCoordinator else {
+                return .failure("Agent 运行时尚未启动，无法批准审批授权。")
+            }
+            return runtimeCoordinator.approvePendingApprovalGrant()
+        }
+        model.rejectApprovalGrantHandler = { [weak self] in
+            guard let self, let runtimeCoordinator = self.runtimeCoordinator else {
+                return .failure("Agent 运行时尚未启动，无法拒绝审批授权。")
+            }
+            return runtimeCoordinator.rejectPendingApprovalGrant()
+        }
+        model.requestObserverApprovalGrantHandler = { [weak self] ttlMS in
+            guard let self, let runtimeCoordinator = self.runtimeCoordinator else {
+                return .failure("Agent 运行时尚未启动，无法申请审批授权。")
+            }
+            return runtimeCoordinator.requestObserverApprovalGrant(ttlMS: ttlMS)
+        }
+        model.sendApprovalDecisionHandler = { [weak self] payload in
+            guard let self, let runtimeCoordinator = self.runtimeCoordinator else {
+                return .failure("Agent 运行时尚未启动，无法发送审批决定。")
+            }
+            return runtimeCoordinator.sendApprovalDecision(payload)
         }
         model.connectObserverHandler = { [weak self] request in
             guard let self, let runtimeCoordinator = self.runtimeCoordinator else {
@@ -382,6 +411,10 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
                 message: AgentMonitorCodingModeError.missingDeviceIdentity.message
             )
         }
+        panelModel.registerHostDisplayAlias(
+            deviceID: remoteIdentity,
+            alias: device.alias
+        )
         let sessionPIN = session.lastConnectPassword
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let savedPIN = device.savedPassword
@@ -421,6 +454,12 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
     }
 
     func remoteSessionDidDisconnect(deviceID: String) {
+        if let remoteDeviceID = remoteDeviceIDBySessionID.removeValue(
+            forKey: deviceID
+        ) {
+            runningAppsByRemoteDeviceID.removeValue(forKey: remoteDeviceID)
+            panelModelStorage?.clearRunningApps(deviceID: remoteDeviceID)
+        }
         guard codingModeDeviceID == deviceID else {
             return
         }
@@ -428,6 +467,53 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
         if codingModeDeviceID == deviceID {
             applyCodingModeState(deviceID: nil, phase: .idle)
         }
+    }
+
+    func remoteSessionDidConnect(
+        sessionID: String,
+        remoteDeviceID: String
+    ) {
+        let remote = remoteDeviceID.trimmingCharacters(
+            in: .whitespacesAndNewlines
+        )
+        guard !remote.isEmpty else {
+            return
+        }
+        if let previous = remoteDeviceIDBySessionID[sessionID],
+           previous != remote {
+            panelModelStorage?.clearRunningApps(deviceID: previous)
+        }
+        remoteDeviceIDBySessionID[sessionID] = remote
+        runningAppsByRemoteDeviceID[remote] = []
+        panelModelStorage?.updateRunningApps(deviceID: remote, apps: [])
+    }
+
+    func remoteSessionDidUpdateApps(
+        sessionID: String,
+        remoteDeviceID: String,
+        apps: [RemoteAppSummary]
+    ) {
+        let remote = remoteDeviceID.trimmingCharacters(
+            in: .whitespacesAndNewlines
+        )
+        guard !remote.isEmpty else {
+            return
+        }
+        guard remoteDeviceIDBySessionID[sessionID] == remote else {
+            return
+        }
+        let descriptors = apps.map {
+            AgentMonitorRunningApp(
+                bundleID: $0.bundle_id,
+                name: $0.name,
+                isInstalledOnly: $0.is_installed_only
+            )
+        }
+        runningAppsByRemoteDeviceID[remote] = descriptors
+        panelModelStorage?.updateRunningApps(
+            deviceID: remote,
+            apps: descriptors
+        )
     }
 
     @discardableResult

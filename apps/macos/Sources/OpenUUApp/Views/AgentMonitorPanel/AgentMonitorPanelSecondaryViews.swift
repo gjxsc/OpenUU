@@ -8,62 +8,222 @@ struct AgentMonitorSourcesSection: View {
     let palette: AgentMonitorSurfacePalette
     let reduceMotion: Bool
 
-    private let columns = [
-        GridItem(.flexible(), spacing: 10, alignment: .top),
-        GridItem(.flexible(), spacing: 10, alignment: .top),
-    ]
+    private var hosts: [AgentMonitorHostSummary] {
+        model.controlledHostSummaries
+    }
+
+    private var startedAgentCount: Int {
+        hosts.reduce(0) { $0 + $1.agents.count }
+    }
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 11) {
                 HStack(alignment: .top, spacing: 10) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("四来源健康与覆盖")
+                        Text("被控端与已启动的 Coding Agent")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(.primary)
-                        Text("只统计任务状态投影的健康与覆盖；不读取提示词、回复、命令、终端输出或文件路径。")
+                        Text("列表为当前被控端；每台设备下方只展示已启动的 Coding Agent，未启动的不展示。")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 6)
                     AgentMonitorSummaryPill(
-                        icon: "square.grid.2x2",
-                        text: model.sourceCoverageSummary.summaryText,
-                        tone: model.sourceCoverageSummary.availableCount == 4 ? .success : .neutral,
+                        icon: "desktopcomputer",
+                        text: "\(hosts.count) 台被控端",
+                        tone: hosts.isEmpty ? .neutral : .accent,
+                        palette: palette
+                    )
+                    AgentMonitorSummaryPill(
+                        icon: "app.badge",
+                        text: "\(startedAgentCount) 个已启动 Agent",
+                        tone: startedAgentCount > 0 ? .success : .neutral,
                         palette: palette
                     )
                 }
 
-                LazyVGrid(columns: columns, alignment: .leading, spacing: 10) {
-                    ForEach(model.sourceCoverage) { health in
-                        AgentMonitorSourceHealthCard(
-                            health: health,
+                if hosts.isEmpty {
+                    AgentMonitorEmptyStateView(
+                        icon: "desktopcomputer",
+                        title: "暂无被控端",
+                        message: "连接设备并开启 Coding 模式后，这里会按被控端展示当前已启动的 Coding Agent；未启动的不展示。",
+                        palette: palette
+                    )
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 12)
+                } else {
+                    LazyVStack(spacing: 10) {
+                        ForEach(hosts) { host in
+                            AgentMonitorControlledHostCard(
+                                host: host,
+                                model: model,
+                                palette: palette,
+                                reduceMotion: reduceMotion
+                            )
+                        }
+                    }
+                }
+
+                Text("已启动状态来自被控端 OpenUU 运行应用列表。点击任一已启动的 Coding Agent 可查看来源健康与覆盖详情；缺失报告保持未知，不会推断任务完成或失败。")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 4)
+            .padding(.bottom, 14)
+        }
+    }
+}
+
+struct AgentMonitorControlledHostCard: View {
+    let host: AgentMonitorHostSummary
+    @ObservedObject var model: AgentMonitorPanelModel
+    let palette: AgentMonitorSurfacePalette
+    let reduceMotion: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 7) {
+                Image(systemName: "desktopcomputer")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(host.displayName)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(
+                        host.agents.isEmpty
+                            ? "当前没有已启动的 Coding Agent"
+                            : "\(host.agents.count) 个已启动的 Coding Agent"
+                    )
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                AgentMonitorHighlightDots(
+                    counts: host.highlights,
+                    palette: palette
+                )
+                Text(host.isAuthorized ? "已授权" : "任务投影来源")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+
+            if !host.agents.isEmpty {
+                VStack(spacing: 5) {
+                    ForEach(host.agents) { agent in
+                        AgentMonitorSourceAgentRow(
+                            agent: agent,
                             model: model,
                             palette: palette,
                             reduceMotion: reduceMotion
                         )
                     }
                 }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("\(model.sourceCoverageSummary.degradedCount) 个受限 · \(model.sourceCoverageSummary.offlineCount) 个离线 · \(model.sourceCoverageSummary.unsupportedCount) 个不支持 · \(model.sourceCoverageSummary.unknownCount) 个尚未报告")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.primary)
-                    Text("缺失或过期报告保持“未知/离线”，不会把运行中任务推断为成功或失败；覆盖范围仅描述状态投影字段。")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text("四来源：Codex、Orca、Claude Code、Antigravity。点击任一卡片查看该来源的健康详情。")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 4)
-            .padding(.bottom, 14)
         }
+        .padding(11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(palette.cardFill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .stroke(palette.border, lineWidth: palette.borderWidth)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(
+            Text("\(host.displayName)，\(host.agents.count) 个已启动的 Coding Agent，\(host.highlights.accessibilityText)")
+        )
+    }
+}
+
+struct AgentMonitorSourceAgentRow: View {
+    let agent: AgentMonitorAgentSummary
+    @ObservedObject var model: AgentMonitorPanelModel
+    let palette: AgentMonitorSurfacePalette
+    let reduceMotion: Bool
+
+    @FocusState private var isFocused: Bool
+    @State private var isHovered = false
+    @Environment(\.agentMonitorShowsKeyboardFocus) private var showsKeyboardFocus
+
+    private var showsFocusRing: Bool {
+        showsKeyboardFocus && isFocused
+    }
+
+    private var health: AgentMonitorSourceHealth {
+        model.sourceHealth(for: agent.source)
+    }
+
+    private var accessibilityText: String {
+        "\(agent.displayName)，\(agent.taskCount) 个任务，来源\(health.status.displayName)，\(agent.highlights.accessibilityText)"
+    }
+
+    var body: some View {
+        Button {
+            withOptionalMotion(reduceMotion) {
+                model.openOverlay(.sourceDetail(agent.source))
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: agent.source.symbolName)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                    .frame(width: 16)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(agent.displayName)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text("\(agent.taskCount) 个任务 · 来源\(health.status.displayName)")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                AgentMonitorHighlightDots(
+                    counts: agent.highlights,
+                    palette: palette
+                )
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isHovered ? palette.subtleFill : palette.subtleFill.opacity(0.6))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(
+                        showsFocusRing ? palette.accent : palette.border,
+                        lineWidth: showsFocusRing
+                            ? (palette.increaseContrast ? 3 : 2)
+                            : palette.borderWidth
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .focusable()
+        .focused($isFocused)
+        .onHover { isHovered = $0 }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(accessibilityText))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityHint(Text("打开该来源的健康与覆盖详情"))
     }
 }
 
@@ -163,6 +323,343 @@ struct AgentMonitorSourceHealthCard: View {
     }
 }
 
+// MARK: - Remote Approval
+
+private func agentMonitorApprovalExpiryText(
+    until date: Date?,
+    now: Date
+) -> String {
+    guard let date else {
+        return "无到期时间"
+    }
+    let remaining = Int(ceil(date.timeIntervalSince(now)))
+    if remaining <= 0 {
+        return "已过期"
+    }
+    if remaining < 60 {
+        return "\(remaining) 秒后到期"
+    }
+    return "\(Int(ceil(Double(remaining) / 60))) 分钟后到期"
+}
+
+struct AgentMonitorApprovalGrantCard: View {
+    @ObservedObject var model: AgentMonitorPanelModel
+    let grant: AgentMonitorPendingApprovalGrant
+    let palette: AgentMonitorSurfacePalette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("观察端申请远程审批授权")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text("主体：\(grant.subjectAlias) · Host 代次 \(grant.hostGeneration)")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 4)
+                AgentMonitorStatusChip(
+                    text: "待批准",
+                    color: Color(nsColor: .systemYellow),
+                    palette: palette
+                )
+            }
+
+            Text("范围：\(grant.scopes.joined(separator: "、"))")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("仅授权审批标题、脱敏摘要与单次批准/拒绝决定；不传输提示词、完整会话、路径或工具输出。批准时将安装本机 Codex PermissionRequest Hook 并保留既有第三方 Hook。\(agentMonitorApprovalExpiryText(until: grant.expiryDate, now: model.referenceTime))。")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                Button {
+                    _ = model.approvePendingApprovalGrant()
+                } label: {
+                    Label("批准审批授权", systemImage: "checkmark.shield")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button {
+                    _ = model.rejectPendingApprovalGrant()
+                } label: {
+                    Label("拒绝", systemImage: "xmark.shield")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Spacer(minLength: 0)
+            }
+        }
+        .agentCard(palette: palette, elevated: true)
+        .accessibilityElement(children: .contain)
+    }
+}
+
+struct AgentMonitorApprovalAccessCard: View {
+    @ObservedObject var model: AgentMonitorPanelModel
+    let palette: AgentMonitorSurfacePalette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let active = model.activeApprovalGrant {
+                HStack(alignment: .top, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("远程审批授权有效")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.primary)
+                        Text("仅用于单次审批决定；\(agentMonitorApprovalExpiryText(until: active.expiresAt, now: model.referenceTime))，到期自动失效。")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 4)
+                    AgentMonitorStatusChip(
+                        text: "有效",
+                        color: Color(nsColor: .systemGreen),
+                        palette: palette
+                    )
+                }
+            } else if model.canRequestObserverApprovalGrant {
+                HStack(alignment: .top, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("远程审批尚未授权")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.primary)
+                        Text("观察端已协商审批桥接；需 Host 明确批准 NativeAction 授权后，才会显示远端审批请求。")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 4)
+                }
+
+                Button {
+                    _ = model.requestObserverApprovalGrant()
+                } label: {
+                    Label("申请远程审批授权（4 分钟）", systemImage: "lock.open.shield")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            } else {
+                Text("当前观察端连接未协商审批桥接，或没有有效的 NativeAction 授权；远程审批保持不可用。")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .agentCard(palette: palette)
+        .accessibilityElement(children: .contain)
+    }
+}
+
+struct AgentMonitorApprovalRequestCard: View {
+    @ObservedObject var model: AgentMonitorPanelModel
+    let item: AgentMonitorApprovalItem
+    let palette: AgentMonitorSurfacePalette
+
+    private var expiryText: String {
+        agentMonitorApprovalExpiryText(
+            until: item.request.expiresAt,
+            now: model.referenceTime
+        )
+    }
+
+    private var stateText: String {
+        switch item.state {
+        case .pending:
+            return item.request.isExpired(at: model.referenceTime)
+                ? "已过期"
+                : "等待决定"
+        case .confirming(let choice):
+            return "待确认\(choice.displayName)"
+        case .sending(let choice):
+            return "发送\(choice.displayName)中"
+        case .resolved(_, let status):
+            return status.displayName
+        case .localFailure:
+            return "未完成"
+        }
+    }
+
+    private var stateColor: Color {
+        switch item.state {
+        case .pending:
+            return item.request.isExpired(at: model.referenceTime)
+                ? Color(nsColor: .systemRed)
+                : Color(nsColor: .systemYellow)
+        case .confirming:
+            return Color(nsColor: .systemYellow)
+        case .sending:
+            return palette.accent
+        case .resolved(_, let status):
+            return status == .applied
+                ? Color(nsColor: .systemGreen)
+                : Color(nsColor: .systemRed)
+        case .localFailure:
+            return Color(nsColor: .systemRed)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.request.displayTitle)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Text("\(item.request.kind.displayName) · \(item.request.title)")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 4)
+                AgentMonitorStatusChip(
+                    text: stateText,
+                    color: stateColor,
+                    palette: palette
+                )
+            }
+
+            if !item.request.detail.isEmpty {
+                Text(item.request.detail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.primary)
+                    .textSelection(.disabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(palette.subtleFill.opacity(0.75))
+                    )
+            }
+
+            HStack(alignment: .top, spacing: 12) {
+                AgentMonitorMetadataItem(
+                    label: "来源主机",
+                    value: item.request.hostAlias ?? "当前被控端"
+                )
+                AgentMonitorMetadataItem(
+                    label: "有效期",
+                    value: expiryText
+                )
+            }
+
+            approvalActions
+
+            Text("仅显示审批类型、标题与脱敏摘要；不读取或传输完整会话、提示词、路径与工具输出。")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .agentCard(palette: palette)
+        .accessibilityElement(children: .contain)
+    }
+
+    @ViewBuilder
+    private var approvalActions: some View {
+        switch item.state {
+        case .pending:
+            HStack(spacing: 8) {
+                Button {
+                    _ = model.beginApprovalDecision(item.id, choice: .approve)
+                } label: {
+                    Label("批准…", systemImage: "checkmark")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(
+                    !model.hasActiveApprovalGrant
+                        || item.request.isExpired(at: model.referenceTime)
+                )
+
+                Button {
+                    _ = model.beginApprovalDecision(item.id, choice: .deny)
+                } label: {
+                    Label("拒绝…", systemImage: "xmark")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(
+                    !model.hasActiveApprovalGrant
+                        || item.request.isExpired(at: model.referenceTime)
+                )
+
+                Spacer(minLength: 0)
+            }
+            if !model.hasActiveApprovalGrant {
+                Text("当前没有有效的远程审批授权，不能发送决定。")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+        case .confirming(let choice):
+            VStack(alignment: .leading, spacing: 6) {
+                Text("确认\(choice.displayName)该请求？发送后不会自动重试。")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Button {
+                        _ = model.confirmApprovalDecision(item.id)
+                    } label: {
+                        Text("确认\(choice.displayName)")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Button("取消") {
+                        model.cancelApprovalDecision(item.id)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Spacer(minLength: 0)
+                }
+            }
+        case .sending:
+            Text("已发送，等待 Host 回执；失败不会自动重试。")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        case .resolved:
+            HStack(spacing: 8) {
+                Button("关闭提示") {
+                    model.dismissApprovalItem(item.id)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                Spacer(minLength: 0)
+            }
+        case .localFailure(let message):
+            VStack(alignment: .leading, spacing: 6) {
+                Text(message)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("关闭提示") {
+                    model.dismissApprovalItem(item.id)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+    }
+}
+
 // MARK: - Authorizations
 
 struct AgentMonitorAuthorizationsSection: View {
@@ -181,6 +678,30 @@ struct AgentMonitorAuthorizationsSection: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let pendingGrant = model.pendingApprovalGrant,
+                   pendingGrant.isActive(at: model.referenceTime) {
+                    AgentMonitorApprovalGrantCard(
+                        model: model,
+                        grant: pendingGrant,
+                        palette: palette
+                    )
+                }
+
+                if model.observerRuntimeObservation != nil {
+                    AgentMonitorApprovalAccessCard(
+                        model: model,
+                        palette: palette
+                    )
+                }
+
+                ForEach(model.approvalItems) { item in
+                    AgentMonitorApprovalRequestCard(
+                        model: model,
+                        item: item,
+                        palette: palette
+                    )
                 }
 
                 if model.authorizations.isEmpty {

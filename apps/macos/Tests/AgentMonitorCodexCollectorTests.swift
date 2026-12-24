@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import SQLite3
 
 private let expectedCoverage = "Codex JSONL lifecycle (read-only)"
 private let expectedSnapshotKeys: Set<String> = [
@@ -431,7 +432,9 @@ private func defaultConfiguration(
     maxRecentFiles: Int = 24,
     terminalRetention: TimeInterval = 3600,
     runningStaleInterval: TimeInterval = 1800,
-    maxLineBytes: Int = 262144
+    maxLineBytes: Int = 262144,
+    metadataStore: AgentMonitorCodexMetadataStore? = nil,
+    metadataRefreshInterval: TimeInterval = 15
 ) -> AgentMonitorCodexCollectorConfiguration {
     AgentMonitorCodexCollectorConfiguration(
         sessionsDirectory: fixture.sessionsDirectory,
@@ -439,7 +442,9 @@ private func defaultConfiguration(
         maxRecentFiles: maxRecentFiles,
         terminalRetention: terminalRetention,
         runningStaleInterval: runningStaleInterval,
-        maxLineBytes: maxLineBytes
+        maxLineBytes: maxLineBytes,
+        metadataStore: metadataStore,
+        metadataRefreshInterval: metadataRefreshInterval
     )
 }
 
@@ -1507,6 +1512,142 @@ private func testRecentFileSelectionAndPathShape() throws {
     try verifyPrivacy(olderJSON, tokens: [rawNewerTurn, rawOlderTurn, rawIgnoredTurn])
 }
 
+private func executeMetadataSQL(_ statements: [String], at url: URL) throws {
+    var database: OpaquePointer?
+    guard sqlite3_open_v2(
+        url.path,
+        &database,
+        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+        nil
+    ) == SQLITE_OK, let database else {
+        if let database {
+            sqlite3_close(database)
+        }
+        throw TestFailure(description: "could not open metadata fixture database")
+    }
+    defer {
+        sqlite3_close(database)
+    }
+    for sql in statements {
+        guard sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK else {
+            throw TestFailure(description: "metadata fixture SQL failed")
+        }
+    }
+}
+
+private func sqlQuoted(_ value: String) -> String {
+    "'" + value.replacingOccurrences(of: "'", with: "''") + "'"
+}
+
+private func testSafeMetadataEnrichmentGatingAndFallback() throws {
+    let fixture = try makeFixture(label: "metadata")
+    defer { removeFixture(fixture) }
+
+    let baseSeconds: TimeInterval = 1_800_000_000
+    let clock = MutableClock(seconds: baseSeconds)
+    let rawTurn = "raw-metadata-turn-\(UUID().uuidString)"
+    let startLine = try lifecycleLine(
+        kind: "task_started",
+        turnID: rawTurn,
+        at: Date(timeIntervalSince1970: baseSeconds - 2)
+    )
+    try writeFile(Data((startLine + "\n").utf8), to: fixture.fileURL)
+
+    let databaseURL = fixture.baseURL.appendingPathComponent("state_5.sqlite")
+    try executeMetadataSQL(
+        [
+            "CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL)",
+            "CREATE TABLE project_roots (project_id TEXT NOT NULL, path TEXT NOT NULL)",
+            "CREATE TABLE threads (id TEXT, name TEXT, title TEXT, cwd TEXT, rollout_path TEXT)",
+            "INSERT INTO projects VALUES ('project-1', 'OpenUU')",
+            "INSERT INTO project_roots VALUES ('project-1', '/Users/example/projects/openuu')",
+            """
+            INSERT INTO threads VALUES (
+                'thread-1',
+                '修复审批面板',
+                '不应优先的标题',
+                '/Users/example/projects/openuu/apps/macos',
+                \(sqlQuoted(fixture.fileURL.path))
+            )
+            """,
+        ],
+        at: databaseURL
+    )
+    let metadataStore = AgentMonitorCodexMetadataStore(databaseURL: databaseURL)
+    let collector = AgentMonitorCodexCollector(
+        configuration: defaultConfiguration(
+            for: fixture,
+            metadataStore: metadataStore,
+            metadataRefreshInterval: 0
+        ),
+        now: { clock.current }
+    )
+
+    let legacyJSON = try XCTUnwrap(collector.poll(), "legacy snapshot without metadata")
+    let legacySnapshot = try snapshotObject(legacyJSON)
+    let legacyRecords = try validateSnapshot(
+        legacySnapshot,
+        expectedStatus: "ok",
+        expectedNowMs: milliseconds(clock.current)
+    )
+    try checkEqual(legacyRecords.count, 1, "legacy record count")
+    try check(legacyRecords[0]["project_label"] == nil, "metadata labels must be omitted by default")
+    try check(legacyRecords[0]["task_label"] == nil, "metadata labels must be omitted by default")
+
+    let metadataJSON = try XCTUnwrap(
+        collector.poll(includeMetadata: true),
+        "metadata snapshot when explicitly enabled"
+    )
+    let metadataSnapshot = try snapshotObject(metadataJSON)
+    guard let metadataRecords = metadataSnapshot["records"] as? [[String: Any]] else {
+        throw TestFailure(description: "metadata snapshot records are missing")
+    }
+    try checkEqual(metadataRecords.count, 1, "metadata record count")
+    try checkEqual(
+        Set(metadataRecords[0].keys),
+        expectedRecordKeys.union(["project_label", "task_label"]),
+        "metadata record keys"
+    )
+    try checkEqual(metadataRecords[0]["project_label"] as? String, "OpenUU", "project label")
+    try checkEqual(metadataRecords[0]["task_label"] as? String, "修复审批面板", "task label")
+    try verifyPrivacy(
+        metadataJSON,
+        tokens: [
+            "/Users/example",
+            "不应优先的标题",
+            fixture.rawUUID,
+            rawTurn,
+        ]
+    )
+    try check(collector.poll(includeMetadata: true) == nil, "stable metadata snapshot is idempotent")
+
+    try executeMetadataSQL(
+        ["UPDATE threads SET name = '新任务名' WHERE id = 'thread-1'"],
+        at: databaseURL
+    )
+    let updatedJSON = try XCTUnwrap(
+        collector.poll(includeMetadata: true),
+        "updated metadata snapshot"
+    )
+    let updatedSnapshot = try snapshotObject(updatedJSON)
+    guard let updatedRecords = updatedSnapshot["records"] as? [[String: Any]] else {
+        throw TestFailure(description: "updated metadata snapshot records are missing")
+    }
+    try checkEqual(updatedRecords[0]["task_label"] as? String, "新任务名", "refreshed task label")
+
+    let gatedJSON = try XCTUnwrap(
+        collector.poll(includeMetadata: false),
+        "turning metadata off must publish alias-only snapshot"
+    )
+    let gatedSnapshot = try snapshotObject(gatedJSON)
+    guard let gatedRecords = gatedSnapshot["records"] as? [[String: Any]] else {
+        throw TestFailure(description: "gated snapshot records are missing")
+    }
+    try checkEqual(Set(gatedRecords[0].keys), expectedRecordKeys, "gated record keys")
+    try check(gatedRecords[0]["project_label"] == nil, "project label must be removed when gated off")
+    try check(gatedRecords[0]["task_label"] == nil, "task label must be removed when gated off")
+}
+
 @main
 private struct AgentMonitorCodexCollectorTestMain {
     static func main() {
@@ -1519,7 +1660,8 @@ private struct AgentMonitorCodexCollectorTestMain {
             ("stale transition, forced snapshot, and late completion", testStaleTransitionForcedSnapshotAndLateCompletion),
             ("degraded directory and recovery", testDegradedMissingDirectoryAndRecovery),
             ("terminal retention and 64-record cap", testTerminalRetentionAndRecordCap),
-            ("recent-file selection and path shape", testRecentFileSelectionAndPathShape)
+            ("recent-file selection and path shape", testRecentFileSelectionAndPathShape),
+            ("safe metadata enrichment gating and refresh", testSafeMetadataEnrichmentGatingAndFallback),
         ]
 
         var passed = 0

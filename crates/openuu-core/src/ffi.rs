@@ -19,21 +19,28 @@ use tokio::runtime::Runtime;
 use tokio::sync::watch;
 
 use agent_monitor::auth::{
-    Direction, GrantStatus, Purpose, MAX_GRANT_TTL_MS, STATUS_READ_SCOPE,
+    Direction, GrantStatus, Purpose, MAX_APPROVAL_TTL_MS, MAX_GRANT_TTL_MS, STATUS_READ_SCOPE,
 };
 use agent_monitor::model::SourceKind;
 
-use crate::agent_auth::{pb_grant_from_record, pb_rejected_grant};
+use crate::agent_auth::{
+    pb_grant_from_record, pb_rejected_grant, pb_rejected_grant_for,
+};
 use crate::agent_auth::{
     auth_error_code, grant_request_from_wire, validate_reason_code, AgentAuthError,
     AgentGrantStore, QueuedFrameAuth,
 };
 use crate::discovery::DiscoveryService;
-use crate::agent_transport::{AgentLogicalSession, AgentRole};
+use crate::agent_transport::{
+    AgentApprovalStore, AgentLogicalSession, AgentRole, ApprovalDecisionOutcome, ApprovalError,
+};
 use crate::agent_wire::{
-    subscription_id_is_valid, validate_delta, validate_snapshot, wrap_agent_envelope,
-    LocalAgentCapabilities, AGENT_FEATURE_MONITOR_ONLY_SESSION, MAX_AGENT_FRAME_LEN,
-    MAX_AGENT_RECORDS, MAX_AGENT_SOURCES,
+    subscription_id_is_valid, validate_agent_envelope, validate_delta, validate_snapshot,
+    wrap_agent_envelope, LocalAgentCapabilities, AGENT_FEATURE_APPROVAL_BRIDGE,
+    AGENT_FEATURE_MONITOR_ONLY_SESSION, AGENT_FEATURE_SAFE_METADATA, AGENT_PROTOCOL_VERSION,
+    APPROVAL_DECIDE_SCOPE, APPROVAL_READ_SCOPE, MAX_AGENT_FRAME_LEN, MAX_AGENT_ID_LEN,
+    MAX_AGENT_RECORDS, MAX_AGENT_SOURCES, MAX_APPROVAL_DETAIL_BYTES, MAX_APPROVAL_TITLE_BYTES,
+    METADATA_READ_SCOPE,
 };
 use crate::identity::{
     generate_pairing_pin, generate_strong_access_code, normalize_device_code, now_epoch_ms,
@@ -643,6 +650,7 @@ struct AgentState {
     writer_abort: Mutex<Option<tokio::task::AbortHandle>>,
     outbox: Mutex<Option<AgentOutbox>>,
     grants: Mutex<AgentGrantStore>,
+    approvals: Mutex<AgentApprovalStore>,
     host_generation: AtomicU32,
 }
 
@@ -669,6 +677,7 @@ impl AgentState {
             writer_abort: Mutex::new(None),
             outbox: Mutex::new(None),
             grants: Mutex::new(AgentGrantStore::new(agent_db_path)),
+            approvals: Mutex::new(AgentApprovalStore::new()),
             host_generation: AtomicU32::new(1),
         }
     }
@@ -1012,6 +1021,224 @@ fn agent_purpose_label(raw: i32) -> &'static str {
         Ok(pb::AgentPurpose::Unspecified) => "",
         Err(_) => "",
     }
+}
+
+fn approval_error_label(error: ApprovalError) -> &'static str {
+    match error {
+        ApprovalError::Duplicate => "duplicate",
+        ApprovalError::Conflict => "conflict",
+        ApprovalError::Expired => "expired",
+        ApprovalError::Stale => "stale",
+        ApprovalError::Unavailable => "unavailable",
+        ApprovalError::Limit => "limit",
+        ApprovalError::Invalid => "invalid",
+    }
+}
+
+fn agent_approval_kind_from_json(value: &str) -> Option<i32> {
+    Some(match value {
+        "command" => pb::AgentApprovalKind::Command as i32,
+        "file_change" => pb::AgentApprovalKind::FileChange as i32,
+        "permissions" => pb::AgentApprovalKind::Permissions as i32,
+        "other" => pb::AgentApprovalKind::Other as i32,
+        _ => return None,
+    })
+}
+
+fn agent_approval_kind_label(value: i32) -> Option<&'static str> {
+    match pb::AgentApprovalKind::try_from(value).ok()? {
+        pb::AgentApprovalKind::Command => Some("command"),
+        pb::AgentApprovalKind::FileChange => Some("file_change"),
+        pb::AgentApprovalKind::Permissions => Some("permissions"),
+        pb::AgentApprovalKind::Other => Some("other"),
+        pb::AgentApprovalKind::Unspecified => None,
+    }
+}
+
+fn agent_approval_choice_from_json(value: &str) -> Option<i32> {
+    Some(match value {
+        "approve" => pb::AgentApprovalChoice::Approve as i32,
+        "deny" => pb::AgentApprovalChoice::Deny as i32,
+        _ => return None,
+    })
+}
+
+fn agent_approval_choice_label(value: i32) -> Option<&'static str> {
+    match pb::AgentApprovalChoice::try_from(value).ok()? {
+        pb::AgentApprovalChoice::Approve => Some("approve"),
+        pb::AgentApprovalChoice::Deny => Some("deny"),
+        pb::AgentApprovalChoice::Unspecified => None,
+    }
+}
+
+fn agent_approval_result_status_label(value: i32) -> Option<&'static str> {
+    use pb::AgentApprovalResultStatus as Status;
+    match Status::try_from(value).ok()? {
+        Status::AgentApprovalResultApplied => Some("applied"),
+        Status::AgentApprovalResultRejectedUnauthorized => Some("rejected_unauthorized"),
+        Status::AgentApprovalResultRejectedExpired => Some("rejected_expired"),
+        Status::AgentApprovalResultRejectedStale => Some("rejected_stale"),
+        Status::AgentApprovalResultRejectedDuplicate => Some("rejected_duplicate"),
+        Status::AgentApprovalResultRejectedConflict => Some("rejected_conflict"),
+        Status::AgentApprovalResultRejectedUnavailable => Some("rejected_unavailable"),
+        Status::AgentApprovalResultWithdrawn => Some("withdrawn"),
+        Status::AgentApprovalResultDeliveryFailed => Some("delivery_failed"),
+        Status::AgentApprovalResultUnspecified => None,
+    }
+}
+
+fn agent_token_is_valid(value: &str, max_len: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max_len
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'-' | b'_' | b'.' | b':' | b'@' | b'#' | b'|')
+        })
+}
+
+fn validate_approval_frame(frame: &pb::agent_monitor_envelope::Frame) -> bool {
+    let envelope = pb::AgentMonitorEnvelope {
+        protocol_version: AGENT_PROTOCOL_VERSION,
+        frame_id: "agent-1".into(),
+        sequence: 1,
+        subscription_id: String::new(),
+        frame: Some(frame.clone()),
+    };
+    validate_agent_envelope(&envelope).is_ok()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentApprovalRequestInputJson {
+    approval_id: String,
+    task_id: String,
+    turn_id: String,
+    item_id: String,
+    kind: String,
+    title: String,
+    detail: String,
+    ttl_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentApprovalDecisionInputJson {
+    approval_id: String,
+    expected_revision: u64,
+    choice: String,
+    idempotency_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentDecodedApprovalDecisionInputJson {
+    approval_id: String,
+    expected_revision: u64,
+    choice: String,
+    idempotency_key: String,
+    decided_at_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentApprovalDecisionFrameInputJson {
+    frame_tag: u32,
+    approval_decision: AgentDecodedApprovalDecisionInputJson,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AgentResolveApprovalDecisionInputJson {
+    Frame(AgentApprovalDecisionFrameInputJson),
+    Direct(AgentDecodedApprovalDecisionInputJson),
+}
+
+#[derive(Serialize)]
+struct AgentApprovalDecisionResultJson {
+    approval_id: String,
+    choice: &'static str,
+    status: &'static str,
+    resolved_at_ms: u64,
+}
+
+#[derive(Serialize)]
+struct AgentApprovalRequestOutputJson {
+    approval_id: String,
+    task_id: String,
+    turn_id: String,
+    item_id: String,
+    kind: &'static str,
+    title: String,
+    detail: String,
+    revision: u64,
+    created_at_ms: u64,
+    expires_at_ms: u64,
+}
+
+#[derive(Serialize)]
+struct AgentApprovalDecisionOutputJson {
+    approval_id: String,
+    expected_revision: u64,
+    choice: &'static str,
+    idempotency_key: String,
+    decided_at_ms: u64,
+}
+
+#[derive(Serialize)]
+struct AgentApprovalResultOutputJson {
+    approval_id: String,
+    revision: u64,
+    choice: &'static str,
+    status: &'static str,
+    resolved_at_ms: u64,
+}
+
+#[derive(Serialize)]
+struct AgentApprovalWithdrawOutputJson {
+    approval_id: String,
+    revision: u64,
+    reason_code: String,
+}
+
+#[derive(Serialize)]
+struct AgentApprovalRequestFrameOutputJson {
+    frame_tag: u32,
+    approval_request: AgentApprovalRequestOutputJson,
+}
+
+#[derive(Serialize)]
+struct AgentApprovalDecisionFrameOutputJson {
+    frame_tag: u32,
+    approval_decision: AgentApprovalDecisionOutputJson,
+}
+
+#[derive(Serialize)]
+struct AgentApprovalResultFrameOutputJson {
+    frame_tag: u32,
+    approval_result: AgentApprovalResultOutputJson,
+}
+
+#[derive(Serialize)]
+struct AgentApprovalWithdrawFrameOutputJson {
+    frame_tag: u32,
+    approval_withdraw: AgentApprovalWithdrawOutputJson,
+}
+
+fn agent_approval_result_json(
+    approval_id: &str,
+    choice: i32,
+    status: pb::AgentApprovalResultStatus,
+    resolved_at_ms: u64,
+) -> Option<String> {
+    let choice = agent_approval_choice_label(choice)?;
+    let status = agent_approval_result_status_label(status as i32)?;
+    serde_json::to_string(&AgentApprovalDecisionResultJson {
+        approval_id: approval_id.to_string(),
+        choice,
+        status,
+        resolved_at_ms,
+    })
+    .ok()
 }
 
 fn lock_agent_transition(state: &AgentState) -> std::sync::MutexGuard<'_, AgentTransition> {
@@ -1453,6 +1680,9 @@ impl OpenUURuntime {
             }
         }
         clear_agent_outbox(&self.agent_state);
+        if let Ok(mut approvals) = self.agent_state.approvals.lock() {
+            approvals.reset();
+        }
         let _ = self
             .agent_session
             .disconnect_with_guard(&mut current, None, true);
@@ -2045,6 +2275,18 @@ fn agent_frame_tag_and_bytes(
             (19, value.encode_to_vec())
         }
         pb::agent_monitor_envelope::Frame::Control(value) => (20, value.encode_to_vec()),
+        pb::agent_monitor_envelope::Frame::ApprovalRequest(value) => {
+            (21, value.encode_to_vec())
+        }
+        pb::agent_monitor_envelope::Frame::ApprovalDecision(value) => {
+            (22, value.encode_to_vec())
+        }
+        pb::agent_monitor_envelope::Frame::ApprovalResult(value) => {
+            (23, value.encode_to_vec())
+        }
+        pb::agent_monitor_envelope::Frame::ApprovalWithdraw(value) => {
+            (24, value.encode_to_vec())
+        }
     }
 }
 
@@ -2124,6 +2366,22 @@ fn decode_agent_frame(
             pb::AgentControl::decode(frame_bytes)
                 .map_err(|error| decode_error("control", error))?,
         ),
+        21 => pb::agent_monitor_envelope::Frame::ApprovalRequest(
+            pb::AgentApprovalRequest::decode(frame_bytes)
+                .map_err(|error| decode_error("approval_request", error))?,
+        ),
+        22 => pb::agent_monitor_envelope::Frame::ApprovalDecision(
+            pb::AgentApprovalDecision::decode(frame_bytes)
+                .map_err(|error| decode_error("approval_decision", error))?,
+        ),
+        23 => pb::agent_monitor_envelope::Frame::ApprovalResult(
+            pb::AgentApprovalResult::decode(frame_bytes)
+                .map_err(|error| decode_error("approval_result", error))?,
+        ),
+        24 => pb::agent_monitor_envelope::Frame::ApprovalWithdraw(
+            pb::AgentApprovalWithdraw::decode(frame_bytes)
+                .map_err(|error| decode_error("approval_withdraw", error))?,
+        ),
         _ => {
             return Err(crate::error::OpenUUError::Protocol(
                 "unknown Agent Monitor frame tag".into(),
@@ -2161,46 +2419,89 @@ fn process_agent_inbound(
             "Agent Monitor frame rejected: frame is absent".into(),
         );
     };
-    let result = (|| -> std::result::Result<bool, String> {
+    let now_ms = now_epoch_ms();
+    let mut close_after = false;
+    let auth_result = (|| -> std::result::Result<(), String> {
         let mut grants = state
             .grants
             .lock()
             .map_err(|_| "Agent Monitor grant store lock poisoned".to_string())?;
-        let now_ms = now_epoch_ms();
-        let close_after = match frame {
+        match frame {
             pb::agent_monitor_envelope::Frame::SubscriptionGrant(grant) if grant.accepted => {
                 let record = grants
                     .accept_peer_grant(grant, logical, now_ms)
                     .map_err(|error| agent_auth_message(&error))?;
                 logical.install_grant(&record).map_err(|error| error.to_string())?;
-                false
             }
             pb::agent_monitor_envelope::Frame::SubscriptionRevoke(revoke) => {
-                grants
+                let record = grants
                     .apply_peer_revoke(revoke, logical, now_ms)
                     .map_err(|error| agent_auth_message(&error))?;
-                true
+                if record.purpose == Purpose::StatusProjection {
+                    close_after = true;
+                } else {
+                    logical.clear_grant(Purpose::NativeAction);
+                    if let Ok(mut approvals) = state.approvals.lock() {
+                        approvals.reset();
+                    }
+                }
             }
             _ if AgentLogicalSession::requires_grant(frame) => {
                 grants
                     .authorize_frame(logical, frame, now_ms)
                     .map_err(|error| agent_auth_message(&error))?;
-                false
             }
-            _ => false,
-        };
-        Ok(close_after)
+            _ => {}
+        }
+        Ok(())
     })();
-    match result {
-        Ok(close_after) => match logical.commit_validated_inbound(agent) {
-            Ok(()) if close_after => {
-                AgentInboundOutcome::ForwardAndClose(agent_envelope_to_json(agent))
+    if let Err(error) = auth_result {
+        return AgentInboundOutcome::Status(format!(
+            "Agent Monitor frame rejected: {error}"
+        ));
+    }
+    match frame {
+        pb::agent_monitor_envelope::Frame::ApprovalRequest(request)
+            if logical.role() == AgentRole::Observer =>
+        {
+            let Ok(mut approvals) = state.approvals.lock() else {
+                return AgentInboundOutcome::Status(
+                    "Agent Monitor approval store is unavailable".into(),
+                );
+            };
+            if let Err(error) = approvals.record_observer_request(
+                request.clone(),
+                logical.peer_device_id(),
+                logical.host_generation(),
+                now_ms,
+            ) {
+                return AgentInboundOutcome::Status(format!(
+                    "Agent Monitor approval request rejected: {}",
+                    approval_error_label(error)
+                ));
             }
-            Ok(()) => AgentInboundOutcome::Forward(agent_envelope_to_json(agent)),
-            Err(error) => AgentInboundOutcome::Status(format!(
-                "Agent Monitor frame rejected: {error}"
-            )),
-        },
+        }
+        pb::agent_monitor_envelope::Frame::ApprovalResult(result)
+            if logical.role() == AgentRole::Observer =>
+        {
+            if let Ok(mut approvals) = state.approvals.lock() {
+                let _ = approvals.apply_incoming_result(result);
+            }
+        }
+        pb::agent_monitor_envelope::Frame::ApprovalWithdraw(withdraw)
+            if logical.role() == AgentRole::Observer =>
+        {
+            if let Ok(mut approvals) = state.approvals.lock() {
+                let _ = approvals.apply_incoming_withdraw(withdraw, now_ms);
+            }
+        }
+        _ => {}
+    }
+    match logical.commit_validated_inbound(agent) {
+        Ok(()) if close_after => {
+            AgentInboundOutcome::ForwardAndClose(agent_envelope_to_json(agent))
+        }
+        Ok(()) => AgentInboundOutcome::Forward(agent_envelope_to_json(agent)),
         Err(error) => AgentInboundOutcome::Status(format!(
             "Agent Monitor frame rejected: {error}"
         )),
@@ -2310,6 +2611,9 @@ fn attach_agent_session_callbacks(
             }
         }
         clear_agent_outbox(&state);
+        if let Ok(mut approvals) = state.approvals.lock() {
+            approvals.reset();
+        }
         if let Some(previous) = current.replace(Arc::clone(&session)) {
             previous.close();
         }
@@ -2603,6 +2907,9 @@ fn attach_agent_session_callbacks(
                     logical.take();
                 }
                 clear_agent_outbox(&state_for_reader);
+                if let Ok(mut approvals) = state_for_reader.approvals.lock() {
+                    approvals.reset();
+                }
                 let dispatch = if on_status.is_some() && !disconnect_msg.is_empty() {
                     Some(begin_agent_status_dispatch(
                         &state_for_reader,
@@ -3692,7 +3999,7 @@ pub unsafe extern "C" fn openuu_start_host(
                         &cur_id,
                         Some(&pin),
                         &limiter,
-                        LocalAgentCapabilities::read_only(
+                        LocalAgentCapabilities::read_only_r8(
                             agent_host_enabled.load(Ordering::SeqCst),
                         ),
                     ),
@@ -4153,7 +4460,7 @@ pub unsafe extern "C" fn openuu_start_host(
                             &cur_id,
                             Some(&pin),
                             &limiter,
-                            LocalAgentCapabilities::read_only(
+                            LocalAgentCapabilities::read_only_r8(
                                 agent_host_enabled.load(Ordering::SeqCst),
                             ),
                         ),
@@ -4670,7 +4977,7 @@ unsafe fn openuu_connect_smart_inner(
     let is_agent = agent_mode.is_some();
     let no_trust = is_agent || rt_ref.client_no_trust.load(Ordering::SeqCst);
     let local_agent = if is_agent {
-        LocalAgentCapabilities::agent_only_session()
+        LocalAgentCapabilities::agent_only_session_r8()
     } else {
         LocalAgentCapabilities::read_only(false)
     };
@@ -6239,13 +6546,19 @@ pub unsafe extern "C" fn openuu_agent_request_subscription(
         let mut nonce = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut nonce);
         let now_ms = now_epoch_ms();
+        let mut scopes = agent_scopes_from_mask(supported_sources_mask);
+        if (logical.negotiated().features & AGENT_FEATURE_SAFE_METADATA) != 0 {
+            scopes.push(METADATA_READ_SCOPE.to_string());
+            scopes.sort();
+            scopes.dedup();
+        }
         let request = pb::AgentSubscriptionRequest {
             device_id: logical.local_device_id().to_string(),
             direction: pb::AgentDirection::HostToObserver as i32,
             purpose: pb::AgentPurpose::StatusProjection as i32,
             expected_revision,
             expires_at_ms: now_ms.saturating_add(ttl_ms),
-            scopes: agent_scopes_from_mask(supported_sources_mask),
+            scopes,
             nonce: nonce.to_vec(),
         };
         let (sender, pending) = match reserve_agent_outbox(&rt_ref.agent_state, session) {
@@ -6344,6 +6657,12 @@ fn approve_host_pending_grant(rt_ref: &OpenUURuntime, require_coding: bool) -> i
     let Some(request) = logical.pending_subscription().cloned() else {
         return -3;
     };
+    if request.purpose != pb::AgentPurpose::StatusProjection as i32
+        || request.direction != pb::AgentDirection::HostToObserver as i32
+        || request.device_id != logical.peer_device_id()
+    {
+        return -6;
+    }
     let (_viewer_guard, _origin_guard) = if require_coding {
         // Hold the agent, logical, and active-viewer guards through
         // persistence and queueing so a concurrent reconnect or viewer
@@ -6479,6 +6798,15 @@ pub unsafe extern "C" fn openuu_agent_reject_grant(
         if logical.pending_subscription().is_none() {
             return -3;
         }
+        if logical
+            .pending_subscription()
+            .is_some_and(|request| {
+                request.purpose != pb::AgentPurpose::StatusProjection as i32
+                    || request.direction != pb::AgentDirection::HostToObserver as i32
+            })
+        {
+            return -6;
+        }
         let (sender, pending) = match reserve_agent_outbox(&rt_ref.agent_state, session) {
             Ok(parts) => parts,
             Err(code) => return code,
@@ -6499,6 +6827,1034 @@ pub unsafe extern "C" fn openuu_agent_reject_grant(
         rc
     }))
     .unwrap_or(-99)
+}
+
+fn approval_error_rc(error: ApprovalError) -> i32 {
+    match error {
+        ApprovalError::Invalid => -4,
+        _ => -6,
+    }
+}
+
+fn scopes_match_approval_grant(scopes: &[String]) -> bool {
+    scopes.len() == 2
+        && scopes.iter().any(|scope| scope == APPROVAL_READ_SCOPE)
+        && scopes.iter().any(|scope| scope == APPROVAL_DECIDE_SCOPE)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_pending_approval_grant_json(
+    rt: *mut OpenUURuntime,
+) -> *mut c_char {
+    if rt.is_null() {
+        return std::ptr::null_mut();
+    }
+    let rt = &*rt;
+    let pending = rt
+        .agent_state
+        .logical
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|logical| logical.role() == AgentRole::Host)
+                .and_then(|logical| {
+                    logical
+                        .pending_approval_subscription()
+                        .cloned()
+                        .map(|request| (request, logical.host_generation()))
+                })
+        });
+    let json = match pending {
+        Some((request, host_generation)) => serde_json::json!({
+            "pending": true,
+            "subject_device_id": request.device_id,
+            "scopes": request.scopes,
+            "expected_revision": request.expected_revision,
+            "expires_at_ms": request.expires_at_ms,
+            "direction": agent_direction_label(request.direction),
+            "purpose": agent_purpose_label(request.purpose),
+            "host_generation": host_generation,
+        }),
+        None => serde_json::json!({
+            "pending": false,
+            "subject_device_id": "",
+            "scopes": [],
+            "expected_revision": 0,
+            "expires_at_ms": null,
+            "direction": "",
+            "purpose": "",
+            "host_generation": rt.agent_state.host_generation(),
+        }),
+    };
+    CString::new(json.to_string())
+        .map(|value| value.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_request_approval_grant(
+    rt: *mut OpenUURuntime,
+    ttl_ms: u64,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if rt.is_null() {
+            return -1;
+        }
+        if ttl_ms == 0 || ttl_ms > MAX_APPROVAL_TTL_MS {
+            return -4;
+        }
+        let rt_ref = &*rt;
+        let Ok(current) = rt_ref.agent_session.current.lock() else {
+            return -3;
+        };
+        let Some(_session) = current.as_ref() else {
+            return -3;
+        };
+        let Ok(mut logical_guard) = rt_ref.agent_state.logical.lock() else {
+            return -3;
+        };
+        let Some(logical) = logical_guard.as_mut() else {
+            return -3;
+        };
+        if logical.role() != AgentRole::Observer {
+            return -6;
+        }
+        if !logical.is_open() || !logical.hello_ack_accepted() {
+            return -6;
+        }
+        if (logical.negotiated().features & AGENT_FEATURE_APPROVAL_BRIDGE) == 0 {
+            return -6;
+        }
+        let now_ms = now_epoch_ms();
+        let expected_revision = {
+            let Ok(mut grants) = rt_ref.agent_state.grants.lock() else {
+                return -7;
+            };
+            let (status_authorized, _) = match grants.active_grant_status(logical, now_ms) {
+                Ok(state) => state,
+                Err(error) => return agent_auth_error_rc(&error),
+            };
+            if !status_authorized {
+                return -6;
+            }
+            let records = match grants.records() {
+                Ok(records) => records,
+                Err(error) => return agent_auth_error_rc(&error),
+            };
+            let existing = records.into_iter().find(|record| {
+                record.direction == Direction::ObserverToHost
+                    && record.purpose == Purpose::NativeAction
+                    && record.issuer_device_id == logical.peer_device_id()
+                    && record.subject_device_id == logical.local_device_id()
+            });
+            match existing {
+                Some(record) if record.status == GrantStatus::Revoked => return -6,
+                Some(record) if record.host_generation != logical.host_generation() => {
+                    return -6
+                }
+                Some(record) => record.revision,
+                None => 0,
+            }
+        };
+        use rand::RngCore;
+        let mut nonce = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let request = pb::AgentSubscriptionRequest {
+            device_id: logical.local_device_id().to_string(),
+            direction: pb::AgentDirection::ObserverToHost as i32,
+            purpose: pb::AgentPurpose::NativeAction as i32,
+            expected_revision,
+            expires_at_ms: now_ms.saturating_add(ttl_ms),
+            scopes: vec![
+                APPROVAL_DECIDE_SCOPE.to_string(),
+                APPROVAL_READ_SCOPE.to_string(),
+            ],
+            nonce: nonce.to_vec(),
+        };
+        let (sender, pending) = match reserve_agent_outbox(&rt_ref.agent_state, _session) {
+            Ok(parts) => parts,
+            Err(code) => return code,
+        };
+        match queue_agent_frame(
+            &sender,
+            &pending,
+            logical,
+            pb::agent_monitor_envelope::Frame::SubscribeRequest(request),
+            None,
+        ) {
+            Ok(()) => 0,
+            Err(code) => code,
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+fn approve_host_pending_approval_grant(rt_ref: &OpenUURuntime) -> i32 {
+    let Ok(current) = rt_ref.agent_session.current.lock() else {
+        return -3;
+    };
+    let Some(session) = current.as_ref() else {
+        return -3;
+    };
+    let Ok(mut logical_guard) = rt_ref.agent_state.logical.lock() else {
+        return -3;
+    };
+    let Some(logical) = logical_guard.as_mut() else {
+        return -3;
+    };
+    if logical.role() != AgentRole::Host || !logical.is_open() || !logical.hello_received() {
+        return -6;
+    }
+    if (logical.negotiated().features & AGENT_FEATURE_APPROVAL_BRIDGE) == 0 {
+        return -6;
+    }
+    let Some(request) = logical.pending_approval_subscription().cloned() else {
+        return -3;
+    };
+    if request.purpose != pb::AgentPurpose::NativeAction as i32
+        || request.direction != pb::AgentDirection::ObserverToHost as i32
+        || request.device_id != logical.peer_device_id()
+        || !scopes_match_approval_grant(&request.scopes)
+    {
+        return -6;
+    }
+    let now_ms = now_epoch_ms();
+    if request.expires_at_ms <= now_ms
+        || request.expires_at_ms - now_ms > MAX_APPROVAL_TTL_MS
+    {
+        return -6;
+    }
+    {
+        let Ok(mut grants) = rt_ref.agent_state.grants.lock() else {
+            return -7;
+        };
+        let (authorized, _) = match grants.active_grant_status(logical, now_ms) {
+            Ok(state) => state,
+            Err(error) => return agent_auth_error_rc(&error),
+        };
+        if !authorized {
+            return -6;
+        }
+    }
+    let grant_request = match grant_request_from_wire(&request) {
+        Ok(request) => request,
+        Err(_) => return -6,
+    };
+    let context = logical.auth_context();
+    let (sender, pending) = match reserve_agent_outbox(&rt_ref.agent_state, session) {
+        Ok(parts) => parts,
+        Err(code) => return code,
+    };
+    let record = {
+        let Ok(mut grants) = rt_ref.agent_state.grants.lock() else {
+            release_agent_outbox_slot(&pending);
+            return -7;
+        };
+        let (authorized, _) = match grants.active_grant_status(logical, now_ms) {
+            Ok(state) => state,
+            Err(error) => {
+                release_agent_outbox_slot(&pending);
+                return agent_auth_error_rc(&error);
+            }
+        };
+        if !authorized {
+            release_agent_outbox_slot(&pending);
+            return -6;
+        }
+        match grants.approve(&context, &grant_request, now_ms) {
+            Ok(record) => record,
+            Err(error) => {
+                release_agent_outbox_slot(&pending);
+                return agent_auth_error_rc(&error);
+            }
+        }
+    };
+    if let Err(error) = logical.install_grant(&record) {
+        release_agent_outbox_slot(&pending);
+        tracing::warn!("Agent Monitor native action grant install failed: {error}");
+        return -4;
+    }
+    let grant = pb_grant_from_record(&record);
+    let rc = match queue_agent_frame(
+        &sender,
+        &pending,
+        logical,
+        pb::agent_monitor_envelope::Frame::SubscriptionGrant(grant),
+        None,
+    ) {
+        Ok(()) => 0,
+        Err(code) => code,
+    };
+    if rc == 0 {
+        logical.clear_pending_approval_subscription();
+    }
+    rc
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_approve_approval_grant(
+    rt: *mut OpenUURuntime,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if rt.is_null() {
+            return -1;
+        }
+        approve_host_pending_approval_grant(&*rt)
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_reject_approval_grant(
+    rt: *mut OpenUURuntime,
+    reason_code: *const c_char,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if rt.is_null() {
+            return -1;
+        }
+        let reason = if reason_code.is_null() {
+            "user_denied".to_string()
+        } else {
+            let Ok(reason) = CStr::from_ptr(reason_code).to_str() else {
+                return -2;
+            };
+            match validate_reason_code(reason, "user_denied") {
+                Ok(reason) => reason,
+                Err(_) => return -4,
+            }
+        };
+        let rt_ref = &*rt;
+        let Ok(current) = rt_ref.agent_session.current.lock() else {
+            return -3;
+        };
+        let Some(session) = current.as_ref() else {
+            return -3;
+        };
+        let Ok(mut logical_guard) = rt_ref.agent_state.logical.lock() else {
+            return -3;
+        };
+        let Some(logical) = logical_guard.as_mut() else {
+            return -3;
+        };
+        if logical.role() != AgentRole::Host {
+            return -6;
+        }
+        let Some(request) = logical.pending_approval_subscription().cloned() else {
+            return -3;
+        };
+        if request.purpose != pb::AgentPurpose::NativeAction as i32
+            || request.direction != pb::AgentDirection::ObserverToHost as i32
+        {
+            return -6;
+        }
+        let (sender, pending) = match reserve_agent_outbox(&rt_ref.agent_state, session) {
+            Ok(parts) => parts,
+            Err(code) => return code,
+        };
+        let rc = match queue_agent_frame(
+            &sender,
+            &pending,
+            logical,
+            pb::agent_monitor_envelope::Frame::SubscriptionGrant(pb_rejected_grant_for(
+                &reason,
+                Purpose::NativeAction,
+            )),
+            None,
+        ) {
+            Ok(()) => 0,
+            Err(code) => code,
+        };
+        if rc == 0 {
+            logical.clear_pending_approval_subscription();
+        }
+        rc
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_send_approval_request_json(
+    rt: *mut OpenUURuntime,
+    request_json: *const c_char,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if rt.is_null() || request_json.is_null() {
+            return -1;
+        }
+        let Ok(text) = CStr::from_ptr(request_json).to_str() else {
+            return -2;
+        };
+        let Ok(input) = serde_json::from_str::<AgentApprovalRequestInputJson>(text) else {
+            return -4;
+        };
+        if input.ttl_ms == 0 || input.ttl_ms > MAX_APPROVAL_TTL_MS {
+            return -4;
+        }
+        if input.title.is_empty()
+            || input.title.len() > MAX_APPROVAL_TITLE_BYTES
+            || input.detail.len() > MAX_APPROVAL_DETAIL_BYTES
+        {
+            return -4;
+        }
+        let Some(kind) = agent_approval_kind_from_json(&input.kind) else {
+            return -4;
+        };
+        if !agent_token_is_valid(&input.approval_id, MAX_AGENT_ID_LEN)
+            || !agent_token_is_valid(&input.task_id, MAX_AGENT_ID_LEN)
+            || !agent_token_is_valid(&input.turn_id, MAX_AGENT_ID_LEN)
+            || !agent_token_is_valid(&input.item_id, MAX_AGENT_ID_LEN)
+        {
+            return -4;
+        }
+        let now_ms = now_epoch_ms();
+        if now_ms == 0 {
+            return -7;
+        }
+        let request = pb::AgentApprovalRequest {
+            approval_id: input.approval_id,
+            task_id: input.task_id,
+            turn_id: input.turn_id,
+            item_id: input.item_id,
+            kind,
+            title: input.title,
+            detail: input.detail,
+            revision: 1,
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms.saturating_add(input.ttl_ms),
+        };
+        let approval_id = request.approval_id.clone();
+        let frame = pb::agent_monitor_envelope::Frame::ApprovalRequest(request.clone());
+        if !validate_approval_frame(&frame) {
+            return -4;
+        }
+        let rt_ref = &*rt;
+        let Ok(current) = rt_ref.agent_session.current.lock() else {
+            return -3;
+        };
+        let Some(session) = current.as_ref() else {
+            return -3;
+        };
+        let Ok(mut logical_guard) = rt_ref.agent_state.logical.lock() else {
+            return -3;
+        };
+        let Some(logical) = logical_guard.as_mut() else {
+            return -3;
+        };
+        if logical.role() != AgentRole::Host
+            || !logical.is_open()
+            || !logical.hello_received()
+            || (logical.negotiated().features & AGENT_FEATURE_APPROVAL_BRIDGE) == 0
+            || logical.active_approval_grant().is_none()
+        {
+            return -6;
+        }
+        let grant_expires_at_ms = {
+            let Ok(mut grants) = rt_ref.agent_state.grants.lock() else {
+                return -7;
+            };
+            match grants.authorize_frame(logical, &frame, now_ms) {
+                Ok(record) => record.expires_at_ms,
+                Err(error) => {
+                    return if error.auth_error().is_some() {
+                        -6
+                    } else {
+                        -7
+                    }
+                }
+            }
+        };
+        {
+            let Ok(mut approvals) = rt_ref.agent_state.approvals.lock() else {
+                return -7;
+            };
+            if let Err(error) = approvals.record_host_request(
+                request,
+                logical.peer_device_id(),
+                logical.host_generation(),
+            ) {
+                return approval_error_rc(error);
+            }
+        }
+        let (sender, pending) = match reserve_agent_outbox(&rt_ref.agent_state, session) {
+            Ok(parts) => parts,
+            Err(code) => {
+                if let Ok(mut approvals) = rt_ref.agent_state.approvals.lock() {
+                    approvals.remove_pending_request(&approval_id);
+                }
+                return code;
+            }
+        };
+        match queue_agent_frame(
+            &sender,
+            &pending,
+            logical,
+            frame,
+            Some(grant_expires_at_ms),
+        ) {
+            Ok(()) => 0,
+            Err(code) => {
+                if let Ok(mut approvals) = rt_ref.agent_state.approvals.lock() {
+                    approvals.remove_pending_request(&approval_id);
+                }
+                code
+            }
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_withdraw_approval_json(
+    rt: *mut OpenUURuntime,
+    approval_id: *const c_char,
+    reason_code: *const c_char,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if rt.is_null() || approval_id.is_null() {
+            return -1;
+        }
+        let Ok(approval_id) = CStr::from_ptr(approval_id).to_str() else {
+            return -2;
+        };
+        if !agent_token_is_valid(approval_id, MAX_AGENT_ID_LEN) {
+            return -4;
+        }
+        let reason = if reason_code.is_null() {
+            "user_withdrawn".to_string()
+        } else {
+            let Ok(reason) = CStr::from_ptr(reason_code).to_str() else {
+                return -2;
+            };
+            match validate_reason_code(reason, "user_withdrawn") {
+                Ok(reason) => reason,
+                Err(_) => return -4,
+            }
+        };
+        let rt_ref = &*rt;
+        let Ok(current) = rt_ref.agent_session.current.lock() else {
+            return -3;
+        };
+        let Some(session) = current.as_ref() else {
+            return -3;
+        };
+        let Ok(mut logical_guard) = rt_ref.agent_state.logical.lock() else {
+            return -3;
+        };
+        let Some(logical) = logical_guard.as_mut() else {
+            return -3;
+        };
+        if logical.role() != AgentRole::Host
+            || !logical.is_open()
+            || !logical.hello_received()
+            || (logical.negotiated().features & AGENT_FEATURE_APPROVAL_BRIDGE) == 0
+            || logical.active_approval_grant().is_none()
+        {
+            return -6;
+        }
+        let revision = {
+            let Ok(approvals) = rt_ref.agent_state.approvals.lock() else {
+                return -7;
+            };
+            let Some(entry) = approvals.get(approval_id) else {
+                return -3;
+            };
+            if entry.peer_device_id != logical.peer_device_id()
+                || entry.host_generation != logical.host_generation()
+            {
+                return -6;
+            }
+            entry.request.revision
+        };
+        let now_ms = now_epoch_ms();
+        if now_ms == 0 {
+            return -7;
+        }
+        let frame = pb::agent_monitor_envelope::Frame::ApprovalWithdraw(
+            pb::AgentApprovalWithdraw {
+                approval_id: approval_id.to_string(),
+                revision,
+                reason_code: reason,
+            },
+        );
+        if !validate_approval_frame(&frame) {
+            return -4;
+        }
+        let grant_expires_at_ms = {
+            let Ok(mut grants) = rt_ref.agent_state.grants.lock() else {
+                return -7;
+            };
+            match grants.authorize_frame(logical, &frame, now_ms) {
+                Ok(record) => record.expires_at_ms,
+                Err(error) => {
+                    return if error.auth_error().is_some() {
+                        -6
+                    } else {
+                        -7
+                    }
+                }
+            }
+        };
+        {
+            let Ok(mut approvals) = rt_ref.agent_state.approvals.lock() else {
+                return -7;
+            };
+            match approvals.mark_withdrawn(approval_id, now_ms) {
+                Ok(()) => {}
+                Err(error) => return approval_error_rc(error),
+            }
+        }
+        let (sender, pending) = match reserve_agent_outbox(&rt_ref.agent_state, session) {
+            Ok(parts) => parts,
+            Err(code) => {
+                if let Ok(mut approvals) = rt_ref.agent_state.approvals.lock() {
+                    approvals.restore_pending(approval_id);
+                }
+                return code;
+            }
+        };
+        match queue_agent_frame(
+            &sender,
+            &pending,
+            logical,
+            frame,
+            Some(grant_expires_at_ms),
+        ) {
+            Ok(()) => 0,
+            Err(code) => {
+                if let Ok(mut approvals) = rt_ref.agent_state.approvals.lock() {
+                    approvals.restore_pending(approval_id);
+                }
+                code
+            }
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_send_approval_decision_json(
+    rt: *mut OpenUURuntime,
+    decision_json: *const c_char,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if rt.is_null() || decision_json.is_null() {
+            return -1;
+        }
+        let Ok(text) = CStr::from_ptr(decision_json).to_str() else {
+            return -2;
+        };
+        let Ok(input) = serde_json::from_str::<AgentApprovalDecisionInputJson>(text) else {
+            return -4;
+        };
+        let Some(choice) = agent_approval_choice_from_json(&input.choice) else {
+            return -4;
+        };
+        if !agent_token_is_valid(&input.approval_id, MAX_AGENT_ID_LEN)
+            || !agent_token_is_valid(&input.idempotency_key, 80)
+            || input.idempotency_key.len() < 16
+            || input.expected_revision != 1
+        {
+            return -4;
+        }
+        let rt_ref = &*rt;
+        let Ok(current) = rt_ref.agent_session.current.lock() else {
+            return -3;
+        };
+        let Some(session) = current.as_ref() else {
+            return -3;
+        };
+        let Ok(mut logical_guard) = rt_ref.agent_state.logical.lock() else {
+            return -3;
+        };
+        let Some(logical) = logical_guard.as_mut() else {
+            return -3;
+        };
+        if logical.role() != AgentRole::Observer
+            || !logical.is_open()
+            || !logical.hello_ack_accepted()
+            || (logical.negotiated().features & AGENT_FEATURE_APPROVAL_BRIDGE) == 0
+            || logical.active_approval_grant().is_none()
+        {
+            return -6;
+        }
+        let now_ms = now_epoch_ms();
+        if now_ms == 0 {
+            return -7;
+        }
+        let frame = pb::agent_monitor_envelope::Frame::ApprovalDecision(
+            pb::AgentApprovalDecision {
+                approval_id: input.approval_id.clone(),
+                expected_revision: input.expected_revision,
+                choice,
+                idempotency_key: input.idempotency_key.clone(),
+                decided_at_ms: now_ms,
+            },
+        );
+        if !validate_approval_frame(&frame) {
+            return -4;
+        }
+        let grant_expires_at_ms = {
+            let Ok(mut grants) = rt_ref.agent_state.grants.lock() else {
+                return -7;
+            };
+            match grants.authorize_frame(logical, &frame, now_ms) {
+                Ok(record) => record.expires_at_ms,
+                Err(error) => {
+                    return if error.auth_error().is_some() {
+                        -6
+                    } else {
+                        -7
+                    }
+                }
+            }
+        };
+        {
+            let Ok(mut approvals) = rt_ref.agent_state.approvals.lock() else {
+                return -7;
+            };
+            if let Err(error) = approvals.queue_decision(
+                &input.approval_id,
+                input.expected_revision,
+                choice,
+                &input.idempotency_key,
+                now_ms,
+                now_ms,
+            ) {
+                return approval_error_rc(error);
+            }
+        }
+        let cancel = || {
+            if let Ok(mut approvals) = rt_ref.agent_state.approvals.lock() {
+                approvals.cancel_queued_decision(&input.approval_id, &input.idempotency_key);
+            }
+        };
+        let (sender, pending) = match reserve_agent_outbox(&rt_ref.agent_state, session) {
+            Ok(parts) => parts,
+            Err(code) => {
+                cancel();
+                return code;
+            }
+        };
+        match queue_agent_frame(
+            &sender,
+            &pending,
+            logical,
+            frame,
+            Some(grant_expires_at_ms),
+        ) {
+            Ok(()) => 0,
+            Err(code) => {
+                cancel();
+                code
+            }
+        }
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_decode_approval_frame_json(
+    frame_tag: u32,
+    frame_bytes: *const u8,
+    frame_bytes_len: usize,
+) -> *mut c_char {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> *mut c_char {
+        if !matches!(frame_tag, 21 | 22 | 23 | 24) {
+            return std::ptr::null_mut();
+        }
+        if frame_bytes_len > MAX_AGENT_FRAME_LEN
+            || (frame_bytes_len > 0 && frame_bytes.is_null())
+        {
+            return std::ptr::null_mut();
+        }
+        let bytes = if frame_bytes_len == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(frame_bytes, frame_bytes_len)
+        };
+        let frame = match decode_agent_frame(frame_tag, bytes) {
+            Ok(frame) => frame,
+            Err(_) => return std::ptr::null_mut(),
+        };
+        if !validate_approval_frame(&frame) {
+            return std::ptr::null_mut();
+        }
+        let json = match frame {
+            pb::agent_monitor_envelope::Frame::ApprovalRequest(request) => {
+                let Some(kind) = agent_approval_kind_label(request.kind) else {
+                    return std::ptr::null_mut();
+                };
+                serde_json::to_string(&AgentApprovalRequestFrameOutputJson {
+                    frame_tag: 21,
+                    approval_request: AgentApprovalRequestOutputJson {
+                        approval_id: request.approval_id,
+                        task_id: request.task_id,
+                        turn_id: request.turn_id,
+                        item_id: request.item_id,
+                        kind,
+                        title: request.title,
+                        detail: request.detail,
+                        revision: request.revision,
+                        created_at_ms: request.created_at_ms,
+                        expires_at_ms: request.expires_at_ms,
+                    },
+                })
+                .ok()
+            }
+            pb::agent_monitor_envelope::Frame::ApprovalDecision(decision) => {
+                let Some(choice) = agent_approval_choice_label(decision.choice) else {
+                    return std::ptr::null_mut();
+                };
+                serde_json::to_string(&AgentApprovalDecisionFrameOutputJson {
+                    frame_tag: 22,
+                    approval_decision: AgentApprovalDecisionOutputJson {
+                        approval_id: decision.approval_id,
+                        expected_revision: decision.expected_revision,
+                        choice,
+                        idempotency_key: decision.idempotency_key,
+                        decided_at_ms: decision.decided_at_ms,
+                    },
+                })
+                .ok()
+            }
+            pb::agent_monitor_envelope::Frame::ApprovalResult(result) => {
+                let Some(choice) = agent_approval_choice_label(result.choice) else {
+                    return std::ptr::null_mut();
+                };
+                let Some(status) = agent_approval_result_status_label(result.status) else {
+                    return std::ptr::null_mut();
+                };
+                serde_json::to_string(&AgentApprovalResultFrameOutputJson {
+                    frame_tag: 23,
+                    approval_result: AgentApprovalResultOutputJson {
+                        approval_id: result.approval_id,
+                        revision: result.revision,
+                        choice,
+                        status,
+                        resolved_at_ms: result.resolved_at_ms,
+                    },
+                })
+                .ok()
+            }
+            pb::agent_monitor_envelope::Frame::ApprovalWithdraw(withdraw) => {
+                serde_json::to_string(&AgentApprovalWithdrawFrameOutputJson {
+                    frame_tag: 24,
+                    approval_withdraw: AgentApprovalWithdrawOutputJson {
+                        approval_id: withdraw.approval_id,
+                        revision: withdraw.revision,
+                        reason_code: withdraw.reason_code,
+                    },
+                })
+                .ok()
+            }
+            _ => None,
+        };
+        match json.and_then(|text| CString::new(text).ok()) {
+            Some(value) => value.into_raw(),
+            None => std::ptr::null_mut(),
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_resolve_approval_decision_json(
+    rt: *mut OpenUURuntime,
+    decoded_decision_json: *const c_char,
+) -> *mut c_char {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> *mut c_char {
+        if rt.is_null() || decoded_decision_json.is_null() {
+            return std::ptr::null_mut();
+        }
+        let Ok(text) = CStr::from_ptr(decoded_decision_json).to_str() else {
+            return std::ptr::null_mut();
+        };
+        let Ok(input) = serde_json::from_str::<AgentResolveApprovalDecisionInputJson>(text) else {
+            return std::ptr::null_mut();
+        };
+        let payload = match input {
+            AgentResolveApprovalDecisionInputJson::Frame(frame) => {
+                if frame.frame_tag != 22 {
+                    return std::ptr::null_mut();
+                }
+                frame.approval_decision
+            }
+            AgentResolveApprovalDecisionInputJson::Direct(decision) => decision,
+        };
+        let Some(choice) = agent_approval_choice_from_json(&payload.choice) else {
+            return std::ptr::null_mut();
+        };
+        if !agent_token_is_valid(&payload.approval_id, MAX_AGENT_ID_LEN)
+            || !agent_token_is_valid(&payload.idempotency_key, 80)
+            || payload.idempotency_key.len() < 16
+            || payload.decided_at_ms == 0
+        {
+            return std::ptr::null_mut();
+        }
+        let decision = pb::AgentApprovalDecision {
+            approval_id: payload.approval_id,
+            expected_revision: payload.expected_revision,
+            choice,
+            idempotency_key: payload.idempotency_key,
+            decided_at_ms: payload.decided_at_ms,
+        };
+        let decision_frame =
+            pb::agent_monitor_envelope::Frame::ApprovalDecision(decision.clone());
+        if !validate_approval_frame(&decision_frame) {
+            return std::ptr::null_mut();
+        }
+        let rt_ref = &*rt;
+        let Ok(current) = rt_ref.agent_session.current.lock() else {
+            return std::ptr::null_mut();
+        };
+        let Some(session) = current.as_ref() else {
+            return std::ptr::null_mut();
+        };
+        let Ok(mut logical_guard) = rt_ref.agent_state.logical.lock() else {
+            return std::ptr::null_mut();
+        };
+        let Some(logical) = logical_guard.as_mut() else {
+            return std::ptr::null_mut();
+        };
+        if logical.role() != AgentRole::Host
+            || !logical.is_open()
+            || !logical.hello_received()
+            || (logical.negotiated().features & AGENT_FEATURE_APPROVAL_BRIDGE) == 0
+        {
+            return std::ptr::null_mut();
+        }
+        let now_ms = now_epoch_ms();
+        if now_ms == 0 {
+            return std::ptr::null_mut();
+        }
+        let outcome = {
+            let Ok(mut approvals) = rt_ref.agent_state.approvals.lock() else {
+                return std::ptr::null_mut();
+            };
+            approvals.evaluate_incoming_decision(
+                &decision,
+                logical.peer_device_id(),
+                logical.host_generation(),
+                now_ms,
+            )
+        };
+        let accepted_decision = match outcome {
+            ApprovalDecisionOutcome::Unknown => return std::ptr::null_mut(),
+            ApprovalDecisionOutcome::Rejected { result } => {
+                let Ok(status) = pb::AgentApprovalResultStatus::try_from(result.status) else {
+                    return std::ptr::null_mut();
+                };
+                let Some(text) = agent_approval_result_json(
+                    &result.approval_id,
+                    result.choice,
+                    status,
+                    result.resolved_at_ms,
+                ) else {
+                    return std::ptr::null_mut();
+                };
+                return CString::new(text)
+                    .map(|value| value.into_raw())
+                    .unwrap_or(std::ptr::null_mut());
+            }
+            ApprovalDecisionOutcome::Accepted { decision, .. } => decision,
+        };
+        let result_frame = pb::agent_monitor_envelope::Frame::ApprovalResult(
+            pb::AgentApprovalResult {
+                approval_id: accepted_decision.approval_id.clone(),
+                revision: 1,
+                choice: accepted_decision.choice,
+                status: pb::AgentApprovalResultStatus::AgentApprovalResultApplied as i32,
+                resolved_at_ms: now_ms,
+            },
+        );
+        if !validate_approval_frame(&result_frame) {
+            return std::ptr::null_mut();
+        }
+        let grant_expires_at_ms = {
+            let Ok(mut grants) = rt_ref.agent_state.grants.lock() else {
+                return std::ptr::null_mut();
+            };
+            match grants.authorize_frame(logical, &result_frame, now_ms) {
+                Ok(record) => record.expires_at_ms,
+                Err(_) => {
+                    let Some(text) = agent_approval_result_json(
+                        &accepted_decision.approval_id,
+                        accepted_decision.choice,
+                        pb::AgentApprovalResultStatus::AgentApprovalResultRejectedUnauthorized,
+                        now_ms,
+                    ) else {
+                        return std::ptr::null_mut();
+                    };
+                    return CString::new(text)
+                        .map(|value| value.into_raw())
+                        .unwrap_or(std::ptr::null_mut());
+                }
+            }
+        };
+        let (sender, pending) = match reserve_agent_outbox(&rt_ref.agent_state, session) {
+            Ok(parts) => parts,
+            Err(code) => {
+                tracing::warn!("Agent Monitor approval result enqueue failed with code {code}");
+                let Some(text) = agent_approval_result_json(
+                    &accepted_decision.approval_id,
+                    accepted_decision.choice,
+                    pb::AgentApprovalResultStatus::AgentApprovalResultDeliveryFailed,
+                    now_ms,
+                ) else {
+                    return std::ptr::null_mut();
+                };
+                return CString::new(text)
+                    .map(|value| value.into_raw())
+                    .unwrap_or(std::ptr::null_mut());
+            }
+        };
+        if let Err(code) = queue_agent_frame(
+            &sender,
+            &pending,
+            logical,
+            result_frame,
+            Some(grant_expires_at_ms),
+        ) {
+            tracing::warn!("Agent Monitor approval result queue failed with code {code}");
+            let Some(text) = agent_approval_result_json(
+                &accepted_decision.approval_id,
+                accepted_decision.choice,
+                pb::AgentApprovalResultStatus::AgentApprovalResultDeliveryFailed,
+                now_ms,
+            ) else {
+                return std::ptr::null_mut();
+            };
+            return CString::new(text)
+                .map(|value| value.into_raw())
+                .unwrap_or(std::ptr::null_mut());
+        }
+        let result = {
+            let Ok(mut approvals) = rt_ref.agent_state.approvals.lock() else {
+                tracing::warn!("Agent Monitor approval store lock failed after result enqueue");
+                return std::ptr::null_mut();
+            };
+            let Some(result) = approvals.commit_applied_decision(&accepted_decision, now_ms) else {
+                tracing::warn!("Agent Monitor approval applied result could not be committed");
+                return std::ptr::null_mut();
+            };
+            result
+        };
+        let Some(text) = agent_approval_result_json(
+            &result.approval_id,
+            result.choice,
+            pb::AgentApprovalResultStatus::AgentApprovalResultApplied,
+            result.resolved_at_ms,
+        ) else {
+            return std::ptr::null_mut();
+        };
+        CString::new(text)
+            .map(|value| value.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
@@ -6546,6 +7902,39 @@ pub unsafe extern "C" fn openuu_agent_revoke_grant(
         let Some(session) = current.as_ref().cloned() else {
             return 0;
         };
+        if record.purpose == Purpose::NativeAction {
+            let Ok(mut logical_guard) = rt_ref.agent_state.logical.lock() else {
+                return -3;
+            };
+            if let Some(logical) = logical_guard.as_mut() {
+                if logical
+                    .active_approval_grant()
+                    .is_some_and(|active| active.grant_id == record.grant_id)
+                {
+                    logical.clear_grant(Purpose::NativeAction);
+                    if let Ok(mut approvals) = rt_ref.agent_state.approvals.lock() {
+                        approvals.reset();
+                    }
+                    if let Ok((sender, pending)) =
+                        reserve_agent_outbox(&rt_ref.agent_state, &session)
+                    {
+                        let revoke = pb::AgentSubscriptionRevoke {
+                            grant_id: record.grant_id.clone(),
+                            revision: record.revision,
+                            reason_code: reason.clone(),
+                        };
+                        let _ = queue_agent_frame(
+                            &sender,
+                            &pending,
+                            logical,
+                            pb::agent_monitor_envelope::Frame::SubscriptionRevoke(revoke),
+                            None,
+                        );
+                    }
+                }
+            }
+            return 0;
+        }
         let closed = {
             let Ok(mut logical_guard) = rt_ref.agent_state.logical.lock() else {
                 return -3;
@@ -6579,6 +7968,9 @@ pub unsafe extern "C" fn openuu_agent_revoke_grant(
             }
         };
         if closed {
+            if let Ok(mut approvals) = rt_ref.agent_state.approvals.lock() {
+                approvals.reset();
+            }
             if let Ok(mut abort) = rt_ref.agent_state.reader_abort.lock() {
                 if let Some(handle) = abort.take() {
                     handle.abort();
@@ -6645,6 +8037,12 @@ pub unsafe extern "C" fn openuu_agent_send_frame(
         ) || matches!(
             &frame,
             pb::agent_monitor_envelope::Frame::SubscriptionGrant(grant) if grant.accepted
+        ) || matches!(
+            &frame,
+            pb::agent_monitor_envelope::Frame::ApprovalRequest(_)
+                | pb::agent_monitor_envelope::Frame::ApprovalDecision(_)
+                | pb::agent_monitor_envelope::Frame::ApprovalResult(_)
+                | pb::agent_monitor_envelope::Frame::ApprovalWithdraw(_)
         ) {
             return -6;
         }
@@ -6875,6 +8273,10 @@ struct AgentTaskProjectionInputJson {
     last_progress_at_ms: u64,
     actionable: bool,
     stale: bool,
+    #[serde(default)]
+    project_label: String,
+    #[serde(default)]
+    task_label: String,
 }
 
 #[derive(Deserialize)]
@@ -6928,6 +8330,8 @@ fn agent_task_projection_from_input(
         last_progress_at_ms: input.last_progress_at_ms,
         actionable: input.actionable,
         stale: input.stale,
+        project_label: input.project_label,
+        task_label: input.task_label,
     })
 }
 
@@ -6959,6 +8363,8 @@ struct AgentTaskProjectionOutputJson {
     last_progress_at_ms: u64,
     actionable: bool,
     stale: bool,
+    project_label: String,
+    task_label: String,
 }
 
 #[derive(Serialize)]
@@ -7037,6 +8443,8 @@ fn agent_task_projection_to_output(
         last_progress_at_ms: value.last_progress_at_ms,
         actionable: value.actionable,
         stale: value.stale,
+        project_label: value.project_label.clone(),
+        task_label: value.task_label.clone(),
     })
 }
 
@@ -7243,6 +8651,7 @@ pub unsafe extern "C" fn openuu_agent_status_json(rt: *mut OpenUURuntime) -> *mu
         hello_received,
         hello_ack_accepted,
         pending_subscription,
+        pending_approval_grant,
         host_generation,
     ) = logical_session
         .map(|logical| {
@@ -7252,12 +8661,14 @@ pub unsafe extern "C" fn openuu_agent_status_json(rt: *mut OpenUURuntime) -> *mu
                 logical.hello_received(),
                 logical.hello_ack_accepted(),
                 logical.pending_subscription().is_some(),
+                logical.pending_approval_subscription().is_some(),
                 logical.host_generation(),
             )
         })
         .unwrap_or_else(|| {
             (
                 String::new(),
+                false,
                 false,
                 false,
                 false,
@@ -7287,6 +8698,28 @@ pub unsafe extern "C" fn openuu_agent_status_json(rt: *mut OpenUURuntime) -> *mu
     let grant_revoked_at_ms = grant_record
         .as_ref()
         .and_then(|record| record.revoked_at_ms);
+    let (approval_authorized, approval_grant_record) = match (logical_session, grants.as_mut()) {
+        (Some(logical), Some(grants)) => grants
+            .active_grant_status_for(logical, Purpose::NativeAction, now_ms)
+            .unwrap_or((false, None)),
+        _ => (false, None),
+    };
+    let approval_grant_state = match approval_grant_record.as_ref() {
+        None => "none",
+        Some(record) if record.revoked_at_ms.is_some() => "revoked",
+        Some(record) if record.is_expired(now_ms) => "expired",
+        Some(_) if approval_authorized => "active",
+        Some(_) => "invalid",
+    };
+    let approval_grant_id = approval_grant_record
+        .as_ref()
+        .map(|record| record.grant_id.clone());
+    let approval_grant_revision = approval_grant_record
+        .as_ref()
+        .map(|record| record.revision);
+    let approval_grant_expires_at_ms = approval_grant_record
+        .as_ref()
+        .map(|record| record.expires_at_ms);
     let (connected, link_mode, link_transport, rtt_ms, physical_lan, negotiated_version, negotiated_features) =
         if let Some(session) = session {
             let link = session.link_telemetry();
@@ -7330,6 +8763,12 @@ pub unsafe extern "C" fn openuu_agent_status_json(rt: *mut OpenUURuntime) -> *mu
         "hello_received": hello_received,
         "hello_ack_accepted": hello_ack_accepted,
         "pending_subscription": pending_subscription,
+        "pending_approval_grant": pending_approval_grant,
+        "approval_authorized": approval_authorized,
+        "approval_grant_state": approval_grant_state,
+        "approval_grant_id": approval_grant_id,
+        "approval_grant_revision": approval_grant_revision,
+        "approval_grant_expires_at_ms": approval_grant_expires_at_ms,
         "host_generation": host_generation,
         "outbox_pending": outbox_pending,
         "negotiated_version": negotiated_version,

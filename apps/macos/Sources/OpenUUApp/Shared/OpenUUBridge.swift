@@ -977,6 +977,82 @@ final class OpenUUBridge: @unchecked Sendable {
         return String(cString: cstr)
     }
 
+    // MARK: - Agent Approval Bridge
+
+    @discardableResult
+    func requestAgentApprovalGrant(ttlMS: UInt64 = 240_000) -> Int32 {
+        openuu_agent_request_approval_grant(runtime, ttlMS)
+    }
+
+    func agentPendingApprovalGrantJSON() -> String? {
+        guard let cstr = openuu_agent_pending_approval_grant_json(runtime) else {
+            return nil
+        }
+        defer { openuu_free_string(cstr) }
+        return String(cString: cstr)
+    }
+
+    @discardableResult
+    func approveAgentApprovalGrant() -> Int32 {
+        openuu_agent_approve_approval_grant(runtime)
+    }
+
+    @discardableResult
+    func rejectAgentApprovalGrant(reasonCode: String = "user_denied") -> Int32 {
+        reasonCode.withCString { ptr in
+            openuu_agent_reject_approval_grant(runtime, ptr)
+        }
+    }
+
+    @discardableResult
+    func sendAgentApprovalRequestJSON(_ requestJSON: String) -> Int32 {
+        requestJSON.withCString { ptr in
+            openuu_agent_send_approval_request_json(runtime, ptr)
+        }
+    }
+
+    @discardableResult
+    func withdrawAgentApproval(approvalID: String, reasonCode: String = "expired") -> Int32 {
+        approvalID.withCString { idPtr in
+            reasonCode.withCString { reasonPtr in
+                openuu_agent_withdraw_approval_json(runtime, idPtr, reasonPtr)
+            }
+        }
+    }
+
+    @discardableResult
+    func sendAgentApprovalDecisionJSON(_ decisionJSON: String) -> Int32 {
+        decisionJSON.withCString { ptr in
+            openuu_agent_send_approval_decision_json(runtime, ptr)
+        }
+    }
+
+    @discardableResult
+    func resolveAgentApprovalDecisionJSON(_ decodedDecisionJSON: String) -> String? {
+        guard let cstr = decodedDecisionJSON.withCString({
+            openuu_agent_resolve_approval_decision_json(runtime, $0)
+        }) else {
+            return nil
+        }
+        defer { openuu_free_string(cstr) }
+        return String(cString: cstr)
+    }
+
+    func decodeAgentApprovalFrameJSON(frameTag: UInt32, frameBytes: Data) -> String? {
+        let cstr = frameBytes.withUnsafeBytes { rawBuf -> UnsafeMutablePointer<CChar>? in
+            openuu_agent_decode_approval_frame_json(
+                frameTag,
+                rawBuf.bindMemory(to: UInt8.self).baseAddress,
+                frameBytes.count
+            )
+        }
+        guard let cstr else {
+            return nil
+        }
+        defer { openuu_free_string(cstr) }
+        return String(cString: cstr)
+    }
+
     func disconnectAgent() {
         openuu_agent_disconnect(runtime)
     }

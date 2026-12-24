@@ -240,7 +240,9 @@ int32_t openuu_agent_accept_hello(
 /// Queue a SubscriptionRequest on an authenticated Observer Agent session.
 /// Rust derives `expected_revision` from persisted grants for the current
 /// Host/Observer pair, fills scopes (`status.read` plus the source scopes from
-/// `supported_sources_mask`), generates the nonce, and enforces a 1..=24h TTL.
+/// `supported_sources_mask`, plus `metadata.read` when both sides negotiated
+/// the R8 safe-metadata feature), generates the nonce, and enforces a 1..=24h
+/// TTL.
 /// Returns 0 on success, -1 for a null runtime, -3 when no Observer Agent
 /// session is attached, -4 for an invalid TTL, -5 when the bounded Agent
 /// outbox is full, -6 when the session is not an open authenticated Observer
@@ -300,6 +302,54 @@ int32_t openuu_agent_approve_coding_grant(OpenUURuntime *rt);
 /// invalid reason code, or -6 when this runtime is not the Host.
 int32_t openuu_agent_reject_grant(OpenUURuntime *rt, const char *reason_code);
 
+/// Returns a redacted JSON description of the Host's pending native-action
+/// approval subscription request:
+/// `{ "pending": bool, "subject_device_id": string, "scopes": [string],
+/// "expected_revision": number, "expires_at_ms": number|null,
+/// "direction": string, "purpose": string, "host_generation": number }`.
+/// The request nonce is never included. Caller must free the result with
+/// `openuu_free_string`. Returns NULL for a null runtime.
+char *openuu_agent_pending_approval_grant_json(OpenUURuntime *rt);
+
+/// Queue a reverse `observer_to_host` `native_action` SubscriptionRequest on
+/// an authenticated Observer Agent session. The request asks for exactly
+/// `approval.decide` and `approval.read`, derives `expected_revision` from
+/// persisted native-action grants for the current Host/Observer pair,
+/// generates the nonce, and enforces a 1..=5min TTL. The native-action grant
+/// is separate from the status-projection grant.
+/// Returns 0 on success, -1 for a null runtime, -3 when no Observer Agent
+/// session is attached, -4 for an invalid TTL or queue validation failure,
+/// -5 when the bounded Agent outbox is full, -6 when the session is not an
+/// open authenticated Observer session, the approval bridge feature was not
+/// negotiated, the status projection grant is not active, or the existing
+/// native-action grant is revoked/stale, or -7 for grant store errors.
+int32_t openuu_agent_request_approval_grant(
+    OpenUURuntime *rt,
+    uint64_t ttl_ms
+);
+
+/// Approve the pending `observer_to_host` `native_action` SubscriptionRequest
+/// on this Host runtime. The grant is validated, persisted, installed in the
+/// Host logical session, and sent as an accepted SubscriptionGrant.
+/// Returns 0 on success, -1 for a null runtime, -3 when no pending approval
+/// request or session is available, -4 when the grant cannot be installed or
+/// queued, -5 when the bounded Agent outbox is full, -6 for a wrong role,
+/// missing approval bridge feature, or malformed/mismatched request, or -7 for
+/// grant store errors.
+int32_t openuu_agent_approve_approval_grant(OpenUURuntime *rt);
+
+/// Reject the pending `observer_to_host` `native_action` SubscriptionRequest
+/// with a bounded reason code (NULL or empty defaults to `user_denied`).
+/// Returns 0 on success, -1 for a null runtime, -2 for invalid UTF-8, -3 when
+/// no pending approval request is attached, -4 for an invalid reason code or
+/// queue validation failure, -5 when the outbox is full, or -6 when this
+/// runtime is not the Host or the pending request is not a native-action
+/// request.
+int32_t openuu_agent_reject_approval_grant(
+    OpenUURuntime *rt,
+    const char *reason_code
+);
+
 /// Revoke a persisted Agent subscription by exact `grant_id` and
 /// `expected_revision`. Persistence completes before the active Agent-only
 /// session is closed, queued Agent frames are discarded, and an optional
@@ -322,8 +372,122 @@ int32_t openuu_agent_revoke_grant(
 /// Agent grants. Caller must free with `openuu_free_string`.
 char *openuu_agent_grants_json(OpenUURuntime *rt);
 
+/// Send an approval request (frame tag 21) from the Host to the current
+/// authenticated Observer from a strict JSON object with exactly:
+///   `approval_id`, `task_id`, `turn_id`, `item_id` (protocol tokens),
+///   `kind` (`command`, `file_change`, `permissions`, `other`),
+///   `title` (1..=80 UTF-8 bytes without control characters),
+///   `detail` (0..=2048 UTF-8 bytes; only `\n`/`\t` controls allowed), and
+///   `ttl_ms` (1..=300000).
+/// Rust supplies `revision=1`, `created_at_ms=now`, and `expires_at_ms`, then
+/// records the pending request and queues it in session order. Requires an
+/// open Host session, negotiated approval bridge feature, and an active
+/// native-action grant containing `approval.read`. Approval payloads carry
+/// only the explicit approval fields above, never conversation bodies, paths,
+/// prompts, or tool output.
+/// Returns 0 on success, -1 for a null runtime or JSON pointer, -2 for invalid
+/// UTF-8, -3 when no Agent session is attached, -4 for malformed/oversized/
+/// unsafe JSON or TTL/field validation failure, -5 when the bounded outbox is
+/// full, -6 for role/feature/grant failures or a duplicate pending id, or -7
+/// when the approval store is unavailable.
+int32_t openuu_agent_send_approval_request_json(
+    OpenUURuntime *rt,
+    const char *request_json
+);
+
+/// Withdraw a pending Host approval request by exact `approval_id`.
+/// `reason_code` is validated as a bounded reason code; NULL or empty defaults
+/// to `user_withdrawn`. Requires an open Host session, negotiated approval
+/// bridge feature, and an active native-action grant containing
+/// `approval.read`. The request is marked withdrawn before the
+/// ApprovalWithdraw frame (tag 24) is queued. A reserve or queue failure
+/// restores the pending state and never auto-replays, while a successful
+/// withdrawal is single-use and rejects later attempts.
+/// Returns 0 on success, -1 for a null runtime or approval id, -2 for invalid
+/// UTF-8, -3 when no matching approval exists, -4 for an invalid id, reason
+/// code, or frame, -5 when the outbox is full, -6 for role/feature/grant,
+/// expired, or already-resolved requests, or -7 when the approval store is
+/// unavailable.
+int32_t openuu_agent_withdraw_approval_json(
+    OpenUURuntime *rt,
+    const char *approval_id,
+    const char *reason_code
+);
+
+/// Send an approval decision (frame tag 22) from the current authenticated
+/// Observer for a received approval request. `decision_json` is a strict JSON
+/// object with exactly `approval_id`, `expected_revision` (must be 1),
+/// `choice` (`approve` or `deny`), and `idempotency_key` (16..=80 protocol
+/// token characters). Rust supplies `decided_at_ms=now`, atomically checks the
+/// received request state (pending, unexpired, matching revision, no previous
+/// or conflicting decision), and queues the decision only once. Duplicate or
+/// conflicting calls fail without retransmission. Queueing failure restores
+/// the request to pending so an explicit retry remains possible. Requires an
+/// open authenticated Observer session, negotiated approval bridge feature,
+/// and an active native-action grant containing `approval.decide`.
+/// Returns 0 on success, -1 for a null runtime or JSON pointer, -2 for invalid
+/// UTF-8, -3 when no Agent session is attached, -4 for malformed or invalid
+/// input, -5 when the outbox is full, -6 for role/feature/grant, stale,
+/// expired, duplicate, or conflict failures, or -7 when the approval store is
+/// unavailable.
+int32_t openuu_agent_send_approval_decision_json(
+    OpenUURuntime *rt,
+    const char *decision_json
+);
+
+/// Decode a serialized ApprovalRequest, ApprovalDecision, ApprovalResult, or
+/// ApprovalWithdraw protobuf frame (tags 21..24) into a newly allocated strict
+/// JSON object:
+///   `{ "frame_tag": 21, "approval_request": { "approval_id", "task_id",
+///   "turn_id", "item_id", "kind", "title", "detail", "revision",
+///   "created_at_ms", "expires_at_ms" } }`
+///   `{ "frame_tag": 22, "approval_decision": { "approval_id",
+///   "expected_revision", "choice", "idempotency_key", "decided_at_ms" } }`
+///   `{ "frame_tag": 23, "approval_result": { "approval_id", "revision",
+///   "choice", "status", "resolved_at_ms" } }`
+///   `{ "frame_tag": 24, "approval_withdraw": { "approval_id", "revision",
+///   "reason_code" } }`
+/// Enum values are lowercase: kind `command`, `file_change`, `permissions`,
+/// `other`; choice `approve`, `deny`; status `applied`,
+/// `rejected_unauthorized`, `rejected_expired`, `rejected_stale`,
+/// `rejected_duplicate`, `rejected_conflict`, `rejected_unavailable`,
+/// `withdrawn`, `delivery_failed`.
+/// Returns NULL for a tag other than 21..24, null payload with non-zero
+/// length, payload larger than 64 KiB, protobuf or protocol validation
+/// failure, or an unknown/unspecified enum. Performs no authorization. Caller
+/// must free a non-NULL result with `openuu_free_string`.
+char *openuu_agent_decode_approval_frame_json(
+    uint32_t frame_tag,
+    const uint8_t *frame_bytes,
+    size_t frame_bytes_len
+);
+
+/// Resolve a decoded Observer ApprovalDecision on the Host and map it to a
+/// definitive approval outcome. `decoded_decision_json` may be either the
+/// decoded wrapper returned by `openuu_agent_decode_approval_frame_json` for
+/// frame tag 22 or the bare `approval_decision` object, containing exactly
+/// `approval_id`, `expected_revision`, `choice`, `idempotency_key`, and
+/// `decided_at_ms`. The decision is checked against the pending Host approval
+/// (peer identity, host generation, revision, expiry, single-use, and
+/// conflict state) and the active native-action grant containing
+/// `approval.read`. Only after the applied ApprovalResult frame (tag 23) is
+/// successfully queued does the Host commit the request as `applied` and
+/// return `{ "approval_id", "choice", "status": "applied", "resolved_at_ms" }`.
+/// Queue failure returns `delivery_failed` and leaves the request pending for
+/// an explicit retry. Rejections return the same four-field JSON with
+/// `rejected_unauthorized`, `rejected_expired`, `rejected_stale`,
+/// `rejected_duplicate`, or `rejected_conflict` without replaying or
+/// overwriting an existing result. Returns NULL for invalid JSON/input, a
+/// non-22 wrapper tag, missing Host session/role/feature, or unknown
+/// `approval_id`. Caller must free a non-NULL result with
+/// `openuu_free_string`.
+char *openuu_agent_resolve_approval_decision_json(
+    OpenUURuntime *rt,
+    const char *decoded_decision_json
+);
+
 /// Send an Agent Monitor inner frame (serialized protobuf for the oneof member
-/// selected by `frame_tag`, tags 10..20). Frames are queued in invocation order
+/// selected by `frame_tag`, tags 10..24). Frames are queued in invocation order
 /// on a single per-session writer. Returns 0 when accepted by that ordered queue,
 /// or negative when no negotiated Agent logical session is attached, the session
 /// is closed, validation fails, or the bounded in-memory queue (1024 pending
@@ -332,7 +496,8 @@ char *openuu_agent_grants_json(OpenUURuntime *rt);
 /// this entry point: a repeated HelloAck returns 0 only for an identical
 /// accepted/reason/sources payload, -4 for any conflicting payload, and
 /// accepted HelloAck retries revocation replay on retry; accepted
-/// SubscriptionGrant and SubscriptionRevoke are rejected.
+/// SubscriptionGrant, SubscriptionRevoke, and ApprovalRequest/Decision/Result/
+/// Withdraw (tags 21..24) are rejected; use the dedicated approval functions.
 /// The queue is not persisted and is discarded when the Agent session is closed.
 int32_t openuu_agent_send_frame(
     OpenUURuntime *rt,
@@ -350,7 +515,10 @@ int32_t openuu_agent_send_frame(
 ///   `records` (array of `{ task_id, canonical_session_id, turn_id, source,
 ///   host_alias, project_alias, session_alias, phase, wait_reason,
 ///   confidence, coverage, observed_at_ms, updated_at_ms,
-///   last_progress_at_ms, actionable, stale }`).
+///   last_progress_at_ms, actionable, stale, project_label?, task_label? }`).
+/// `project_label` and `task_label` are optional safe display labels. When
+/// either is non-empty, the frame requires the negotiated R8 safe-metadata
+/// feature and an active status-projection grant containing `metadata.read`.
 /// Allowed source values: `codex`, `orca`, `claude`, `antigravity`. Allowed
 /// status values: `ok`, `degraded`, `offline`, `unsupported`, `unknown`.
 /// Allowed confidence values: `confirmed`, `reported`, `inferred`, `unknown`.
@@ -402,7 +570,10 @@ void openuu_agent_disconnect(OpenUURuntime *rt);
 
 /// Returns JSON describing only the Agent Monitor session, negotiated path,
 /// and grant authorization state (`authorized`, `grant_state`, `grant_id`,
-/// `grant_revision`, `grant_expires_at_ms`, handshake flags, and outbox depth).
+/// `grant_revision`, `grant_expires_at_ms`, handshake flags, outbox depth, and
+/// reverse approval grant state `pending_approval_grant`,
+/// `approval_authorized`, `approval_grant_state`, `approval_grant_id`,
+/// `approval_grant_revision`, `approval_grant_expires_at_ms`).
 /// Caller must free with `openuu_free_string`.
 char *openuu_agent_status_json(OpenUURuntime *rt);
 

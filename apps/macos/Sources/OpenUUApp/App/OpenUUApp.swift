@@ -52,6 +52,8 @@ final class AppState: ObservableObject {
     lazy var mobileViewportCoordinator = MobileViewportCoordinator(virtualDisplayManager: virtualDisplayManager)
     let appLibraryCatalog = HostAppLibraryCatalog()
     private var requestedRunningAppsSession: UInt64?
+    private var nextAppListPushToken: UInt64 = 0
+    private var latestAppListPushTokenBySession: [UInt64: UInt64] = [:]
     let clipboardSync = ClipboardSyncManager()
     let notificationMonitor = NotificationBadgeMonitor()
     let clientNotificationManager = ClientNotificationManager.shared
@@ -551,6 +553,28 @@ final class AppState: ObservableObject {
                 self.updateHostPowerAssertions()
                 if self.isHostRunning && self.hasActiveHostClient {
                     await self.captureManager.handleDisplayDidWake()
+                }
+            }
+        }
+
+        for notification in [
+            NSWorkspace.didLaunchApplicationNotification,
+            NSWorkspace.didTerminateApplicationNotification,
+        ] {
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: notification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.isHostRunning,
+                          self.hasActiveHostClient else {
+                        return
+                    }
+                    await self.pushHostAppListToClient(
+                        session: self.hostCaptureGeneration.current
+                    )
                 }
             }
         }
@@ -1327,6 +1351,13 @@ final class AppState: ObservableObject {
         sess.showDebugHUD = showDebugHUD
         sess.qualityMode = defaultQualityMode
         sess.bridge.invertRemoteScroll = invertRemoteScroll
+        sess.onAppsUpdated = { remoteDeviceID, apps in
+            AgentMonitorEntryController.shared.remoteSessionDidUpdateApps(
+                sessionID: device.id,
+                remoteDeviceID: remoteDeviceID,
+                apps: apps
+            )
+        }
         sess.onStateMutated = { [weak self, weak sess] in
             guard let self else { return }
             self.reconcileClipboardSyncState()
@@ -1366,6 +1397,10 @@ final class AppState: ObservableObject {
             if let ip = connectedSess.connectedTailIP {
                 self.tailscale.remember(ip: ip, device: remoteDevID)
             }
+            AgentMonitorEntryController.shared.remoteSessionDidConnect(
+                sessionID: connectedSess.id,
+                remoteDeviceID: remoteDevID
+            )
             self.selectedSessionID = connectedSess.id
             self.refreshIdentitySnapshot()
             self.objectWillChange.send()
@@ -2506,6 +2541,9 @@ final class AppState: ObservableObject {
         let greeting = compact && unsolicited
         guard hostCaptureGeneration.current == session,
               !greeting || requestedRunningAppsSession != session else { return }
+        nextAppListPushToken &+= 1
+        let pushToken = nextAppListPushToken
+        latestAppListPushTokenBySession[session] = pushToken
         let apps = await appLibraryCatalog.buildAppList(
             includeInstalled: includeInstalled,
             compactIcons: compact,
@@ -2513,6 +2551,7 @@ final class AppState: ObservableObject {
             virtualDisplayID: virtualDisplayManager.displayID
         )
         guard hostCaptureGeneration.current == session,
+              latestAppListPushTokenBySession[session] == pushToken,
               !greeting || requestedRunningAppsSession != session else { return }
         notificationMonitor.updateWatchedApps(
             apps.filter { !$0.is_installed_only && $0.bundle_id != MultiWindowCaptureManager.fullDesktopBundleID }

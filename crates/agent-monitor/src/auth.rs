@@ -11,12 +11,18 @@ pub const FEATURE_READ_ONLY_PROJECTION: u32 = 1 << 0;
 pub const FEATURE_SNAPSHOT: u32 = 1 << 1;
 pub const FEATURE_DELTA_ACK: u32 = 1 << 2;
 pub const FEATURE_REVOKE: u32 = 1 << 3;
+pub const FEATURE_SAFE_METADATA: u32 = 1 << 6;
+pub const FEATURE_APPROVAL_BRIDGE: u32 = 1 << 7;
 pub const M1_READ_ONLY_FEATURES: u32 = FEATURE_READ_ONLY_PROJECTION
     | FEATURE_SNAPSHOT
     | FEATURE_DELTA_ACK
     | FEATURE_REVOKE;
 pub const STATUS_READ_SCOPE: &str = "status.read";
+pub const METADATA_READ_SCOPE: &str = "metadata.read";
+pub const APPROVAL_READ_SCOPE: &str = "approval.read";
+pub const APPROVAL_DECIDE_SCOPE: &str = "approval.decide";
 pub const MAX_GRANT_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
+pub const MAX_APPROVAL_TTL_MS: u64 = 5 * 60 * 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,6 +57,16 @@ impl NegotiatedCapabilities {
             && (self.features & FEATURE_READ_ONLY_PROJECTION) != 0
             && (self.features & FEATURE_SNAPSHOT) != 0
             && (self.features & FEATURE_DELTA_ACK) != 0
+    }
+
+    pub fn supports_approval_bridge(self) -> bool {
+        self.supports_read_only_projection()
+            && (self.features & FEATURE_APPROVAL_BRIDGE) != 0
+    }
+
+    pub fn supports_safe_metadata(self) -> bool {
+        self.supports_read_only_projection()
+            && (self.features & FEATURE_SAFE_METADATA) != 0
     }
 }
 
@@ -188,15 +204,21 @@ impl GrantEngine {
         request: &GrantRequest,
         issued_at_ms: u64,
     ) -> Result<GrantRecord, AuthError> {
-        self.validate_context(context)?;
+        self.validate_context_for_purpose(context, request.purpose)?;
         if request.device_id != context.peer_device_id {
             return Err(AuthError::Unauthorized);
         }
-        if request.direction != Direction::HostToObserver {
-            return Err(AuthError::UnauthorizedDirection);
-        }
-        if request.purpose != Purpose::StatusProjection {
-            return Err(AuthError::UnauthorizedPurpose);
+        match request.purpose {
+            Purpose::StatusProjection => {
+                if request.direction != Direction::HostToObserver {
+                    return Err(AuthError::UnauthorizedDirection);
+                }
+            }
+            Purpose::NativeAction => {
+                if request.direction != Direction::ObserverToHost {
+                    return Err(AuthError::UnauthorizedDirection);
+                }
+            }
         }
         if request.nonce.is_empty() || request.nonce.len() > 64 {
             return Err(AuthError::InvalidIdentity);
@@ -206,7 +228,15 @@ impl GrantEngine {
         {
             return Err(AuthError::InvalidLifetime);
         }
-        let scopes = normalize_scopes(&request.scopes)?;
+        let scopes = normalize_scopes(&request.scopes, request.purpose)?;
+        if request.purpose == Purpose::StatusProjection
+            && scopes.iter().any(|scope| scope == METADATA_READ_SCOPE)
+            && !context
+                .negotiated
+                .is_some_and(NegotiatedCapabilities::supports_safe_metadata)
+        {
+            return Err(AuthError::UnauthorizedPurpose);
+        }
         let grant_id = grant_id_for(
             &context.local_device_id,
             &context.peer_device_id,
@@ -335,7 +365,7 @@ impl GrantEngine {
         if record.expires_at_ms.saturating_sub(record.issued_at_ms) > MAX_GRANT_TTL_MS {
             return Err(AuthError::InvalidLifetime);
         }
-        validate_authorization_context(context)?;
+        validate_authorization_context_for_purpose(context, record.purpose)?;
         if record.subject_device_id != context.local_device_id
             || record.issuer_device_id != context.peer_device_id
         {
@@ -394,7 +424,11 @@ impl GrantEngine {
         scope_allows(record, source.scope())
     }
 
-    fn validate_context(&self, context: &AuthContext) -> Result<(), AuthError> {
+    fn validate_context_for_purpose(
+        &self,
+        context: &AuthContext,
+        purpose: Purpose,
+    ) -> Result<(), AuthError> {
         validate_identity(&context.local_device_id)?;
         validate_identity(&context.peer_device_id)?;
         if !context.peer_paired {
@@ -409,6 +443,9 @@ impl GrantEngine {
         }
         if !negotiated.supports_read_only_projection() {
             return Err(AuthError::OldPeer);
+        }
+        if purpose == Purpose::NativeAction && !negotiated.supports_approval_bridge() {
+            return Err(AuthError::UnauthorizedPurpose);
         }
         Ok(())
     }
@@ -433,6 +470,13 @@ enum AuthorizationPerspective {
 }
 
 fn validate_authorization_context(context: &AuthContext) -> Result<(), AuthError> {
+    validate_authorization_context_for_purpose(context, Purpose::StatusProjection)
+}
+
+fn validate_authorization_context_for_purpose(
+    context: &AuthContext,
+    purpose: Purpose,
+) -> Result<(), AuthError> {
     if !context.peer_paired {
         return Err(AuthError::Unpaired);
     }
@@ -443,6 +487,9 @@ fn validate_authorization_context(context: &AuthContext) -> Result<(), AuthError
     if !negotiated.supports_read_only_projection() {
         return Err(AuthError::OldPeer);
     }
+    if purpose == Purpose::NativeAction && !negotiated.supports_approval_bridge() {
+        return Err(AuthError::UnauthorizedPurpose);
+    }
     Ok(())
 }
 
@@ -451,11 +498,25 @@ fn validate_record_access(
     context: &AuthContext,
     now_ms: u64,
 ) -> Result<(), AuthError> {
-    if record.direction != Direction::HostToObserver {
-        return Err(AuthError::UnauthorizedDirection);
-    }
-    if record.purpose != Purpose::StatusProjection {
-        return Err(AuthError::UnauthorizedPurpose);
+    validate_authorization_context_for_purpose(context, record.purpose)?;
+    match record.purpose {
+        Purpose::StatusProjection => {
+            if record.direction != Direction::HostToObserver {
+                return Err(AuthError::UnauthorizedDirection);
+            }
+            if record.scopes.iter().any(|scope| scope == METADATA_READ_SCOPE)
+                && !context
+                    .negotiated
+                    .is_some_and(NegotiatedCapabilities::supports_safe_metadata)
+            {
+                return Err(AuthError::UnauthorizedPurpose);
+            }
+        }
+        Purpose::NativeAction => {
+            if record.direction != Direction::ObserverToHost {
+                return Err(AuthError::UnauthorizedDirection);
+            }
+        }
     }
     if record.status == GrantStatus::Revoked {
         return Err(AuthError::Revoked);
@@ -469,14 +530,22 @@ fn validate_record_access(
     Ok(())
 }
 
-fn normalize_scopes(scopes: &[String]) -> Result<Vec<String>, AuthError> {
+fn normalize_scopes(scopes: &[String], purpose: Purpose) -> Result<Vec<String>, AuthError> {
     if scopes.is_empty() || scopes.len() > MAX_SCOPES {
         return Err(AuthError::InvalidScope);
     }
     let mut normalized = Vec::new();
     for scope in scopes {
-        let valid = scope == STATUS_READ_SCOPE
-            || SourceKind::parse(scope).is_some_and(|source| scope == source.scope());
+        let valid = match purpose {
+            Purpose::StatusProjection => {
+                scope == STATUS_READ_SCOPE
+                    || scope == METADATA_READ_SCOPE
+                    || SourceKind::parse(scope).is_some_and(|source| scope == source.scope())
+            }
+            Purpose::NativeAction => {
+                scope == APPROVAL_READ_SCOPE || scope == APPROVAL_DECIDE_SCOPE
+            }
+        };
         if !valid {
             return Err(AuthError::InvalidScope);
         }
@@ -485,12 +554,21 @@ fn normalize_scopes(scopes: &[String]) -> Result<Vec<String>, AuthError> {
         }
     }
     normalized.sort();
+    if purpose == Purpose::NativeAction
+        && normalized
+            != vec![
+                APPROVAL_DECIDE_SCOPE.to_string(),
+                APPROVAL_READ_SCOPE.to_string(),
+            ]
+    {
+        return Err(AuthError::InvalidScope);
+    }
     Ok(normalized)
 }
 
 fn scope_allows(record: &GrantRecord, required: &str) -> bool {
     record.scopes.iter().any(|scope| scope == required)
-        || (required != STATUS_READ_SCOPE
+        || (SourceKind::parse(required).is_some()
             && record
                 .scopes
                 .iter()
@@ -516,7 +594,7 @@ fn validate_record(record: &GrantRecord) -> Result<(), AuthError> {
     if record.issued_at_ms == 0 || record.expires_at_ms <= record.issued_at_ms {
         return Err(AuthError::InvalidLifetime);
     }
-    let scopes = normalize_scopes(&record.scopes)?;
+    let scopes = normalize_scopes(&record.scopes, record.purpose)?;
     if scopes != record.scopes {
         return Err(AuthError::InvalidScope);
     }
@@ -565,6 +643,44 @@ mod tests {
         }
     }
 
+    fn r8_negotiated() -> NegotiatedCapabilities {
+        NegotiatedCapabilities {
+            version: AGENT_PROTOCOL_VERSION,
+            features: M1_READ_ONLY_FEATURES
+                | FEATURE_SAFE_METADATA
+                | FEATURE_APPROVAL_BRIDGE,
+        }
+    }
+
+    fn r8_host_context() -> AuthContext {
+        AuthContext {
+            negotiated: Some(r8_negotiated()),
+            ..context()
+        }
+    }
+
+    fn r8_subject_context() -> AuthContext {
+        AuthContext {
+            negotiated: Some(r8_negotiated()),
+            ..subject_context()
+        }
+    }
+
+    fn native_action_request(expected_revision: u32) -> GrantRequest {
+        GrantRequest {
+            device_id: "observer-1".into(),
+            direction: Direction::ObserverToHost,
+            purpose: Purpose::NativeAction,
+            expected_revision,
+            expires_at_ms: 50_000,
+            scopes: vec![
+                APPROVAL_READ_SCOPE.into(),
+                APPROVAL_DECIDE_SCOPE.into(),
+            ],
+            nonce: vec![9; 16],
+        }
+    }
+
     #[test]
     fn rejects_unpaired_old_peer_wrong_direction_and_purpose() {
         let mut engine = GrantEngine::new();
@@ -585,6 +701,11 @@ mod tests {
 
         let mut request = grant_request(0);
         request.purpose = Purpose::NativeAction;
+        request.direction = Direction::ObserverToHost;
+        request.scopes = vec![
+            APPROVAL_READ_SCOPE.into(),
+            APPROVAL_DECIDE_SCOPE.into(),
+        ];
         assert_eq!(
             engine.approve(&context(), &request, 1_000),
             Err(AuthError::UnauthorizedPurpose)
@@ -767,6 +888,11 @@ mod tests {
 
         let mut wrong_purpose = granted.clone();
         wrong_purpose.purpose = Purpose::NativeAction;
+        wrong_purpose.direction = Direction::ObserverToHost;
+        wrong_purpose.scopes = vec![
+            APPROVAL_DECIDE_SCOPE.into(),
+            APPROVAL_READ_SCOPE.into(),
+        ];
         assert_eq!(
             GrantEngine::validate_received_grant(&wrong_purpose, &subject, 2_000),
             Err(AuthError::UnauthorizedPurpose)
@@ -806,6 +932,193 @@ mod tests {
         assert_eq!(
             GrantEngine::validate_received_grant(&granted, &old_peer, 2_000),
             Err(AuthError::OldPeer)
+        );
+    }
+
+    #[test]
+    fn native_action_grant_requires_r8_bridge_and_exact_scopes() {
+        let mut engine = GrantEngine::new();
+        assert_eq!(
+            engine.approve(&context(), &native_action_request(0), 1_000),
+            Err(AuthError::UnauthorizedPurpose)
+        );
+
+        let mut wrong_direction = native_action_request(0);
+        wrong_direction.direction = Direction::HostToObserver;
+        assert_eq!(
+            engine.approve(&r8_host_context(), &wrong_direction, 1_000),
+            Err(AuthError::UnauthorizedDirection)
+        );
+
+        let mut missing_decide = native_action_request(0);
+        missing_decide.scopes = vec![APPROVAL_READ_SCOPE.into()];
+        assert_eq!(
+            engine.approve(&r8_host_context(), &missing_decide, 1_000),
+            Err(AuthError::InvalidScope)
+        );
+
+        let mut wrong_scope = native_action_request(0);
+        wrong_scope.scopes = vec![STATUS_READ_SCOPE.into()];
+        assert_eq!(
+            engine.approve(&r8_host_context(), &wrong_scope, 1_000),
+            Err(AuthError::InvalidScope)
+        );
+
+        let granted = engine
+            .approve(&r8_host_context(), &native_action_request(0), 1_000)
+            .unwrap();
+        assert_eq!(granted.purpose, Purpose::NativeAction);
+        assert_eq!(granted.direction, Direction::ObserverToHost);
+        assert_eq!(
+            granted.scopes,
+            vec![
+                APPROVAL_DECIDE_SCOPE.to_string(),
+                APPROVAL_READ_SCOPE.to_string(),
+            ]
+        );
+        assert_eq!(granted.issuer_device_id, "host-1");
+        assert_eq!(granted.subject_device_id, "observer-1");
+
+        let subject = r8_subject_context();
+        GrantEngine::validate_received_grant(&granted, &subject, 2_000).unwrap();
+        assert!(engine
+            .authorize(
+                &granted.grant_id,
+                1,
+                &r8_host_context(),
+                APPROVAL_DECIDE_SCOPE,
+                2_000
+            )
+            .is_ok());
+        assert!(engine
+            .authorize_subject(
+                &granted.grant_id,
+                1,
+                &subject,
+                APPROVAL_READ_SCOPE,
+                2_000
+            )
+            .is_ok());
+        assert_eq!(
+            engine.authorize(
+                &granted.grant_id,
+                1,
+                &r8_host_context(),
+                STATUS_READ_SCOPE,
+                2_000
+            ),
+            Err(AuthError::Unauthorized)
+        );
+
+        let mut old_peer = r8_subject_context();
+        old_peer.negotiated = Some(NegotiatedCapabilities::m1());
+        assert_eq!(
+            GrantEngine::validate_received_grant(&granted, &old_peer, 2_000),
+            Err(AuthError::UnauthorizedPurpose)
+        );
+        assert_eq!(
+            engine.authorize_subject(
+                &granted.grant_id,
+                1,
+                &old_peer,
+                APPROVAL_READ_SCOPE,
+                2_000
+            ),
+            Err(AuthError::UnauthorizedPurpose)
+        );
+    }
+
+    #[test]
+    fn metadata_scope_is_explicit_and_requires_r8_feature() {
+        let mut request = grant_request(0);
+        request.scopes = vec![METADATA_READ_SCOPE.into()];
+        let mut engine = GrantEngine::new();
+        assert_eq!(
+            engine.approve(&context(), &request, 1_000),
+            Err(AuthError::UnauthorizedPurpose)
+        );
+
+        let granted = engine
+            .approve(&r8_host_context(), &request, 1_000)
+            .unwrap();
+        assert_eq!(granted.scopes, vec![METADATA_READ_SCOPE.to_string()]);
+        assert!(engine
+            .authorize(
+                &granted.grant_id,
+                1,
+                &r8_host_context(),
+                METADATA_READ_SCOPE,
+                2_000
+            )
+            .is_ok());
+        assert_eq!(
+            engine.authorize(
+                &granted.grant_id,
+                1,
+                &r8_host_context(),
+                "codex",
+                2_000
+            ),
+            Err(AuthError::Unauthorized)
+        );
+        assert_eq!(
+            engine.authorize(
+                &granted.grant_id,
+                1,
+                &r8_host_context(),
+                STATUS_READ_SCOPE,
+                2_000
+            ),
+            Err(AuthError::Unauthorized)
+        );
+
+        let mut old_peer = r8_host_context();
+        old_peer.negotiated = Some(NegotiatedCapabilities::m1());
+        assert_eq!(
+            engine.authorize(
+                &granted.grant_id,
+                1,
+                &old_peer,
+                METADATA_READ_SCOPE,
+                2_000
+            ),
+            Err(AuthError::UnauthorizedPurpose)
+        );
+
+        let mut status_only = grant_request(0);
+        status_only.scopes = vec![STATUS_READ_SCOPE.into()];
+        let mut status_engine = GrantEngine::new();
+        let status_grant = status_engine
+            .approve(&r8_host_context(), &status_only, 1_000)
+            .unwrap();
+        assert!(status_engine
+            .authorize(
+                &status_grant.grant_id,
+                1,
+                &r8_host_context(),
+                "codex",
+                2_000
+            )
+            .is_ok());
+        assert_eq!(
+            status_engine.authorize(
+                &status_grant.grant_id,
+                1,
+                &r8_host_context(),
+                METADATA_READ_SCOPE,
+                2_000
+            ),
+            Err(AuthError::Unauthorized)
+        );
+        assert_eq!(
+            status_engine.authorize(
+                &status_grant.grant_id,
+                1,
+                &r8_host_context(),
+                APPROVAL_DECIDE_SCOPE,
+                2_000
+            ),
+            Err(AuthError::Unauthorized)
         );
     }
 }

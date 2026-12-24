@@ -170,6 +170,8 @@ struct AgentMonitorEntryTests {
         logicalOpen: Bool = false,
         authorized: Bool = false,
         grantState: String = "none",
+        grantID: String? = nil,
+        grantRevision: Int? = nil,
         pendingSubscription: Bool = false,
         hostAgentEnabled: Bool = true,
         helloReceived: Bool = false,
@@ -198,8 +200,8 @@ struct AgentMonitorEntryTests {
           "logical_open": \(logicalOpen),
           "authorized": \(authorized),
           "grant_state": \(jsonString(grantState)),
-          "grant_id": null,
-          "grant_revision": null,
+          "grant_id": \(jsonString(grantID)),
+          "grant_revision": \(grantRevision.map(String.init) ?? "null"),
           "grant_expires_at_ms": null,
           "grant_revoked_at_ms": null,
           "hello_received": \(helloReceived),
@@ -2882,6 +2884,324 @@ struct AgentMonitorEntryTests {
         )
     }
 
+    static func testSafeMetadataProjectionAndTaskDisplay() {
+        let now = Date(timeIntervalSince1970: 1_700_000_010)
+        let nowMs: UInt64 = 1_700_000_010_000
+        let sourcePayload = AgentMonitorProjectionSourceHealthPayload(
+            source: "codex",
+            status: "ok",
+            hostVersion: "Codex JSONL",
+            coverage: "Codex JSONL lifecycle (read-only)",
+            confidence: "reported",
+            observedAtMs: nowMs
+        )
+
+        func authorization(
+            scopes: [String] = ["status.read", "metadata.read", "codex"],
+            revision: Int = 5,
+            runtimeRole: AgentMonitorRuntimeRole = .observer,
+            revokedAt: Date? = nil,
+            expiresAt: Date? = nil
+        ) -> AgentMonitorAuthorization {
+            AgentMonitorAuthorization(
+                id: "grant-safe-metadata",
+                deviceAlias: "本机观察端",
+                hostAlias: "主机 abcdef12",
+                direction: .hostToObserver,
+                purpose: .statusProjection,
+                revision: revision,
+                issuedAt: now.addingTimeInterval(-60),
+                expiresAt: expiresAt ?? now.addingTimeInterval(3_600),
+                scopes: scopes,
+                isMuted: false,
+                revokedAt: revokedAt,
+                revokedReason: revokedAt == nil ? nil : "user_revoked",
+                runtimeRole: runtimeRole
+            )
+        }
+
+        func taskPayload(
+            projectLabel: String? = "OpenUU",
+            taskLabel: String? = "修复审批面板布局"
+        ) -> AgentMonitorProjectionTaskPayload {
+            AgentMonitorProjectionTaskPayload(
+                taskId: "task:11111111111111111111111111111111",
+                canonicalSessionId: "session:22222222222222222222222222222222",
+                turnId: "turn:33333333333333333333333333333333",
+                source: "codex",
+                hostAlias: "本机 OpenUU Host",
+                projectAlias: "Codex 项目 #44444444",
+                sessionAlias: "会话 #55555555",
+                phase: "running",
+                waitReason: "unspecified",
+                confidence: "reported",
+                coverage: "Codex JSONL lifecycle (read-only)",
+                observedAtMs: 1_700_000_000_100,
+                updatedAtMs: 1_700_000_000_100,
+                lastProgressAtMs: 1_700_000_000_100,
+                actionable: false,
+                stale: false,
+                projectLabel: projectLabel,
+                taskLabel: taskLabel
+            )
+        }
+
+        func snapshotPayload(
+            _ payload: AgentMonitorProjectionTaskPayload
+        ) -> AgentMonitorProjectionSnapshotPayload {
+            AgentMonitorProjectionSnapshotPayload(
+                streamId: "codex-jsonl-metadata",
+                watermark: 1_700_000_000_200,
+                earliestReplayable: 0,
+                generatedAtMs: 1_700_000_000_200,
+                sources: [sourcePayload],
+                records: [payload]
+            )
+        }
+
+        let baseAuthorization = authorization()
+        let allowedContext = AgentMonitorProjectionMappingContext(
+            preferredAuthorizationID: baseAuthorization.id,
+            preferredAuthorizationRevision: baseAuthorization.revision,
+            authorizations: [baseAuthorization],
+            connection: AgentMonitorSnapshot.waitingForRuntime(now: now).connection,
+            now: now,
+            allowsSafeMetadata: true
+        )
+
+        guard let mapped = AgentMonitorProjectionWireMapper.mapSnapshot(
+            snapshotPayload(taskPayload()),
+            context: allowedContext
+        ) else {
+            fatalError("authorized safe metadata snapshot must map")
+        }
+        let mappedTask = mapped.tasks[0]
+        require(mappedTask.projectLabel == "OpenUU")
+        require(mappedTask.taskLabel == "修复审批面板布局")
+        require(mappedTask.displayProjectName == "OpenUU")
+        require(mappedTask.displayTaskName == "修复审批面板布局")
+        require(mappedTask.title == "OpenUU · 修复审批面板布局")
+
+        let model = AgentMonitorPanelModel(snapshot: mapped, now: now)
+        model.setSearchText("审批面板")
+        require(
+            model.visibleTasks(for: .running).count == 1,
+            "search must match the authorized task name"
+        )
+        model.setSearchText("OpenUU")
+        require(
+            model.visibleTasks(for: .running).count == 1,
+            "search must match the authorized project name"
+        )
+        model.setSearchText("会话 #55555555")
+        require(
+            model.visibleTasks(for: .running).count == 1,
+            "search must retain the safe session alias fallback"
+        )
+        model.setSearchText("不存在的提示词正文")
+        require(
+            model.visibleTasks(for: .running).isEmpty,
+            "search must not assemble missing content"
+        )
+
+        let deltaPayload = AgentMonitorProjectionDeltaPayload(
+            streamId: "codex-jsonl-metadata",
+            rangeId: 1,
+            watermark: 1_700_000_000_300,
+            observedAtMs: 1_700_000_000_300,
+            sources: [],
+            upserted: [
+                taskPayload(projectLabel: "OpenUU", taskLabel: "完成远程审批"),
+            ],
+            resolvedTaskIds: [],
+            notifications: []
+        )
+        guard let mappedDelta = AgentMonitorProjectionWireMapper.mapDelta(
+            deltaPayload,
+            context: allowedContext
+        ) else {
+            fatalError("authorized safe metadata delta must map")
+        }
+        require(mappedDelta.upsertedTasks[0].title == "OpenUU · 完成远程审批")
+
+        let legacyContext = AgentMonitorProjectionMappingContext(
+            preferredAuthorizationID: baseAuthorization.id,
+            preferredAuthorizationRevision: baseAuthorization.revision,
+            authorizations: [authorization(scopes: ["status.read", "codex"])],
+            connection: AgentMonitorSnapshot.waitingForRuntime(now: now).connection,
+            now: now,
+            allowsSafeMetadata: false
+        )
+        guard let legacy = AgentMonitorProjectionWireMapper.mapSnapshot(
+            snapshotPayload(taskPayload(projectLabel: nil, taskLabel: nil)),
+            context: legacyContext
+        ) else {
+            fatalError("legacy alias-only snapshot must still map")
+        }
+        require(legacy.tasks[0].title == "Codex 项目 #44444444 · 会话 #55555555")
+        require(
+            AgentMonitorProjectionWireMapper.mapSnapshot(
+                snapshotPayload(taskPayload()),
+                context: legacyContext
+            ) == nil,
+            "labels must be rejected without negotiated feature and scope"
+        )
+        require(
+            AgentMonitorProjectionWireMapper.mapSnapshot(
+                snapshotPayload(taskPayload()),
+                context: AgentMonitorProjectionMappingContext(
+                    preferredAuthorizationID: baseAuthorization.id,
+                    preferredAuthorizationRevision: baseAuthorization.revision,
+                    authorizations: [authorization(scopes: ["status.read", "codex"])],
+                    connection: AgentMonitorSnapshot.waitingForRuntime(now: now).connection,
+                    now: now,
+                    allowsSafeMetadata: true
+                )
+            ) == nil,
+            "labels must be rejected without metadata.read scope"
+        )
+        require(
+            AgentMonitorProjectionWireMapper.mapSnapshot(
+                snapshotPayload(taskPayload()),
+                context: AgentMonitorProjectionMappingContext(
+                    preferredAuthorizationID: baseAuthorization.id,
+                    preferredAuthorizationRevision: baseAuthorization.revision,
+                    authorizations: [baseAuthorization],
+                    connection: AgentMonitorSnapshot.waitingForRuntime(now: now).connection,
+                    now: now,
+                    allowsSafeMetadata: false
+                )
+            ) == nil,
+            "labels must be rejected when safe metadata was not negotiated"
+        )
+
+        let unsafeLabels = [
+            "/Users/example/project",
+            "../secret",
+            "bad\nlabel",
+            "bad\u{202E}label",
+            "bad\"label",
+            String(repeating: "任", count: 41),
+        ]
+        for label in unsafeLabels {
+            require(
+                AgentMonitorProjectionWireMapper.mapSnapshot(
+                    snapshotPayload(taskPayload(projectLabel: label, taskLabel: "合法任务")),
+                    context: allowedContext
+                ) == nil,
+                "unsafe project label must reject the projection"
+            )
+            require(
+                AgentMonitorProjectionWireMapper.mapSnapshot(
+                    snapshotPayload(taskPayload(projectLabel: "合法项目", taskLabel: label)),
+                    context: allowedContext
+                ) == nil,
+                "unsafe task label must reject the projection"
+            )
+        }
+
+        let labelsJSON = """
+        {"task_id":"task:1","canonical_session_id":"session:2","turn_id":"turn:3",
+         "source":"codex","host_alias":"host","project_alias":"project",
+         "session_alias":"session","phase":"running","wait_reason":"unspecified",
+         "confidence":"reported","coverage":"read-only","observed_at_ms":1,
+         "updated_at_ms":1,"last_progress_at_ms":1,"actionable":false,"stale":false,
+         "project_label":"OpenUU","task_label":"审批面板"}
+        """
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard let decodedPayload = try? decoder.decode(
+            AgentMonitorProjectionTaskPayload.self,
+            from: Data(labelsJSON.utf8)
+        ) else {
+            fatalError("wire payload labels must decode")
+        }
+        require(decodedPayload.projectLabel == "OpenUU")
+        require(decodedPayload.taskLabel == "审批面板")
+
+        let statusWithMetadataJSON = statusJSON(
+            connected: true,
+            logicalOpen: true,
+            authorized: true,
+            grantState: "active",
+            grantID: baseAuthorization.id,
+            grantRevision: baseAuthorization.revision,
+            hostAgentEnabled: true,
+            negotiatedVersion: 1,
+            negotiatedFeatures: 79
+        )
+        guard let statusWithMetadata = AgentMonitorRuntimePayloadCodec.decodeStatus(
+            statusWithMetadataJSON
+        ), let statusWithoutMetadata = AgentMonitorRuntimePayloadCodec.decodeStatus(
+            statusJSON(
+                connected: true,
+                logicalOpen: true,
+                authorized: true,
+                grantState: "active",
+                grantID: baseAuthorization.id,
+                grantRevision: baseAuthorization.revision,
+                hostAgentEnabled: true,
+                negotiatedVersion: 1,
+                negotiatedFeatures: 15
+            )
+        ) else {
+            fatalError("runtime status fixtures must decode")
+        }
+        require(
+            AgentMonitorSafeMetadataPolicy.allowsLabels(
+                status: statusWithMetadata,
+                authorizations: [baseAuthorization],
+                role: .observer,
+                now: now
+            )
+        )
+        require(
+            !AgentMonitorSafeMetadataPolicy.allowsLabels(
+                status: statusWithoutMetadata,
+                authorizations: [baseAuthorization],
+                role: .observer,
+                now: now
+            ),
+            "pre-r8 negotiated features must not allow labels"
+        )
+        require(
+            !AgentMonitorSafeMetadataPolicy.allowsLabels(
+                status: statusWithMetadata,
+                authorizations: [authorization(scopes: ["status.read", "codex"])],
+                role: .observer,
+                now: now
+            ),
+            "missing metadata.read scope must not allow labels"
+        )
+        require(
+            !AgentMonitorSafeMetadataPolicy.allowsLabels(
+                status: statusWithMetadata,
+                authorizations: [authorization(revokedAt: now.addingTimeInterval(-1))],
+                role: .observer,
+                now: now
+            ),
+            "revoked grant must not allow labels"
+        )
+        require(
+            !AgentMonitorSafeMetadataPolicy.allowsLabels(
+                status: statusWithMetadata,
+                authorizations: [authorization(revision: 6)],
+                role: .observer,
+                now: now
+            ),
+            "revision mismatch must not allow labels"
+        )
+        require(
+            !AgentMonitorSafeMetadataPolicy.allowsLabels(
+                status: statusWithMetadata,
+                authorizations: [baseAuthorization],
+                role: .host,
+                now: now
+            ),
+            "wrong runtime role must not allow labels"
+        )
+    }
+
     static func testCodingModePolicyTransitions() {
         require(AgentMonitorCodingModePolicy.phaseAfterSubscriptionSent() == .awaitingApproval)
         require(AgentMonitorCodingModePolicy.phaseAfterHostGrant(authorized: true) == .active)
@@ -2953,6 +3273,337 @@ struct AgentMonitorEntryTests {
                 current: .awaitingApproval,
                 observerStatus: disconnectedStatus
             ) == .awaitingApproval
+        )
+    }
+
+    static func testTaskHierarchyHighlightsAndNavigation() {
+        let base = AgentMonitorSampleData.snapshot(at: now)
+        let model = AgentMonitorPanelModel(snapshot: base, now: now)
+        let studyKey = "示例主机 · 书房 Mac"
+        let livingKey = "示例主机 · 客厅 Mac"
+        model.updateRunningApps(
+            hostKey: studyKey,
+            apps: [
+                AgentMonitorRunningApp(bundleID: "com.openai.codex", name: "Codex"),
+                AgentMonitorRunningApp(bundleID: "com.anthropic.claudefordesktop", name: "Claude"),
+                AgentMonitorRunningApp(bundleID: "com.stablyai.orca", name: "Orca"),
+            ]
+        )
+        model.updateRunningApps(
+            hostKey: livingKey,
+            apps: [
+                AgentMonitorRunningApp(bundleID: "com.stablyai.orca", name: "Orca"),
+                AgentMonitorRunningApp(bundleID: "com.anthropic.claudefordesktop", name: "Claude"),
+                AgentMonitorRunningApp(bundleID: "com.google.antigravity", name: "Antigravity"),
+            ]
+        )
+
+        require(model.selectedHostKey == nil, "tasks tab must start at controlled-host list")
+        require(model.selectedAgentSource == nil)
+
+        let hosts = model.controlledHostSummaries
+        require(Set(hosts.map(\.hostKey)) == [studyKey, livingKey])
+
+        let study = hosts.first(where: { $0.hostKey == studyKey })
+        require(study?.agents.map(\.source).sorted(by: { $0.rawValue < $1.rawValue })
+            == [.codex, .claudeCode, .orca].sorted(by: { $0.rawValue < $1.rawValue }),
+            "host must list only agents that have active task projection")
+        require(study?.highlights == AgentMonitorHighlightCounts(pending: 2, running: 1, ended: 1))
+        require(study?.latestUpdatedAt != nil)
+
+        let living = hosts.first(where: { $0.hostKey == livingKey })
+        require(living?.agents.map(\.source).sorted(by: { $0.rawValue < $1.rawValue })
+            == [.orca, .claudeCode, .antigravity].sorted(by: { $0.rawValue < $1.rawValue }))
+        require(!(living?.agents.contains(where: { $0.source == .codex }) ?? true))
+        require(living?.highlights == AgentMonitorHighlightCounts(pending: 0, running: 1, ended: 0))
+
+        // Drill-down: hosts → started agents → tasks.
+        model.openHost(studyKey)
+        require(model.selectedHostKey == studyKey && model.selectedAgentSource == nil)
+        model.openAgent(hostKey: studyKey, source: .orca)
+        require(model.selectedAgentSource == .orca)
+        require(model.selectedGroup == .ended, "agent with only ended tasks opens on ended group")
+        require(model.selectedTaskID == nil, "entering an agent list must not mark tasks viewed")
+        let endedTask = model.snapshot.tasks.first(where: { $0.id == "task-sample-completed" })
+        require(endedTask != nil)
+        require(model.hasUnseenEndedHighlight(endedTask!), "newly finished task must show red highlight")
+        require(model.highlights(for: endedTask!) == [.ended])
+        model.selectTask("task-sample-completed")
+        require(!model.hasUnseenEndedHighlight(model.snapshot.tasks.first(where: { $0.id == "task-sample-completed" })!))
+        require(
+            model.agentSummary(hostKey: studyKey, source: .orca)?.highlights.ended == 0,
+            "opened app remains listed after its ended task is viewed"
+        )
+        require(model.controlledHostSummaries.first(where: { $0.hostKey == studyKey })?.highlights.ended == 0)
+
+        // A fresh completion timestamp re-arms the red highlight.
+        let previous = model.snapshot.tasks.first(where: { $0.id == "task-sample-completed" })!
+        let freshCompletion = AgentMonitorTask(
+            id: previous.id,
+            source: previous.source,
+            hostAlias: previous.hostAlias,
+            projectAlias: previous.projectAlias,
+            sessionAlias: previous.sessionAlias,
+            phase: .completed,
+            waitReason: previous.waitReason,
+            confidence: previous.confidence,
+            coverage: previous.coverage,
+            observedAt: previous.observedAt,
+            updatedAt: now.addingTimeInterval(1),
+            lastProgressAt: previous.lastProgressAt,
+            actionable: false,
+            stale: false,
+            resolution: .active,
+            authorizationID: previous.authorizationID,
+            authorizationRevision: previous.authorizationRevision,
+            turns: previous.turns,
+            timeline: previous.timeline,
+            projectLabel: previous.projectLabel,
+            taskLabel: previous.taskLabel
+        )
+        let completionDelta = AgentMonitorDelta(
+            streamID: base.streamID,
+            rangeID: 1,
+            watermark: base.watermark + 1,
+            observedAt: now.addingTimeInterval(1),
+            sources: [],
+            upsertedTasks: [freshCompletion],
+            resolvedTaskIDs: [],
+            revokedAuthorizationIDs: [],
+            connection: nil
+        )
+        require(model.apply(delta: completionDelta, now: now.addingTimeInterval(1)))
+        require(model.hasUnseenEndedHighlight(freshCompletion), "new completion must re-arm red dot")
+        require(
+            model.agentSummary(hostKey: studyKey, source: .orca)?.highlights.ended == 1,
+            "a fresh unviewed completion must surface its agent reminder"
+        )
+        require(model.controlledHostSummaries.first(where: { $0.hostKey == studyKey })?.highlights.ended == 1)
+
+        // OpenUU's running-app list is authoritative: an app with tasks but not
+        // running is hidden, while a running app with zero tasks stays visible.
+        let appListModel = AgentMonitorPanelModel(snapshot: base, now: now)
+        appListModel.updateRunningApps(
+            hostKey: studyKey,
+            apps: [
+                AgentMonitorRunningApp(bundleID: "com.openai.codex", name: "Codex"),
+                AgentMonitorRunningApp(bundleID: "com.google.antigravity", name: "Antigravity"),
+                AgentMonitorRunningApp(
+                    bundleID: "com.stablyai.orca",
+                    name: "Orca",
+                    isInstalledOnly: true
+                ),
+            ]
+        )
+        let appListHost = appListModel.controlledHostSummaries.first {
+            $0.hostKey == studyKey
+        }
+        require(
+            appListHost?.agents.map(\.source).sorted(by: { $0.rawValue < $1.rawValue })
+                == [.codex, .antigravity].sorted(by: { $0.rawValue < $1.rawValue })
+        )
+        require(
+            appListHost?.agents.first(where: { $0.source == .antigravity })?.taskCount == 0,
+            "running app must appear even before it has task projections"
+        )
+        require(
+            !(appListHost?.agents.contains(where: { $0.source == .orca }) ?? true),
+            "tasks alone must not mark an app as running"
+        )
+        appListModel.updateRunningApps(
+            hostKey: studyKey,
+            apps: [
+                AgentMonitorRunningApp(bundleID: "com.google.antigravity", name: "Antigravity"),
+            ]
+        )
+        require(
+            appListModel.agentSummary(hostKey: studyKey, source: .codex) == nil,
+            "closing Codex in the app list must remove its agent entry immediately"
+        )
+        let nativeClaude = AgentMonitorRunningAppClassifier.source(
+            for: AgentMonitorRunningApp(
+                bundleID: "com.anthropic.claudefordesktop",
+                name: "Claude"
+            )
+        )
+        require(nativeClaude == .claudeCode)
+        require(
+            AgentMonitorRunningAppClassifier.source(
+                for: AgentMonitorRunningApp(
+                    bundleID: "ai.usemagpie.claude-desktop",
+                    name: "Claude Magpie"
+                )
+            ) == .claudeCode,
+            "installed Claude Magpie app must map to Claude Code"
+        )
+        require(
+            AgentMonitorRunningAppClassifier.source(
+                for: AgentMonitorRunningApp(
+                    bundleID: "com.stablyai.orca",
+                    name: "Orca",
+                    isInstalledOnly: true
+                )
+            ) == nil,
+            "a recognized installed-only app must not be treated as running"
+        )
+        require(
+            AgentMonitorRunningAppClassifier.source(
+                for: AgentMonitorRunningApp(
+                    bundleID: "com.orcaslicer.mac",
+                    name: "OrcaSlicer"
+                )
+            ) == nil,
+            "unrelated Orca-named apps must not be treated as coding agents"
+        )
+        require(
+            AgentMonitorRunningAppClassifier.source(
+                for: AgentMonitorRunningApp(
+                    bundleID: "com.example.antigravity-notebook",
+                    name: "Notes"
+                )
+            ) == nil,
+            "unrelated bundle substrings must not be treated as Antigravity"
+        )
+
+        // Pending highlight persists through viewing and clears only after handling.
+        model.openAgent(hostKey: studyKey, source: .claudeCode)
+        require(model.selectedGroup == .pending)
+        model.selectTask("task-sample-input")
+        let pendingTask = model.snapshot.tasks.first(where: { $0.id == "task-sample-input" })!
+        require(model.hasPendingHighlight(pendingTask), "viewing pending task must not clear yellow dot")
+        require(model.highlights(for: pendingTask) == [.pending])
+        model.markPendingTaskHandled("task-sample-input")
+        require(!model.hasPendingHighlight(pendingTask), "handled pending task must lose yellow dot")
+        require(model.agentSummary(hostKey: studyKey, source: .claudeCode)?.highlights.pending == 0)
+        require(model.controlledHostSummaries.first(where: { $0.hostKey == studyKey })?.highlights.pending == 1)
+
+        let refreshedPending = AgentMonitorTask(
+            id: pendingTask.id,
+            source: pendingTask.source,
+            hostAlias: pendingTask.hostAlias,
+            projectAlias: pendingTask.projectAlias,
+            sessionAlias: pendingTask.sessionAlias,
+            phase: .waitingInput,
+            waitReason: .userInput,
+            confidence: pendingTask.confidence,
+            coverage: pendingTask.coverage,
+            observedAt: pendingTask.observedAt,
+            updatedAt: now.addingTimeInterval(2),
+            lastProgressAt: pendingTask.lastProgressAt,
+            actionable: true,
+            stale: false,
+            resolution: .active,
+            authorizationID: pendingTask.authorizationID,
+            authorizationRevision: pendingTask.authorizationRevision,
+            turns: pendingTask.turns,
+            timeline: pendingTask.timeline,
+            projectLabel: pendingTask.projectLabel,
+            taskLabel: pendingTask.taskLabel
+        )
+        let pendingDelta = AgentMonitorDelta(
+            streamID: base.streamID,
+            rangeID: 2,
+            watermark: base.watermark + 2,
+            observedAt: now.addingTimeInterval(2),
+            sources: [],
+            upsertedTasks: [refreshedPending],
+            resolvedTaskIDs: [],
+            revokedAuthorizationIDs: [],
+            connection: nil
+        )
+        require(model.apply(delta: pendingDelta, now: now.addingTimeInterval(2)))
+        let updatedPending = model.snapshot.tasks.first(where: { $0.id == "task-sample-input" })!
+        require(model.hasPendingHighlight(updatedPending), "new pending update must re-arm yellow dot")
+
+        // Escape walks back through hierarchy levels before dismissing the panel.
+        model.navigateToControlledHosts()
+        require(!model.handleEscape(), "root Escape still dismisses the panel")
+        model.openHost(studyKey)
+        require(model.handleEscape())
+        require(model.selectedHostKey == nil)
+        model.openHost(studyKey)
+        model.openAgent(hostKey: studyKey, source: .codex)
+        require(model.handleEscape())
+        require(model.selectedHostKey == studyKey && model.selectedAgentSource == nil)
+        require(model.handleEscape())
+        require(model.selectedHostKey == nil)
+
+        // Authorized host display alias replaces the masked host identity.
+        let authorization = AgentMonitorAuthorization(
+            id: "grant-device-alias",
+            deviceAlias: "本机观察端",
+            hostAlias: "主机 deadbeef",
+            direction: .hostToObserver,
+            purpose: .statusProjection,
+            revision: 1,
+            issuedAt: now,
+            expiresAt: now.addingTimeInterval(3_600),
+            scopes: ["status.read", "codex"],
+            isMuted: false,
+            revokedAt: nil,
+            revokedReason: nil,
+            runtimeRole: .observer,
+            hostDeviceID: "remote-device-12345678"
+        )
+        var aliasSnapshot = AgentMonitorSnapshot.waitingForRuntime(now: now)
+        aliasSnapshot.authorizations = [authorization]
+        let aliasModel = AgentMonitorPanelModel(snapshot: aliasSnapshot, now: now)
+        aliasModel.registerHostDisplayAlias(
+            deviceID: "remote-device-12345678",
+            alias: "公司 Mac"
+        )
+        require(aliasModel.displayHostName(forHostAlias: "主机 deadbeef") == "公司 Mac")
+        let aliasHost = aliasModel.controlledHostSummaries.first
+        require(aliasHost?.hostKey == "主机 deadbeef")
+        require(aliasHost?.displayName == "公司 Mac")
+        require(aliasHost?.agents.isEmpty == true)
+        aliasModel.openHost("主机 deadbeef")
+        require(aliasModel.selectedHostKey == "主机 deadbeef")
+
+        // Hierarchy navigation does not auto-open task detail or clear red
+        // highlights, and authorization expiry returns to the host root.
+        let hierarchyModel = AgentMonitorPanelModel(snapshot: base, now: now)
+        hierarchyModel.updateRunningApps(
+            hostKey: studyKey,
+            apps: [
+                AgentMonitorRunningApp(bundleID: "com.openai.codex", name: "Codex"),
+                AgentMonitorRunningApp(bundleID: "com.orcaproject.orca", name: "Orca"),
+            ]
+        )
+        hierarchyModel.openHost(studyKey)
+        hierarchyModel.openAgent(hostKey: studyKey, source: .orca)
+        hierarchyModel.selectGroup(.ended)
+        require(
+            hierarchyModel.selectedTaskID == nil,
+            "selecting a hierarchy group must wait for a task click"
+        )
+        let studyEnded = hierarchyModel.snapshot.tasks.first {
+            $0.hostAlias == studyKey
+                && $0.source == .orca
+                && $0.group == .ended
+        }
+        require(studyEnded != nil)
+        require(
+            hierarchyModel.hasUnseenEndedHighlight(studyEnded!),
+            "group navigation must preserve the ended reminder"
+        )
+        hierarchyModel.selectTask(studyEnded!.id)
+        require(
+            !hierarchyModel.hasUnseenEndedHighlight(studyEnded!),
+            "explicit task viewing clears the ended reminder"
+        )
+
+        var shortGrant = authorization
+        shortGrant.expiresAt = now.addingTimeInterval(2)
+        var shortSnapshot = aliasSnapshot
+        shortSnapshot.authorizations = [shortGrant]
+        let expiryModel = AgentMonitorPanelModel(snapshot: shortSnapshot, now: now)
+        expiryModel.openHost("主机 deadbeef")
+        require(expiryModel.selectedHostKey == "主机 deadbeef")
+        expiryModel.tick(now: now.addingTimeInterval(3))
+        require(
+            expiryModel.selectedHostKey == nil,
+            "expired authorization must clear stale hierarchy navigation"
         )
     }
 
@@ -3136,6 +3787,32 @@ struct AgentMonitorEntryTests {
             appSource?.contains("build=\\(AppVersion.build)") == true,
             "launch log must include the running build number"
         )
+        require(
+            appSource?.contains("latestAppListPushTokenBySession[session] == pushToken") == true,
+            "concurrent running-app list pushes must reject stale snapshots"
+        )
+
+        let peerSessionSource = try? String(
+            contentsOfFile: macosAppRoot
+                .appendingPathComponent("Sources/OpenUUApp/Client/RemotePeerSession.swift")
+                .path,
+            encoding: .utf8
+        )
+        require(
+            peerSessionSource?.contains("case \"list_apps_resp\":") == true
+                && peerSessionSource?.contains("self.phase.isConnected") == true,
+            "late app-list responses after disconnect must be ignored"
+        )
+        let entryControllerSource = try? String(
+            contentsOfFile: macosAppRoot
+                .appendingPathComponent("Sources/OpenUUApp/App/AgentMonitorEntryController.swift")
+                .path,
+            encoding: .utf8
+        )
+        require(
+            entryControllerSource?.contains("remoteDeviceIDBySessionID[sessionID] == remote") == true,
+            "late app-list callbacks must match the active remote device"
+        )
 
         let coordinatorSource = try? String(
             contentsOfFile: macosAppRoot
@@ -3147,6 +3824,11 @@ struct AgentMonitorEntryTests {
             coordinatorSource?.contains("installedExecutableChangedSinceLaunch()") == true
                 && coordinatorSource?.contains("bundle_replaced_requires_restart") == true,
             "runtime must detect and log an on-disk app update that still needs a restart"
+        )
+        require(
+            coordinatorSource?.contains("AgentMonitorApprovalHookConfigInstaller.previewInstall()") == true
+                && coordinatorSource?.contains("approval_hook_installed") == true,
+            "approving native-action access must install the Codex permission hook"
         )
         require(
             coordinatorSource?.contains("observer_projection_decode") == true
@@ -3207,6 +3889,14 @@ struct AgentMonitorEntryTests {
         run(
             "projection authorization & notifications",
             testProjectionAuthorizationAndNotifications
+        )
+        run(
+            "safe metadata projection & task display",
+            testSafeMetadataProjectionAndTaskDisplay
+        )
+        run(
+            "task hierarchy highlights & navigation",
+            testTaskHierarchyHighlightsAndNavigation
         )
         run("bundle freshness & projection copy", testBundleFreshnessAndProjectionCopy)
         do {

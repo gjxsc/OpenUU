@@ -19,6 +19,10 @@ pub const MAX_AGENT_RECORDS: usize = 2048;
 pub const MAX_AGENT_SOURCES: usize = 16;
 pub const MAX_AGENT_NOTIFICATIONS: usize = 256;
 pub const MAX_AGENT_SCOPES: usize = 16;
+pub const MAX_APPROVAL_TITLE_BYTES: usize = 80;
+pub const MAX_APPROVAL_DETAIL_BYTES: usize = 2048;
+pub const MAX_APPROVAL_IDEMPOTENCY_LEN: usize = 80;
+pub const MAX_APPROVAL_TTL_MS: u64 = 5 * 60 * 1_000;
 
 pub const AGENT_FEATURE_READ_ONLY_PROJECTION: u32 = 1 << 0;
 pub const AGENT_FEATURE_SNAPSHOT: u32 = 1 << 1;
@@ -26,11 +30,20 @@ pub const AGENT_FEATURE_DELTA_ACK: u32 = 1 << 2;
 pub const AGENT_FEATURE_REVOKE: u32 = 1 << 3;
 pub const AGENT_FEATURE_DIRECT_ONLY: u32 = 1 << 4;
 pub const AGENT_FEATURE_MONITOR_ONLY_SESSION: u32 = 1 << 5;
+pub const AGENT_FEATURE_SAFE_METADATA: u32 = 1 << 6;
+pub const AGENT_FEATURE_APPROVAL_BRIDGE: u32 = 1 << 7;
 
 pub const M1_READ_ONLY_FEATURES: u32 = AGENT_FEATURE_READ_ONLY_PROJECTION
     | AGENT_FEATURE_SNAPSHOT
     | AGENT_FEATURE_DELTA_ACK
     | AGENT_FEATURE_REVOKE;
+pub const R8_READ_ONLY_FEATURES: u32 =
+    M1_READ_ONLY_FEATURES | AGENT_FEATURE_SAFE_METADATA | AGENT_FEATURE_APPROVAL_BRIDGE;
+
+pub const STATUS_READ_SCOPE: &str = "status.read";
+pub const METADATA_READ_SCOPE: &str = "metadata.read";
+pub const APPROVAL_READ_SCOPE: &str = "approval.read";
+pub const APPROVAL_DECIDE_SCOPE: &str = "approval.decide";
 
 pub fn subscription_id_is_valid(value: &str) -> bool {
     !value.is_empty()
@@ -44,14 +57,65 @@ pub fn validate_frame_features(
     frame: &pb::agent_monitor_envelope::Frame,
     features: u32,
 ) -> Result<()> {
-    let required = match frame {
+    let mut required = match frame {
         pb::agent_monitor_envelope::Frame::Snapshot(_) => AGENT_FEATURE_SNAPSHOT,
         pb::agent_monitor_envelope::Frame::Delta(_) | pb::agent_monitor_envelope::Frame::Ack(_) => {
             AGENT_FEATURE_DELTA_ACK
         }
         pb::agent_monitor_envelope::Frame::SubscriptionRevoke(_) => AGENT_FEATURE_REVOKE,
+        pb::agent_monitor_envelope::Frame::ApprovalRequest(_)
+        | pb::agent_monitor_envelope::Frame::ApprovalDecision(_)
+        | pb::agent_monitor_envelope::Frame::ApprovalResult(_)
+        | pb::agent_monitor_envelope::Frame::ApprovalWithdraw(_) => {
+            AGENT_FEATURE_APPROVAL_BRIDGE
+        }
         _ => 0,
     };
+    match frame {
+        pb::agent_monitor_envelope::Frame::Snapshot(snapshot) => {
+            if snapshot
+                .records
+                .iter()
+                .any(|record| !record.project_label.is_empty() || !record.task_label.is_empty())
+            {
+                required |= AGENT_FEATURE_SAFE_METADATA;
+            }
+        }
+        pb::agent_monitor_envelope::Frame::Delta(delta) => {
+            if delta
+                .upserted
+                .iter()
+                .any(|record| !record.project_label.is_empty() || !record.task_label.is_empty())
+            {
+                required |= AGENT_FEATURE_SAFE_METADATA;
+            }
+        }
+        pb::agent_monitor_envelope::Frame::SubscribeRequest(request) => {
+            if request
+                .scopes
+                .iter()
+                .any(|scope| scope == METADATA_READ_SCOPE)
+            {
+                required |= AGENT_FEATURE_SAFE_METADATA;
+            }
+            if request.purpose == pb::AgentPurpose::NativeAction as i32 {
+                required |= AGENT_FEATURE_APPROVAL_BRIDGE;
+            }
+        }
+        pb::agent_monitor_envelope::Frame::SubscriptionGrant(grant) => {
+            if grant
+                .scopes
+                .iter()
+                .any(|scope| scope == METADATA_READ_SCOPE)
+            {
+                required |= AGENT_FEATURE_SAFE_METADATA;
+            }
+            if grant.purpose == pb::AgentPurpose::NativeAction as i32 {
+                required |= AGENT_FEATURE_APPROVAL_BRIDGE;
+            }
+        }
+        _ => {}
+    }
     if required != 0 && (features & required) != required {
         return Err(protocol_error(
             "Agent Monitor frame is not covered by negotiated features",
@@ -84,6 +148,24 @@ impl LocalAgentCapabilities {
             min_version: MIN_AGENT_PROTOCOL_VERSION,
             max_version: MAX_AGENT_PROTOCOL_VERSION,
             features: M1_READ_ONLY_FEATURES | AGENT_FEATURE_MONITOR_ONLY_SESSION,
+        }
+    }
+
+    pub const fn read_only_r8(enabled: bool) -> Self {
+        Self {
+            enabled,
+            min_version: MIN_AGENT_PROTOCOL_VERSION,
+            max_version: MAX_AGENT_PROTOCOL_VERSION,
+            features: R8_READ_ONLY_FEATURES,
+        }
+    }
+
+    pub const fn agent_only_session_r8() -> Self {
+        Self {
+            enabled: true,
+            min_version: MIN_AGENT_PROTOCOL_VERSION,
+            max_version: MAX_AGENT_PROTOCOL_VERSION,
+            features: R8_READ_ONLY_FEATURES | AGENT_FEATURE_MONITOR_ONLY_SESSION,
         }
     }
 
@@ -243,6 +325,76 @@ fn validate_label(field: &str, value: &str, max_len: usize, allow_empty: bool) -
     Ok(())
 }
 
+fn validate_display_label(field: &str, value: &str, max_bytes: usize) -> Result<()> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    if value.len() > max_bytes {
+        return Err(protocol_error(format!("{field} is too long")));
+    }
+    if value
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '/' | '\\' | ':') || is_hidden_format_scalar(ch))
+    {
+        return Err(protocol_error(format!("{field} contains unsafe characters")));
+    }
+    Ok(())
+}
+
+fn is_hidden_format_scalar(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200C
+            | 0x200E..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
+fn validate_approval_text(
+    field: &str,
+    value: &str,
+    max_bytes: usize,
+    allow_empty: bool,
+    allow_line_breaks: bool,
+) -> Result<()> {
+    if value.is_empty() {
+        return if allow_empty {
+            Ok(())
+        } else {
+            Err(protocol_error(format!("{field} is empty")))
+        };
+    }
+    if value.len() > max_bytes {
+        return Err(protocol_error(format!("{field} is too long")));
+    }
+    if value.chars().any(|ch| {
+        (ch.is_control() && !(allow_line_breaks && matches!(ch, '\n' | '\t')))
+            || is_hidden_format_scalar(ch)
+    }) {
+        return Err(protocol_error(format!("{field} contains unsafe characters")));
+    }
+    Ok(())
+}
+
 fn validate_source(value: i32, field: &str) -> Result<pb::AgentSourceKind> {
     let source: pb::AgentSourceKind = checked_enum(value, field)?;
     if source == pb::AgentSourceKind::AgentSourceUnspecified {
@@ -308,6 +460,8 @@ fn validate_projection(value: &pb::AgentTaskProjection) -> Result<()> {
         MAX_AGENT_LABEL_LEN,
         false,
     )?;
+    validate_display_label("project_label", &value.project_label, 120)?;
+    validate_display_label("task_label", &value.task_label, 120)?;
     let phase: pb::AgentPhase = checked_enum(value.phase, "projection phase")?;
     if phase == pb::AgentPhase::Unspecified {
         return Err(protocol_error("projection phase is unspecified"));
@@ -447,12 +601,24 @@ fn validate_subscribe_request(value: &pb::AgentSubscriptionRequest) -> Result<()
     )?;
     let direction: pb::AgentDirection = checked_enum(value.direction, "subscribe direction")?;
     let purpose: pb::AgentPurpose = checked_enum(value.purpose, "subscribe purpose")?;
-    if direction != pb::AgentDirection::HostToObserver
-        || purpose != pb::AgentPurpose::StatusProjection
-    {
-        return Err(protocol_error(
-            "v1 subscriptions require host_to_observer status_projection",
-        ));
+    match purpose {
+        pb::AgentPurpose::StatusProjection => {
+            if direction != pb::AgentDirection::HostToObserver {
+                return Err(protocol_error(
+                    "status subscriptions require host_to_observer direction",
+                ));
+            }
+        }
+        pb::AgentPurpose::NativeAction => {
+            if direction != pb::AgentDirection::ObserverToHost {
+                return Err(protocol_error(
+                    "native action subscriptions require observer_to_host direction",
+                ));
+            }
+        }
+        pb::AgentPurpose::Unspecified => {
+            return Err(protocol_error("subscribe purpose is unspecified"));
+        }
     }
     if value.expires_at_ms == 0 {
         return Err(protocol_error("subscribe expires_at_ms is zero"));
@@ -462,6 +628,13 @@ fn validate_subscribe_request(value: &pb::AgentSubscriptionRequest) -> Result<()
     }
     for scope in &value.scopes {
         validate_label("subscription scope", scope, MAX_AGENT_LABEL_LEN, false)?;
+    }
+    if purpose == pb::AgentPurpose::NativeAction
+        && !scopes_match_approval_action(&value.scopes)
+    {
+        return Err(protocol_error(
+            "native action subscriptions require approval.read and approval.decide",
+        ));
     }
     if value.nonce.is_empty() || value.nonce.len() > 64 {
         return Err(protocol_error("subscribe nonce must contain 1..=64 bytes"));
@@ -492,12 +665,24 @@ fn validate_grant(value: &pb::AgentSubscriptionGrant) -> Result<()> {
             MAX_AGENT_ID_LEN,
             false,
         )?;
-        if direction != pb::AgentDirection::HostToObserver
-            || purpose != pb::AgentPurpose::StatusProjection
-        {
-            return Err(protocol_error(
-                "v1 grants require host_to_observer status_projection",
-            ));
+        match purpose {
+            pb::AgentPurpose::StatusProjection => {
+                if direction != pb::AgentDirection::HostToObserver {
+                    return Err(protocol_error(
+                        "status grants require host_to_observer direction",
+                    ));
+                }
+            }
+            pb::AgentPurpose::NativeAction => {
+                if direction != pb::AgentDirection::ObserverToHost {
+                    return Err(protocol_error(
+                        "native action grants require observer_to_host direction",
+                    ));
+                }
+            }
+            pb::AgentPurpose::Unspecified => {
+                return Err(protocol_error("grant purpose is unspecified"));
+            }
         }
         if value.revision == 0 {
             return Err(protocol_error("grant revision is zero"));
@@ -511,10 +696,23 @@ fn validate_grant(value: &pb::AgentSubscriptionGrant) -> Result<()> {
         for scope in &value.scopes {
             validate_label("grant scope", scope, MAX_AGENT_LABEL_LEN, false)?;
         }
+        if purpose == pb::AgentPurpose::NativeAction
+            && !scopes_match_approval_action(&value.scopes)
+        {
+            return Err(protocol_error(
+                "native action grants require approval.read and approval.decide",
+            ));
+        }
     } else if value.reason_code.is_empty() {
         return Err(protocol_error("rejected grant requires reason_code"));
     }
     Ok(())
+}
+
+fn scopes_match_approval_action(scopes: &[String]) -> bool {
+    scopes.len() == 2
+        && scopes.iter().any(|scope| scope == APPROVAL_READ_SCOPE)
+        && scopes.iter().any(|scope| scope == APPROVAL_DECIDE_SCOPE)
 }
 
 fn validate_revoke(value: &pb::AgentSubscriptionRevoke) -> Result<()> {
@@ -617,6 +815,114 @@ fn validate_control(value: &pb::AgentControl) -> Result<()> {
     Ok(())
 }
 
+fn validate_approval_request(value: &pb::AgentApprovalRequest) -> Result<()> {
+    validate_token(
+        "approval_id",
+        &value.approval_id,
+        MAX_AGENT_ID_LEN,
+        false,
+    )?;
+    validate_token("approval task_id", &value.task_id, MAX_AGENT_ID_LEN, false)?;
+    validate_token("approval turn_id", &value.turn_id, MAX_AGENT_ID_LEN, false)?;
+    validate_token("approval item_id", &value.item_id, MAX_AGENT_ID_LEN, false)?;
+    let kind: pb::AgentApprovalKind = checked_enum(value.kind, "approval kind")?;
+    if kind == pb::AgentApprovalKind::Unspecified {
+        return Err(protocol_error("approval kind is unspecified"));
+    }
+    validate_approval_text(
+        "approval title",
+        &value.title,
+        MAX_APPROVAL_TITLE_BYTES,
+        false,
+        false,
+    )?;
+    validate_approval_text(
+        "approval detail",
+        &value.detail,
+        MAX_APPROVAL_DETAIL_BYTES,
+        true,
+        true,
+    )?;
+    if value.revision != 1 {
+        return Err(protocol_error("approval revision must be 1"));
+    }
+    if value.created_at_ms == 0 || value.expires_at_ms <= value.created_at_ms {
+        return Err(protocol_error("approval validity interval is invalid"));
+    }
+    if value.expires_at_ms - value.created_at_ms > MAX_APPROVAL_TTL_MS {
+        return Err(protocol_error("approval lifetime exceeds five minutes"));
+    }
+    Ok(())
+}
+
+fn validate_approval_decision(value: &pb::AgentApprovalDecision) -> Result<()> {
+    validate_token(
+        "approval decision approval_id",
+        &value.approval_id,
+        MAX_AGENT_ID_LEN,
+        false,
+    )?;
+    if value.expected_revision != 1 {
+        return Err(protocol_error("approval decision revision must be 1"));
+    }
+    let choice: pb::AgentApprovalChoice = checked_enum(value.choice, "approval choice")?;
+    if choice == pb::AgentApprovalChoice::Unspecified {
+        return Err(protocol_error("approval choice is unspecified"));
+    }
+    validate_token(
+        "approval idempotency_key",
+        &value.idempotency_key,
+        MAX_APPROVAL_IDEMPOTENCY_LEN,
+        false,
+    )?;
+    if value.idempotency_key.len() < 16 {
+        return Err(protocol_error("approval idempotency_key is too short"));
+    }
+    if value.decided_at_ms == 0 {
+        return Err(protocol_error("approval decided_at_ms is zero"));
+    }
+    Ok(())
+}
+
+fn validate_approval_result(value: &pb::AgentApprovalResult) -> Result<()> {
+    validate_token(
+        "approval result approval_id",
+        &value.approval_id,
+        MAX_AGENT_ID_LEN,
+        false,
+    )?;
+    if value.revision != 1 {
+        return Err(protocol_error("approval result revision must be 1"));
+    }
+    let choice: pb::AgentApprovalChoice = checked_enum(value.choice, "approval result choice")?;
+    if choice == pb::AgentApprovalChoice::Unspecified {
+        return Err(protocol_error("approval result choice is unspecified"));
+    }
+    let status: pb::AgentApprovalResultStatus =
+        checked_enum(value.status, "approval result status")?;
+    if status == pb::AgentApprovalResultStatus::AgentApprovalResultUnspecified {
+        return Err(protocol_error("approval result status is unspecified"));
+    }
+    if value.resolved_at_ms == 0 {
+        return Err(protocol_error("approval resolved_at_ms is zero"));
+    }
+    Ok(())
+}
+
+fn validate_approval_withdraw(value: &pb::AgentApprovalWithdraw) -> Result<()> {
+    validate_token(
+        "approval withdraw approval_id",
+        &value.approval_id,
+        MAX_AGENT_ID_LEN,
+        false,
+    )?;
+    if value.revision != 1 {
+        return Err(protocol_error("approval withdraw revision must be 1"));
+    }
+    validate_label("approval withdraw reason_code", &value.reason_code, 64, false)?;
+    Ok(())
+}
+
 pub fn validate_agent_envelope(value: &pb::AgentMonitorEnvelope) -> Result<()> {
     if value.protocol_version != AGENT_PROTOCOL_VERSION {
         return Err(protocol_error("unsupported Agent Monitor protocol version"));
@@ -652,6 +958,18 @@ pub fn validate_agent_envelope(value: &pb::AgentMonitorEnvelope) -> Result<()> {
         }
         pb::agent_monitor_envelope::Frame::HeartbeatAck(ack) => validate_heartbeat_ack(ack)?,
         pb::agent_monitor_envelope::Frame::Control(control) => validate_control(control)?,
+        pb::agent_monitor_envelope::Frame::ApprovalRequest(request) => {
+            validate_approval_request(request)?
+        }
+        pb::agent_monitor_envelope::Frame::ApprovalDecision(decision) => {
+            validate_approval_decision(decision)?
+        }
+        pb::agent_monitor_envelope::Frame::ApprovalResult(result) => {
+            validate_approval_result(result)?
+        }
+        pb::agent_monitor_envelope::Frame::ApprovalWithdraw(withdraw) => {
+            validate_approval_withdraw(withdraw)?
+        }
     }
     if value.encoded_len() > MAX_AGENT_FRAME_LEN {
         return Err(protocol_error("Agent Monitor frame exceeds 64 KiB"));
@@ -768,6 +1086,8 @@ mod tests {
                 pb::AgentPhase::WaitingApproval | pb::AgentPhase::WaitingInput
             ),
             stale: false,
+            project_label: String::new(),
+            task_label: String::new(),
         }
     }
 
@@ -798,6 +1118,62 @@ mod tests {
                     )],
                 },
             )),
+        }
+    }
+
+    fn approval_envelope(
+        seq: u64,
+        frame: pb::agent_monitor_envelope::Frame,
+    ) -> pb::AgentMonitorEnvelope {
+        pb::AgentMonitorEnvelope {
+            protocol_version: AGENT_PROTOCOL_VERSION,
+            frame_id: frame_id(seq),
+            sequence: seq,
+            subscription_id: "sub-1".into(),
+            frame: Some(frame),
+        }
+    }
+
+    fn approval_request() -> pb::AgentApprovalRequest {
+        pb::AgentApprovalRequest {
+            approval_id: "approval-1".into(),
+            task_id: "task-1".into(),
+            turn_id: "turn-1".into(),
+            item_id: "item-1".into(),
+            kind: pb::AgentApprovalKind::Command as i32,
+            title: "运行 npm test".into(),
+            detail: "npm test -- --runInBand\n\techo \"ready\"".into(),
+            revision: 1,
+            created_at_ms: 1_000,
+            expires_at_ms: 200_000,
+        }
+    }
+
+    fn approval_decision() -> pb::AgentApprovalDecision {
+        pb::AgentApprovalDecision {
+            approval_id: "approval-1".into(),
+            expected_revision: 1,
+            choice: pb::AgentApprovalChoice::Approve as i32,
+            idempotency_key: "idem-0123456789abcdef".into(),
+            decided_at_ms: 2_000,
+        }
+    }
+
+    fn approval_result() -> pb::AgentApprovalResult {
+        pb::AgentApprovalResult {
+            approval_id: "approval-1".into(),
+            revision: 1,
+            choice: pb::AgentApprovalChoice::Approve as i32,
+            status: pb::AgentApprovalResultStatus::AgentApprovalResultApplied as i32,
+            resolved_at_ms: 2_100,
+        }
+    }
+
+    fn approval_withdraw() -> pb::AgentApprovalWithdraw {
+        pb::AgentApprovalWithdraw {
+            approval_id: "approval-1".into(),
+            revision: 1,
+            reason_code: "request_withdrawn".into(),
         }
     }
 
@@ -1138,5 +1514,488 @@ mod tests {
             )),
         };
         assert!(encode_agent_envelope(&control).is_ok());
+    }
+
+    #[test]
+    fn r8_capabilities_are_incremental_and_r7_intersection_stays_m1() {
+        assert_eq!(
+            R8_READ_ONLY_FEATURES,
+            M1_READ_ONLY_FEATURES
+                | AGENT_FEATURE_SAFE_METADATA
+                | AGENT_FEATURE_APPROVAL_BRIDGE
+        );
+        let r8_local = LocalAgentCapabilities::read_only_r8(true);
+        assert_eq!(
+            r8_local.advertisement().unwrap().features,
+            R8_READ_ONLY_FEATURES
+        );
+        assert_eq!(
+            LocalAgentCapabilities::agent_only_session_r8().features,
+            R8_READ_ONLY_FEATURES | AGENT_FEATURE_MONITOR_ONLY_SESSION
+        );
+        assert!(LocalAgentCapabilities::read_only_r8(false)
+            .advertisement()
+            .is_none());
+
+        let r7_remote = pb::AgentMonitorCapabilities {
+            min_version: 1,
+            max_version: 1,
+            features: M1_READ_ONLY_FEATURES,
+            enabled: true,
+        };
+        let r8_remote = pb::AgentMonitorCapabilities {
+            min_version: 1,
+            max_version: 1,
+            features: R8_READ_ONLY_FEATURES,
+            enabled: true,
+        };
+        assert_eq!(
+            negotiate_capabilities(r8_local, Some(&r7_remote)),
+            CapabilityNegotiation::Agreed(NegotiatedCapabilities {
+                version: 1,
+                features: M1_READ_ONLY_FEATURES,
+            })
+        );
+        assert_eq!(
+            negotiate_capabilities(
+                LocalAgentCapabilities::read_only(true),
+                Some(&r8_remote)
+            ),
+            CapabilityNegotiation::Agreed(NegotiatedCapabilities {
+                version: 1,
+                features: M1_READ_ONLY_FEATURES,
+            })
+        );
+        assert_eq!(
+            negotiate_capabilities(r8_local, Some(&r8_remote)),
+            CapabilityNegotiation::Agreed(NegotiatedCapabilities {
+                version: 1,
+                features: R8_READ_ONLY_FEATURES,
+            })
+        );
+    }
+
+    #[test]
+    fn display_labels_require_safe_metadata_and_reject_paths() {
+        let mut snapshot = snapshot_envelope(20);
+        if let Some(pb::agent_monitor_envelope::Frame::Snapshot(value)) =
+            snapshot.frame.as_mut()
+        {
+            value.records[0].project_label = "示例项目".into();
+            value.records[0].task_label =
+                "Alice's \"fix\" <login> 👨‍👩‍👧‍👦".into();
+        }
+        assert!(encode_agent_envelope(&snapshot).is_ok());
+        let frame = snapshot.frame.as_ref().unwrap();
+        assert!(validate_frame_features(frame, M1_READ_ONLY_FEATURES).is_err());
+        assert!(validate_frame_features(frame, R8_READ_ONLY_FEATURES).is_ok());
+
+        let mut delta = pb::AgentMonitorEnvelope {
+            protocol_version: AGENT_PROTOCOL_VERSION,
+            frame_id: "delta-labels".into(),
+            sequence: 21,
+            subscription_id: "sub-1".into(),
+            frame: Some(pb::agent_monitor_envelope::Frame::Delta(pb::AgentDelta {
+                stream_id: "stream-1".into(),
+                range_id: 2,
+                watermark: 11,
+                observed_at_ms: 2_000,
+                sources: Vec::new(),
+                upserted: vec![pb::AgentTaskProjection {
+                    project_label: "示例项目".into(),
+                    task_label: "实现审批面板".into(),
+                    ..projection(
+                        "task-label",
+                        pb::AgentPhase::Running,
+                        pb::AgentWaitReason::AgentWaitUnspecified,
+                    )
+                }],
+                resolved_task_ids: Vec::new(),
+                notifications: Vec::new(),
+            })),
+        };
+        assert!(encode_agent_envelope(&delta).is_ok());
+        assert!(validate_frame_features(
+            delta.frame.as_ref().unwrap(),
+            M1_READ_ONLY_FEATURES
+        )
+        .is_err());
+        assert!(validate_frame_features(
+            delta.frame.as_ref().unwrap(),
+            R8_READ_ONLY_FEATURES
+        )
+        .is_ok());
+
+        let invalid_labels = vec![
+            "/Users/alice/private/project".to_string(),
+            "C:\\Users\\alice\\project".to_string(),
+            "~/secret".to_string(),
+            "bad\u{202E}direction".to_string(),
+            "zero\u{200B}width".to_string(),
+            "line\nbreak".to_string(),
+            "x".repeat(121),
+        ];
+        for label in invalid_labels {
+            let mut invalid = snapshot.clone();
+            if let Some(pb::agent_monitor_envelope::Frame::Snapshot(value)) =
+                invalid.frame.as_mut()
+            {
+                value.records[0].task_label = label.clone();
+            }
+            assert!(
+                encode_agent_envelope(&invalid).is_err(),
+                "unsafe label must be rejected: {label:?}"
+            );
+        }
+
+        if let Some(pb::agent_monitor_envelope::Frame::Delta(value)) = delta.frame.as_mut()
+        {
+            value.upserted[0].project_label = "x".repeat(120);
+        }
+        assert!(encode_agent_envelope(&delta).is_ok());
+    }
+
+    #[test]
+    fn approval_frames_validate_ttl_scope_and_require_r8_feature() {
+        let frames = vec![
+            approval_envelope(
+                30,
+                pb::agent_monitor_envelope::Frame::ApprovalRequest(approval_request()),
+            ),
+            approval_envelope(
+                31,
+                pb::agent_monitor_envelope::Frame::ApprovalDecision(approval_decision()),
+            ),
+            approval_envelope(
+                32,
+                pb::agent_monitor_envelope::Frame::ApprovalResult(approval_result()),
+            ),
+            approval_envelope(
+                33,
+                pb::agent_monitor_envelope::Frame::ApprovalWithdraw(approval_withdraw()),
+            ),
+        ];
+        for envelope in &frames {
+            let encoded = encode_agent_envelope(envelope).unwrap();
+            assert_eq!(decode_agent_envelope(&encoded).unwrap(), *envelope);
+            let frame = envelope.frame.as_ref().unwrap();
+            assert!(
+                validate_frame_features(frame, M1_READ_ONLY_FEATURES).is_err()
+            );
+            assert!(
+                validate_frame_features(frame, R8_READ_ONLY_FEATURES).is_ok()
+            );
+        }
+
+        let mut request = approval_request();
+        request.revision = 2;
+        assert!(encode_agent_envelope(&approval_envelope(
+            34,
+            pb::agent_monitor_envelope::Frame::ApprovalRequest(request)
+        ))
+        .is_err());
+
+        let mut request = approval_request();
+        request.expires_at_ms = request.created_at_ms + MAX_APPROVAL_TTL_MS + 1;
+        assert!(encode_agent_envelope(&approval_envelope(
+            35,
+            pb::agent_monitor_envelope::Frame::ApprovalRequest(request)
+        ))
+        .is_err());
+
+        let mut request = approval_request();
+        request.expires_at_ms = request.created_at_ms;
+        assert!(encode_agent_envelope(&approval_envelope(
+            36,
+            pb::agent_monitor_envelope::Frame::ApprovalRequest(request)
+        ))
+        .is_err());
+
+        let mut request = approval_request();
+        request.kind = pb::AgentApprovalKind::Unspecified as i32;
+        assert!(encode_agent_envelope(&approval_envelope(
+            37,
+            pb::agent_monitor_envelope::Frame::ApprovalRequest(request)
+        ))
+        .is_err());
+
+        let mut request = approval_request();
+        request.title.clear();
+        assert!(encode_agent_envelope(&approval_envelope(
+            38,
+            pb::agent_monitor_envelope::Frame::ApprovalRequest(request)
+        ))
+        .is_err());
+
+        let mut request = approval_request();
+        request.title = "x".repeat(MAX_APPROVAL_TITLE_BYTES + 1);
+        assert!(encode_agent_envelope(&approval_envelope(
+            39,
+            pb::agent_monitor_envelope::Frame::ApprovalRequest(request)
+        ))
+        .is_err());
+
+        let mut request = approval_request();
+        request.title = "line\nbreak".into();
+        assert!(encode_agent_envelope(&approval_envelope(
+            40,
+            pb::agent_monitor_envelope::Frame::ApprovalRequest(request)
+        ))
+        .is_err());
+
+        let mut request = approval_request();
+        request.detail = "x".repeat(MAX_APPROVAL_DETAIL_BYTES + 1);
+        assert!(encode_agent_envelope(&approval_envelope(
+            41,
+            pb::agent_monitor_envelope::Frame::ApprovalRequest(request)
+        ))
+        .is_err());
+
+        let mut request = approval_request();
+        request.detail = "bad\u{2067}direction".into();
+        assert!(encode_agent_envelope(&approval_envelope(
+            42,
+            pb::agent_monitor_envelope::Frame::ApprovalRequest(request)
+        ))
+        .is_err());
+
+        let mut request = approval_request();
+        request.detail = "hidden\u{2060}joiner".into();
+        assert!(encode_agent_envelope(&approval_envelope(
+            420,
+            pb::agent_monitor_envelope::Frame::ApprovalRequest(request)
+        ))
+        .is_err());
+
+        let mut decision = approval_decision();
+        decision.idempotency_key = "short".into();
+        assert!(encode_agent_envelope(&approval_envelope(
+            43,
+            pb::agent_monitor_envelope::Frame::ApprovalDecision(decision)
+        ))
+        .is_err());
+
+        let mut decision = approval_decision();
+        decision.choice = pb::AgentApprovalChoice::Unspecified as i32;
+        assert!(encode_agent_envelope(&approval_envelope(
+            44,
+            pb::agent_monitor_envelope::Frame::ApprovalDecision(decision)
+        ))
+        .is_err());
+
+        let mut decision = approval_decision();
+        decision.expected_revision = 2;
+        assert!(encode_agent_envelope(&approval_envelope(
+            45,
+            pb::agent_monitor_envelope::Frame::ApprovalDecision(decision)
+        ))
+        .is_err());
+
+        let mut decision = approval_decision();
+        decision.decided_at_ms = 0;
+        assert!(encode_agent_envelope(&approval_envelope(
+            46,
+            pb::agent_monitor_envelope::Frame::ApprovalDecision(decision)
+        ))
+        .is_err());
+
+        let mut result = approval_result();
+        result.status =
+            pb::AgentApprovalResultStatus::AgentApprovalResultUnspecified as i32;
+        assert!(encode_agent_envelope(&approval_envelope(
+            47,
+            pb::agent_monitor_envelope::Frame::ApprovalResult(result)
+        ))
+        .is_err());
+
+        let mut result = approval_result();
+        result.choice = pb::AgentApprovalChoice::Unspecified as i32;
+        assert!(encode_agent_envelope(&approval_envelope(
+            48,
+            pb::agent_monitor_envelope::Frame::ApprovalResult(result)
+        ))
+        .is_err());
+
+        let mut result = approval_result();
+        result.revision = 2;
+        assert!(encode_agent_envelope(&approval_envelope(
+            49,
+            pb::agent_monitor_envelope::Frame::ApprovalResult(result)
+        ))
+        .is_err());
+
+        let mut result = approval_result();
+        result.resolved_at_ms = 0;
+        assert!(encode_agent_envelope(&approval_envelope(
+            50,
+            pb::agent_monitor_envelope::Frame::ApprovalResult(result)
+        ))
+        .is_err());
+
+        let mut withdraw = approval_withdraw();
+        withdraw.reason_code.clear();
+        assert!(encode_agent_envelope(&approval_envelope(
+            51,
+            pb::agent_monitor_envelope::Frame::ApprovalWithdraw(withdraw)
+        ))
+        .is_err());
+
+        let mut withdraw = approval_withdraw();
+        withdraw.revision = 2;
+        assert!(encode_agent_envelope(&approval_envelope(
+            52,
+            pb::agent_monitor_envelope::Frame::ApprovalWithdraw(withdraw)
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn native_action_and_metadata_subscriptions_are_feature_gated() {
+        let native_subscribe = approval_envelope(
+            60,
+            pb::agent_monitor_envelope::Frame::SubscribeRequest(
+                pb::AgentSubscriptionRequest {
+                    device_id: "observer-1".into(),
+                    direction: pb::AgentDirection::ObserverToHost as i32,
+                    purpose: pb::AgentPurpose::NativeAction as i32,
+                    expected_revision: 0,
+                    expires_at_ms: 50_000,
+                    scopes: vec![
+                        APPROVAL_READ_SCOPE.into(),
+                        APPROVAL_DECIDE_SCOPE.into(),
+                    ],
+                    nonce: vec![7; 16],
+                },
+            ),
+        );
+        assert!(encode_agent_envelope(&native_subscribe).is_ok());
+        let frame = native_subscribe.frame.as_ref().unwrap();
+        assert!(validate_frame_features(frame, M1_READ_ONLY_FEATURES).is_err());
+        assert!(validate_frame_features(frame, R8_READ_ONLY_FEATURES).is_ok());
+
+        let mut wrong_direction = native_subscribe.clone();
+        if let Some(pb::agent_monitor_envelope::Frame::SubscribeRequest(value)) =
+            wrong_direction.frame.as_mut()
+        {
+            value.direction = pb::AgentDirection::HostToObserver as i32;
+        }
+        assert!(encode_agent_envelope(&wrong_direction).is_err());
+
+        let mut missing_decide = native_subscribe.clone();
+        if let Some(pb::agent_monitor_envelope::Frame::SubscribeRequest(value)) =
+            missing_decide.frame.as_mut()
+        {
+            value.scopes = vec![APPROVAL_READ_SCOPE.into()];
+        }
+        assert!(encode_agent_envelope(&missing_decide).is_err());
+
+        let mut extra_scope = native_subscribe.clone();
+        if let Some(pb::agent_monitor_envelope::Frame::SubscribeRequest(value)) =
+            extra_scope.frame.as_mut()
+        {
+            value.scopes.push(STATUS_READ_SCOPE.into());
+        }
+        assert!(encode_agent_envelope(&extra_scope).is_err());
+
+        let metadata_subscribe = approval_envelope(
+            61,
+            pb::agent_monitor_envelope::Frame::SubscribeRequest(
+                pb::AgentSubscriptionRequest {
+                    device_id: "observer-1".into(),
+                    direction: pb::AgentDirection::HostToObserver as i32,
+                    purpose: pb::AgentPurpose::StatusProjection as i32,
+                    expected_revision: 0,
+                    expires_at_ms: 50_000,
+                    scopes: vec![
+                        STATUS_READ_SCOPE.into(),
+                        METADATA_READ_SCOPE.into(),
+                    ],
+                    nonce: vec![8; 16],
+                },
+            ),
+        );
+        assert!(encode_agent_envelope(&metadata_subscribe).is_ok());
+        assert!(validate_frame_features(
+            metadata_subscribe.frame.as_ref().unwrap(),
+            M1_READ_ONLY_FEATURES
+        )
+        .is_err());
+        assert!(validate_frame_features(
+            metadata_subscribe.frame.as_ref().unwrap(),
+            R8_READ_ONLY_FEATURES
+        )
+        .is_ok());
+
+        let native_grant = approval_envelope(
+            62,
+            pb::agent_monitor_envelope::Frame::SubscriptionGrant(
+                pb::AgentSubscriptionGrant {
+                    accepted: true,
+                    reason_code: String::new(),
+                    grant_id: "grant-1".into(),
+                    subject_device_id: "observer-1".into(),
+                    issuer_device_id: "host-1".into(),
+                    direction: pb::AgentDirection::ObserverToHost as i32,
+                    purpose: pb::AgentPurpose::NativeAction as i32,
+                    revision: 1,
+                    issued_at_ms: 1_000,
+                    expires_at_ms: 50_000,
+                    scopes: vec![
+                        APPROVAL_DECIDE_SCOPE.into(),
+                        APPROVAL_READ_SCOPE.into(),
+                    ],
+                },
+            ),
+        );
+        assert!(encode_agent_envelope(&native_grant).is_ok());
+        let frame = native_grant.frame.as_ref().unwrap();
+        assert!(validate_frame_features(frame, M1_READ_ONLY_FEATURES).is_err());
+        assert!(validate_frame_features(frame, R8_READ_ONLY_FEATURES).is_ok());
+
+        let mut wrong_scope = native_grant.clone();
+        if let Some(pb::agent_monitor_envelope::Frame::SubscriptionGrant(value)) =
+            wrong_scope.frame.as_mut()
+        {
+            value.scopes = vec![APPROVAL_DECIDE_SCOPE.into()];
+        }
+        assert!(encode_agent_envelope(&wrong_scope).is_err());
+
+        let mut wrong_direction = native_grant.clone();
+        if let Some(pb::agent_monitor_envelope::Frame::SubscriptionGrant(value)) =
+            wrong_direction.frame.as_mut()
+        {
+            value.direction = pb::AgentDirection::HostToObserver as i32;
+        }
+        assert!(encode_agent_envelope(&wrong_direction).is_err());
+
+        let metadata_grant = approval_envelope(
+            63,
+            pb::agent_monitor_envelope::Frame::SubscriptionGrant(
+                pb::AgentSubscriptionGrant {
+                    accepted: true,
+                    reason_code: String::new(),
+                    grant_id: "grant-2".into(),
+                    subject_device_id: "observer-1".into(),
+                    issuer_device_id: "host-1".into(),
+                    direction: pb::AgentDirection::HostToObserver as i32,
+                    purpose: pb::AgentPurpose::StatusProjection as i32,
+                    revision: 1,
+                    issued_at_ms: 1_000,
+                    expires_at_ms: 50_000,
+                    scopes: vec![METADATA_READ_SCOPE.into()],
+                },
+            ),
+        );
+        assert!(encode_agent_envelope(&metadata_grant).is_ok());
+        assert!(validate_frame_features(
+            metadata_grant.frame.as_ref().unwrap(),
+            M1_READ_ONLY_FEATURES
+        )
+        .is_err());
+        assert!(validate_frame_features(
+            metadata_grant.frame.as_ref().unwrap(),
+            R8_READ_ONLY_FEATURES
+        )
+        .is_ok());
     }
 }

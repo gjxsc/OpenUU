@@ -74,6 +74,14 @@ final class AgentMonitorPanelModel: ObservableObject {
     @Published private(set) var hostRuntimeObservation: AgentMonitorRuntimeObservation?
     @Published private(set) var observerRuntimeObservation: AgentMonitorRuntimeObservation?
     @Published private(set) var pendingHostSubscription: AgentMonitorPendingSubscription?
+    @Published private(set) var hostDisplayAliases: [String: String] = [:]
+    @Published private(set) var viewedEndedTaskKeys: Set<String> = []
+    @Published private(set) var handledPendingTaskKeys: Set<String> = []
+    @Published private(set) var runningHostSources: [String: Set<AgentMonitorSource>] = [:]
+    @Published private(set) var selectedHostKey: String?
+    @Published private(set) var selectedAgentSource: AgentMonitorSource?
+    @Published private(set) var pendingApprovalGrant: AgentMonitorPendingApprovalGrant?
+    @Published private(set) var approvalItems: [AgentMonitorApprovalItem] = []
     @Published var observerTarget: String = ""
     @Published var observerPortText: String = "39481"
     @Published var observerPIN: String = ""
@@ -96,6 +104,10 @@ final class AgentMonitorPanelModel: ObservableObject {
     var connectObserverHandler: ((AgentMonitorObserverConnectionRequest) -> AgentMonitorRuntimeActionResult)?
     var disconnectObserverHandler: (() -> AgentMonitorRuntimeActionResult)?
     var refreshRuntimeHandler: (() -> AgentMonitorRuntimeActionResult)?
+    var approveApprovalGrantHandler: (() -> AgentMonitorRuntimeActionResult)?
+    var rejectApprovalGrantHandler: (() -> AgentMonitorRuntimeActionResult)?
+    var requestObserverApprovalGrantHandler: ((UInt64) -> AgentMonitorRuntimeActionResult)?
+    var sendApprovalDecisionHandler: ((AgentMonitorApprovalDecisionPayload) -> AgentMonitorRuntimeActionResult)?
 
     private var hasAppliedDelta = false
     private var hostAuthorizationIDs: Set<String> = []
@@ -249,6 +261,8 @@ final class AgentMonitorPanelModel: ObservableObject {
                 return true
             }
             let searchable = [
+                task.displayProjectName,
+                task.displayTaskName,
                 task.projectAlias,
                 task.sessionAlias,
                 task.hostAlias,
@@ -289,6 +303,468 @@ final class AgentMonitorPanelModel: ObservableObject {
             )
     }
 
+    // MARK: - Controlled Host → Coding Agent → Task Hierarchy
+
+    var hasActiveTaskFilters: Bool {
+        !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || sourceFilter != nil
+            || unreadOnly
+    }
+
+    /// Controlled hosts (authorized Observer hosts + hosts with active task
+    /// projections) with their currently started Coding Agents and highlight
+    /// counts. `filtered` applies the search/source/unread filters used by the
+    /// Tasks tab; the Sources tab uses the unfiltered view.
+    func hostSummaries(filtered: Bool) -> [AgentMonitorHostSummary] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let tasks = snapshot.tasks.filter { task in
+            if filtered {
+                return taskMatchesCurrentFilters(task, query: query)
+            }
+            return task.resolution == .active
+        }
+        let authorizedHostKeys = Set(
+            snapshot.authorizations.compactMap { authorization -> String? in
+                guard authorization.runtimeRole == .observer,
+                      authorization.isValid(at: referenceTime),
+                      !authorization.hostAlias.isEmpty else {
+                    return nil
+                }
+                return authorization.hostAlias
+            }
+        )
+        var hostKeys = authorizedHostKeys
+        hostKeys.formUnion(runningHostSources.keys)
+        for task in tasks where !task.hostAlias.isEmpty {
+            hostKeys.insert(task.hostAlias)
+        }
+
+        var summaries: [AgentMonitorHostSummary] = []
+        summaries.reserveCapacity(hostKeys.count)
+        for hostKey in hostKeys {
+            let hostTasks = tasks.filter { $0.hostAlias == hostKey }
+            let displayName = displayHostName(forHostAlias: hostKey)
+            var agents: [AgentMonitorAgentSummary] = []
+            var includedTasks: [AgentMonitorTask] = []
+            let runningSources = runningHostSources[hostKey] ?? []
+            for source in AgentMonitorSource.allCases where runningSources.contains(source) {
+                let sourceTasks = hostTasks.filter { $0.source == source }
+                if filtered && hasActiveTaskFilters && sourceTasks.isEmpty {
+                    continue
+                }
+                includedTasks.append(contentsOf: sourceTasks)
+                agents.append(
+                    AgentMonitorAgentSummary(
+                        hostKey: hostKey,
+                        hostDisplayName: displayName,
+                        source: source,
+                        taskCount: sourceTasks.count,
+                        highlights: highlightCounts(for: sourceTasks),
+                        latestUpdatedAt: sourceTasks.map(\.updatedAt).max() ?? .distantPast
+                    )
+                )
+            }
+            agents.sort { lhs, rhs in
+                let lhsPriority = Self.highlightPriority(lhs.highlights)
+                let rhsPriority = Self.highlightPriority(rhs.highlights)
+                if lhsPriority != rhsPriority {
+                    return lhsPriority < rhsPriority
+                }
+                if lhs.latestUpdatedAt != rhs.latestUpdatedAt {
+                    return lhs.latestUpdatedAt > rhs.latestUpdatedAt
+                }
+                return lhs.source.rawValue < rhs.source.rawValue
+            }
+            if filtered && hasActiveTaskFilters && agents.isEmpty {
+                let hostNameMatches = !query.isEmpty
+                    && (displayName.lowercased().contains(query)
+                        || hostKey.lowercased().contains(query))
+                guard hostNameMatches else {
+                    continue
+                }
+            }
+            let totals = agents.reduce(AgentMonitorHighlightCounts()) { $0 + $1.highlights }
+            summaries.append(
+                AgentMonitorHostSummary(
+                    hostKey: hostKey,
+                    displayName: displayName,
+                    agents: agents,
+                    highlights: totals,
+                    latestUpdatedAt: includedTasks.map(\.updatedAt).max(),
+                    isAuthorized: authorizedHostKeys.contains(hostKey)
+                )
+            )
+        }
+        summaries.sort { lhs, rhs in
+            let lhsPriority = Self.highlightPriority(lhs.highlights)
+            let rhsPriority = Self.highlightPriority(rhs.highlights)
+            if lhsPriority != rhsPriority {
+                return lhsPriority < rhsPriority
+            }
+            let lhsLatest = lhs.latestUpdatedAt ?? .distantPast
+            let rhsLatest = rhs.latestUpdatedAt ?? .distantPast
+            if lhsLatest != rhsLatest {
+                return lhsLatest > rhsLatest
+            }
+            return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
+        }
+        return summaries
+    }
+
+    func updateRunningApps(
+        deviceID: String,
+        apps: [AgentMonitorRunningApp]
+    ) {
+        let trimmed = deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return
+        }
+        updateRunningApps(
+            hostKey: AgentMonitorRuntimeAlias.host(trimmed),
+            apps: apps
+        )
+    }
+
+    func updateRunningApps(
+        hostKey: String,
+        apps: [AgentMonitorRunningApp]
+    ) {
+        let sources = Set(
+            apps.compactMap(AgentMonitorRunningAppClassifier.source(for:))
+        )
+        guard runningHostSources[hostKey] != sources else {
+            return
+        }
+        if sources.isEmpty {
+            runningHostSources.removeValue(forKey: hostKey)
+        } else {
+            runningHostSources[hostKey] = sources
+        }
+        reconcileHierarchyNavigation(tasks: snapshot.tasks)
+    }
+
+    func clearRunningApps(deviceID: String) {
+        let trimmed = deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return
+        }
+        let hostKey = AgentMonitorRuntimeAlias.host(trimmed)
+        guard runningHostSources.removeValue(forKey: hostKey) != nil else {
+            return
+        }
+        reconcileHierarchyNavigation(tasks: snapshot.tasks)
+    }
+
+    var controlledHostSummaries: [AgentMonitorHostSummary] {
+        hostSummaries(filtered: false)
+    }
+
+    var filteredHostSummaries: [AgentMonitorHostSummary] {
+        hostSummaries(filtered: true)
+    }
+
+    func agentSummary(
+        hostKey: String,
+        source: AgentMonitorSource
+    ) -> AgentMonitorAgentSummary? {
+        hostSummaries(filtered: false)
+            .first(where: { $0.hostKey == hostKey })?
+            .agents
+            .first(where: { $0.source == source })
+    }
+
+    func displayHostName(forHostAlias alias: String) -> String {
+        if let mapping = snapshot.authorizations.first(where: {
+            $0.runtimeRole == .observer && $0.hostAlias == alias
+        }),
+            let deviceID = mapping.hostDeviceID,
+            let mapped = hostDisplayAliases[deviceID],
+            !mapped.isEmpty {
+            return mapped
+        }
+        if let mapped = hostDisplayAliases[alias], !mapped.isEmpty {
+            return mapped
+        }
+        return alias
+    }
+
+    func registerHostDisplayAlias(deviceID: String, alias: String) {
+        let trimmedID = deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty else {
+            return
+        }
+        let normalized = alias
+            .components(separatedBy: .newlines)
+            .joined(separator: " ")
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+        guard !normalized.isEmpty,
+              normalized.count <= 80 else {
+            return
+        }
+        guard hostDisplayAliases[trimmedID] != normalized else {
+            return
+        }
+        hostDisplayAliases[trimmedID] = normalized
+    }
+
+    func hierarchyTasks(
+        hostKey: String,
+        source: AgentMonitorSource,
+        group: AgentMonitorTaskGroup? = nil
+    ) -> [AgentMonitorTask] {
+        let targetGroup = group ?? selectedGroup
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = snapshot.tasks.filter { task in
+            guard task.hostAlias == hostKey,
+                  task.source == source,
+                  taskMatchesCurrentFilters(task, query: query),
+                  task.group == targetGroup else {
+                return false
+            }
+            return true
+        }
+        return filtered.sorted { lhs, rhs in
+            if targetGroup == .pending, lhs.phase != rhs.phase {
+                if lhs.phase == .waitingApproval {
+                    return true
+                }
+                if rhs.phase == .waitingApproval {
+                    return false
+                }
+            }
+            if lhs.updatedAt != rhs.updatedAt {
+                return lhs.updatedAt > rhs.updatedAt
+            }
+            return lhs.id < rhs.id
+        }
+    }
+
+    func openHost(_ hostKey: String) {
+        guard controlledHostSummaries.contains(where: { $0.hostKey == hostKey }) else {
+            return
+        }
+        selectedHostKey = hostKey
+        selectedAgentSource = nil
+        selectedTaskID = nil
+    }
+
+    func openAgent(hostKey: String, source: AgentMonitorSource) {
+        guard let host = controlledHostSummaries.first(where: { $0.hostKey == hostKey }),
+              host.agents.contains(where: { $0.source == source }) else {
+            return
+        }
+        selectedHostKey = hostKey
+        selectedAgentSource = source
+        selectedTaskID = nil
+        selectPreferredGroupForSelectedAgent()
+    }
+
+    func navigateToControlledHosts() {
+        selectedHostKey = nil
+        selectedAgentSource = nil
+        selectedTaskID = nil
+    }
+
+    func navigateToHostAgents() {
+        selectedAgentSource = nil
+        selectedTaskID = nil
+    }
+
+    func hasUnseenEndedHighlight(_ task: AgentMonitorTask) -> Bool {
+        task.resolution == .active
+            && task.group == .ended
+            && !viewedEndedTaskKeys.contains(endedHighlightKey(for: task))
+    }
+
+    func hasPendingHighlight(_ task: AgentMonitorTask) -> Bool {
+        task.resolution == .active
+            && task.group == .pending
+            && !handledPendingTaskKeys.contains(pendingHighlightKey(for: task))
+    }
+
+    func highlights(for task: AgentMonitorTask) -> [AgentMonitorTaskHighlight] {
+        guard task.resolution == .active else {
+            return []
+        }
+        if hasPendingHighlight(task) {
+            return [.pending]
+        }
+        if task.group == .running {
+            return [.running]
+        }
+        if hasUnseenEndedHighlight(task) {
+            return [.ended]
+        }
+        return []
+    }
+
+    func highlightCounts(for tasks: [AgentMonitorTask]) -> AgentMonitorHighlightCounts {
+        var counts = AgentMonitorHighlightCounts()
+        for task in tasks where task.resolution == .active {
+            if hasPendingHighlight(task) {
+                counts.pending += 1
+            } else if task.group == .running {
+                counts.running += 1
+            } else if hasUnseenEndedHighlight(task) {
+                counts.ended += 1
+            }
+        }
+        return counts
+    }
+
+    /// Marks a pending task as handled (for example after a remote approval
+    /// decision was applied) so its yellow highlight clears immediately.
+    func markPendingTaskHandled(
+        _ taskID: String,
+        matchingTurnID turnID: String? = nil
+    ) {
+        for task in snapshot.tasks where task.group == .pending {
+            let matchesID = task.id == taskID
+            let matchesTurn = turnID.map { expected in
+                task.turns.contains(where: { $0.id == expected })
+            } ?? false
+            if matchesID || matchesTurn {
+                handledPendingTaskKeys.insert(pendingHighlightKey(for: task))
+            }
+        }
+    }
+
+    private func taskMatchesCurrentFilters(
+        _ task: AgentMonitorTask,
+        query: String
+    ) -> Bool {
+        guard task.resolution == .active else {
+            return false
+        }
+        if let sourceFilter, task.source != sourceFilter {
+            return false
+        }
+        if unreadOnly && !unreadTaskIDs.contains(task.id) {
+            return false
+        }
+        guard !query.isEmpty else {
+            return true
+        }
+        let hostName = displayHostName(forHostAlias: task.hostAlias)
+        let searchable = [
+            task.displayProjectName,
+            task.displayTaskName,
+            task.projectAlias,
+            task.sessionAlias,
+            hostName,
+            task.hostAlias,
+            task.source.displayName,
+            task.phase.displayName,
+            task.confidence.displayName,
+            task.waitReason?.displayName ?? "",
+            task.resolution.displayName,
+        ]
+        return searchable.contains { $0.lowercased().contains(query) }
+    }
+
+    private func endedHighlightKey(for task: AgentMonitorTask) -> String {
+        let updatedMS = Int64((task.updatedAt.timeIntervalSince1970 * 1_000).rounded())
+        return "\(task.id)|\(updatedMS)|\(task.phase.rawValue)"
+    }
+
+    private func pendingHighlightKey(for task: AgentMonitorTask) -> String {
+        endedHighlightKey(for: task)
+    }
+
+    private func recordTaskViewed(_ task: AgentMonitorTask) {
+        guard hasUnseenEndedHighlight(task) else {
+            return
+        }
+        viewedEndedTaskKeys.insert(endedHighlightKey(for: task))
+    }
+
+    private func reconcileHighlightTracking(tasks: [AgentMonitorTask]) {
+        let endedKeys = Set(
+            tasks
+                .filter { $0.resolution == .active && $0.group == .ended }
+                .map(endedHighlightKey)
+        )
+        viewedEndedTaskKeys.formIntersection(endedKeys)
+        let pendingKeys = Set(
+            tasks
+                .filter { $0.resolution == .active && $0.group == .pending }
+                .map(pendingHighlightKey)
+        )
+        handledPendingTaskKeys.formIntersection(pendingKeys)
+    }
+
+    private func reconcileHierarchyNavigation(tasks: [AgentMonitorTask]) {
+        guard let hostKey = selectedHostKey else {
+            return
+        }
+        let authorizedHostKeys = Set(
+            snapshot.authorizations.compactMap { authorization -> String? in
+                guard authorization.runtimeRole == .observer,
+                      authorization.isValid(at: referenceTime),
+                      !authorization.hostAlias.isEmpty else {
+                    return nil
+                }
+                return authorization.hostAlias
+            }
+        )
+        let taskHostKeys = Set(
+            tasks
+                .filter { $0.resolution == .active }
+                .map(\.hostAlias)
+        )
+        let runningHostKeys = Set(runningHostSources.keys)
+        if !authorizedHostKeys
+            .union(taskHostKeys)
+            .union(runningHostKeys)
+            .contains(hostKey) {
+            navigateToControlledHosts()
+            return
+        }
+        guard let source = selectedAgentSource else {
+            return
+        }
+        let agentStillPresent = runningHostSources[hostKey]?.contains(source) == true
+        if !agentStillPresent {
+            selectedAgentSource = nil
+            selectedTaskID = nil
+        }
+    }
+
+    private func selectPreferredGroupForSelectedAgent() {
+        guard let hostKey = selectedHostKey,
+              let source = selectedAgentSource else {
+            return
+        }
+        let agentTasks = snapshot.tasks.filter {
+            $0.resolution == .active
+                && $0.hostAlias == hostKey
+                && $0.source == source
+        }
+        if agentTasks.contains(where: { $0.group == selectedGroup }) {
+            return
+        }
+        if let fallback = [AgentMonitorTaskGroup.pending, .running, .abnormal, .ended]
+            .first(where: { group in agentTasks.contains { $0.group == group } }) {
+            selectedGroup = fallback
+        }
+    }
+
+    private static func highlightPriority(
+        _ counts: AgentMonitorHighlightCounts
+    ) -> Int {
+        if counts.pending > 0 {
+            return 0
+        }
+        if counts.running > 0 {
+            return 1
+        }
+        if counts.ended > 0 {
+            return 2
+        }
+        return 3
+    }
+
     func taskCount(forAuthorization authorizationID: String) -> Int {
         snapshot.tasks.filter { $0.authorizationID == authorizationID && $0.resolution == .active }.count
     }
@@ -312,6 +788,314 @@ final class AgentMonitorPanelModel: ObservableObject {
         task.supportedLocalActions(isUnread: isTaskUnread(task.id))
     }
 
+    // MARK: - Approval Grant & Remote Approval Items
+
+    var activeApprovalGrant: AgentMonitorAuthorization? {
+        snapshot.authorizations.first { authorization in
+            authorization.purpose == .nativeAction
+                && authorization.direction == .observerToHost
+                && authorization.runtimeRole == .observer
+                && authorization.revokedAt == nil
+                && referenceTime < authorization.expiresAt
+                && authorization.scopes.contains("approval.read")
+                && authorization.scopes.contains("approval.decide")
+        }
+    }
+
+    var hasActiveApprovalGrant: Bool {
+        activeApprovalGrant != nil
+    }
+
+    var canRequestObserverApprovalGrant: Bool {
+        guard let status = observerRuntimeObservation?.status,
+              status.connected,
+              status.logicalOpen,
+              status.authorized,
+              !hasActiveApprovalGrant,
+              let features = status.negotiatedFeatures else {
+            return false
+        }
+        return (features & (1 << 7)) != 0
+    }
+
+    var actionableApprovalItems: [AgentMonitorApprovalItem] {
+        approvalItems.filter { $0.isActionable(at: referenceTime) }
+    }
+
+    var pendingApprovalGrantIsActive: Bool {
+        pendingApprovalGrant?.isActive(at: referenceTime) ?? false
+    }
+
+    @discardableResult
+    func applyHostPendingApprovalGrantJSON(
+        _ json: String?,
+        now: Date = Date()
+    ) -> Bool {
+        let decoded: AgentMonitorPendingApprovalGrant?
+        if let json,
+           let data = json.data(using: .utf8),
+           json.utf8.count <= 16 * 1024 {
+            decoded = try? JSONDecoder().decode(
+                AgentMonitorPendingApprovalGrant.self,
+                from: data
+            )
+        } else {
+            decoded = nil
+        }
+        let next = decoded.flatMap { $0.isActive(at: now) ? $0 : nil }
+        guard next != pendingApprovalGrant else {
+            return false
+        }
+        let wasPending = pendingApprovalGrant != nil
+        pendingApprovalGrant = next
+        referenceTime = max(referenceTime, now)
+        if next != nil, !wasPending {
+            setBanner(
+                .info,
+                "观察端请求远程审批授权（仅审批内容，最长 4 分钟）；请在“授权”中批准或拒绝。"
+            )
+        }
+        return true
+    }
+
+    @discardableResult
+    func approvePendingApprovalGrant() -> Bool {
+        guard let pending = pendingApprovalGrant,
+              pending.isActive(at: referenceTime) else {
+            setBanner(.error, "审批授权请求已失效，未执行批准。")
+            return false
+        }
+        guard let approveApprovalGrantHandler else {
+            setBanner(.error, "Agent 运行时尚未就绪，未执行批准。")
+            return false
+        }
+        let result = approveApprovalGrantHandler()
+        if result.succeeded {
+            pendingApprovalGrant = nil
+            setBanner(.info, result.message)
+        } else {
+            setBanner(.error, result.message)
+        }
+        return result.succeeded
+    }
+
+    @discardableResult
+    func rejectPendingApprovalGrant() -> Bool {
+        guard pendingApprovalGrant != nil else {
+            setBanner(.error, "没有待处理的审批授权请求。")
+            return false
+        }
+        guard let rejectApprovalGrantHandler else {
+            setBanner(.error, "Agent 运行时尚未就绪，未执行拒绝。")
+            return false
+        }
+        let result = rejectApprovalGrantHandler()
+        if result.succeeded {
+            pendingApprovalGrant = nil
+            setBanner(.info, result.message)
+        } else {
+            setBanner(.error, result.message)
+        }
+        return result.succeeded
+    }
+
+    @discardableResult
+    func requestObserverApprovalGrant(
+        ttlMS: UInt64 = 240_000
+    ) -> AgentMonitorRuntimeActionResult {
+        guard let requestObserverApprovalGrantHandler else {
+            let result = AgentMonitorRuntimeActionResult.failure(
+                "Agent 观察端运行时尚未就绪，未申请审批授权。"
+            )
+            setBanner(.error, result.message)
+            return result
+        }
+        let result = requestObserverApprovalGrantHandler(ttlMS)
+        if result.succeeded {
+            setBanner(.info, result.message)
+        } else {
+            setBanner(.error, result.message)
+        }
+        return result
+    }
+
+    @discardableResult
+    func upsertApprovalRequest(
+        _ rawRequest: AgentMonitorApprovalRequest
+    ) -> Bool {
+        guard !approvalItems.contains(where: { $0.id == rawRequest.approvalID }) else {
+            return false
+        }
+        let request = enrichedApprovalRequest(rawRequest)
+        approvalItems.insert(
+            AgentMonitorApprovalItem(request: request),
+            at: 0
+        )
+        if approvalItems.count > 24 {
+            approvalItems.removeLast(approvalItems.count - 24)
+        }
+        return true
+    }
+
+    func beginApprovalDecision(
+        _ approvalID: String,
+        choice: AgentMonitorApprovalChoice
+    ) -> Bool {
+        guard let index = approvalItems.firstIndex(where: { $0.id == approvalID }),
+              approvalItems[index].isActionable(at: referenceTime) else {
+            return false
+        }
+        approvalItems[index].state = .confirming(choice)
+        return true
+    }
+
+    func cancelApprovalDecision(_ approvalID: String) {
+        guard let index = approvalItems.firstIndex(where: { $0.id == approvalID }),
+              approvalItems[index].isPendingConfirmation else {
+            return
+        }
+        approvalItems[index].state = .pending
+    }
+
+    @discardableResult
+    func confirmApprovalDecision(
+        _ approvalID: String
+    ) -> AgentMonitorRuntimeActionResult {
+        guard let index = approvalItems.firstIndex(where: { $0.id == approvalID }) else {
+            return .failure("审批请求已不存在。")
+        }
+        guard case .confirming(let choice) = approvalItems[index].state else {
+            return .failure("请先选择批准或拒绝，再确认。")
+        }
+        let request = approvalItems[index].request
+        guard !request.isExpired(at: referenceTime) else {
+            approvalItems[index].state = .localFailure("审批请求已过期，未发送决定。")
+            return .failure("审批请求已过期，未发送决定。")
+        }
+        guard hasActiveApprovalGrant else {
+            let message = "远程审批授权无效或已过期，未发送决定；请重新申请授权。"
+            approvalItems[index].state = .localFailure(message)
+            return .failure(message)
+        }
+        guard let sendApprovalDecisionHandler else {
+            let message = "Agent 观察端运行时尚未就绪，未发送决定。"
+            approvalItems[index].state = .localFailure(message)
+            return .failure(message)
+        }
+        let payload = AgentMonitorApprovalDecisionPayload(
+            approvalID: approvalID,
+            expectedRevision: request.revision,
+            choice: choice,
+            idempotencyKey: "apr-\(UUID().uuidString.lowercased())"
+        )
+        approvalItems[index].state = .sending(choice)
+        let result = sendApprovalDecisionHandler(payload)
+        if !result.succeeded {
+            approvalItems[index].state = .localFailure(result.message)
+        }
+        return result
+    }
+
+    func applyApprovalResult(_ result: AgentMonitorApprovalResult) {
+        guard let index = approvalItems.firstIndex(where: { $0.id == result.approvalID }) else {
+            return
+        }
+        if let choice = result.choice {
+            approvalItems[index].state = .resolved(
+                choice: choice,
+                status: result.status
+            )
+        } else {
+            approvalItems[index].state = .localFailure(
+                "收到缺少决定的审批回执：\(result.status.displayName)"
+            )
+        }
+        if result.status.isApplied {
+            let request = approvalItems[index].request
+            markPendingTaskHandled(
+                request.taskID,
+                matchingTurnID: request.turnID
+            )
+        }
+    }
+
+    func withdrawApprovalRequest(approvalID: String, reasonCode: String) {
+        guard let index = approvalItems.firstIndex(where: { $0.id == approvalID }),
+              !approvalItems[index].isResolved else {
+            return
+        }
+        let reason = reasonCode.isEmpty ? "远端已撤回" : "远端已撤回（\(reasonCode)）"
+        approvalItems[index].state = .localFailure(reason)
+    }
+
+    func dismissApprovalItem(_ approvalID: String) {
+        guard let index = approvalItems.firstIndex(where: { $0.id == approvalID }),
+              !approvalItems[index].isPendingConfirmation,
+              !approvalItems[index].isSending else {
+            return
+        }
+        approvalItems.remove(at: index)
+    }
+
+    private func enrichedApprovalRequest(
+        _ request: AgentMonitorApprovalRequest
+    ) -> AgentMonitorApprovalRequest {
+        var projectLabel = request.projectLabel
+        var taskLabel = request.taskLabel
+        if projectLabel == nil || taskLabel == nil,
+           let matched = matchingTask(for: request) {
+            let project = matched.projectLabel
+                ?? matched.projectAlias
+            let task = matched.taskLabel
+                ?? matched.sessionAlias
+            if projectLabel == nil,
+               case .valid(let label) = AgentMonitorCodexMetadataStore.validateDisplayLabel(project) {
+                projectLabel = label
+            }
+            if taskLabel == nil,
+               case .valid(let label) = AgentMonitorCodexMetadataStore.validateDisplayLabel(task) {
+                taskLabel = label
+            }
+        }
+        let fallbackHost = request.hostAlias ?? snapshot.authorizations.first { authorization in
+            authorization.runtimeRole == .observer
+                && authorization.isValid(at: referenceTime)
+        }.map { displayHostName(forHostAlias: $0.hostAlias) }
+        let hostAlias: String?
+        if let fallbackHost,
+           case .valid(let label) = AgentMonitorCodexMetadataStore.validateDisplayLabel(fallbackHost) {
+            hostAlias = label
+        } else {
+            hostAlias = nil
+        }
+        return AgentMonitorApprovalRequest(
+            approvalID: request.approvalID,
+            taskID: request.taskID,
+            turnID: request.turnID,
+            itemID: request.itemID,
+            kind: request.kind,
+            title: request.title,
+            detail: request.detail,
+            revision: request.revision,
+            createdAtMS: request.createdAtMS,
+            expiresAtMS: request.expiresAtMS,
+            projectLabel: projectLabel,
+            taskLabel: taskLabel,
+            hostAlias: hostAlias
+        )
+    }
+
+    private func matchingTask(
+        for request: AgentMonitorApprovalRequest
+    ) -> AgentMonitorTask? {
+        if let direct = snapshot.tasks.first(where: { $0.id == request.taskID }) {
+            return direct
+        }
+        return snapshot.tasks.first { task in
+            task.turns.contains(where: { $0.id == request.turnID })
+        }
+    }
+
     // MARK: - UI Selection & Filters
 
     func selectSection(_ section: AgentMonitorPanelSection) {
@@ -326,7 +1110,9 @@ final class AgentMonitorPanelModel: ObservableObject {
         if let selectedTask, selectedTask.group != group {
             selectedTaskID = nil
         }
-        selectFirstAvailableTaskInCurrentGroup(clearUnread: false)
+        if !isTaskHierarchyLeafActive {
+            selectFirstAvailableTaskInCurrentGroup(clearUnread: false)
+        }
     }
 
     func selectTask(_ taskID: String?) {
@@ -340,6 +1126,7 @@ final class AgentMonitorPanelModel: ObservableObject {
         }
         selectedTaskID = task.id
         unreadTaskIDs.remove(task.id)
+        recordTaskViewed(task)
         banner = nil
     }
 
@@ -512,6 +1299,16 @@ final class AgentMonitorPanelModel: ObservableObject {
             activeOverlay = nil
             return true
         }
+        if selectedAgentSource != nil {
+            selectedAgentSource = nil
+            selectedTaskID = nil
+            return true
+        }
+        if selectedHostKey != nil {
+            selectedHostKey = nil
+            selectedTaskID = nil
+            return true
+        }
         return false
     }
 
@@ -544,6 +1341,7 @@ final class AgentMonitorPanelModel: ObservableObject {
     func tick(now: Date = Date()) {
         referenceTime = now
         revalidateUnread(at: now)
+        reconcileHierarchyNavigation(tasks: snapshot.tasks)
     }
 
     private func revalidateUnread(at now: Date) {
@@ -594,6 +1392,8 @@ final class AgentMonitorPanelModel: ObservableObject {
     private func focusTask(_ task: AgentMonitorTask) {
         selectedSection = .tasks
         selectedGroup = task.group
+        selectedHostKey = task.hostAlias
+        selectedAgentSource = task.source
         selectedTaskID = task.id
         searchText = ""
         unreadOnly = false
@@ -602,6 +1402,7 @@ final class AgentMonitorPanelModel: ObservableObject {
         activeOverlay = nil
         banner = nil
         unreadTaskIDs.remove(task.id)
+        recordTaskViewed(task)
     }
 
     // MARK: - Screen Lock Privacy
@@ -930,7 +1731,8 @@ final class AgentMonitorPanelModel: ObservableObject {
             isMuted: existing?.isMuted ?? false,
             revokedAt: revokedAt,
             revokedReason: record.revokeReason,
-            runtimeRole: role
+            runtimeRole: role,
+            hostDeviceID: role == .observer ? record.issuerDeviceID : nil
         )
     }
 
@@ -1286,6 +2088,7 @@ final class AgentMonitorPanelModel: ObservableObject {
         hasAppliedDelta = false
         requiresSnapshotRebuild = false
         mutedTaskIDs.formIntersection(Set(mergedTasks.map(\.id)))
+        reconcileHighlightTracking(tasks: mergedTasks)
 
         let validActionableIDs = Set(
             AgentMonitorActionableBadge.actionableTasks(
@@ -1305,6 +2108,7 @@ final class AgentMonitorPanelModel: ObservableObject {
         }
         unreadTaskIDs = reconciledUnread
         reconcileConfirmationAndOverlay(now: now)
+        reconcileHierarchyNavigation(tasks: mergedTasks)
         autoSelectVisibleGroupIfNeeded(
             tasks: mergedTasks,
             shouldSwitchWhenCurrentGroupEmpty: previousTaskIDs.isEmpty
@@ -1448,7 +2252,9 @@ final class AgentMonitorPanelModel: ObservableObject {
         requiresSnapshotRebuild = false
         referenceTime = now
         mutedTaskIDs.formIntersection(Set(updated.tasks.map(\.id)))
+        reconcileHighlightTracking(tasks: updated.tasks)
         reconcileConfirmationAndOverlay(now: now)
+        reconcileHierarchyNavigation(tasks: updated.tasks)
         autoSelectVisibleGroupIfNeeded(
             tasks: updated.tasks,
             shouldSwitchWhenCurrentGroupEmpty: previousSelectedGroupHadTasks
@@ -1547,7 +2353,7 @@ final class AgentMonitorPanelModel: ObservableObject {
                 || !(selectedTask.map { $0.group == selectedGroup } ?? false) else {
             return
         }
-        let first = visibleTasks(for: selectedGroup).first
+        let first = contextVisibleTasks(for: selectedGroup).first
         selectedTaskID = first?.id
         if clearUnread, let id = selectedTaskID {
             unreadTaskIDs.remove(id)
@@ -1556,9 +2362,45 @@ final class AgentMonitorPanelModel: ObservableObject {
 
     private func ensureSelectionAvailable(clearUnread: Bool) {
         if let selectedTask, selectedTask.group == selectedGroup {
-            return
+            if let leaf = leafVisibleTasks(for: selectedGroup) {
+                if leaf.contains(where: { $0.id == selectedTask.id }) {
+                    return
+                }
+            } else {
+                return
+            }
         }
         selectedTaskID = nil
+        guard !isTaskHierarchyLeafActive else {
+            return
+        }
         selectFirstAvailableTaskInCurrentGroup(clearUnread: clearUnread)
+    }
+
+    private var isTaskHierarchyLeafActive: Bool {
+        selectedHostKey != nil && selectedAgentSource != nil
+    }
+
+    private func leafVisibleTasks(
+        for group: AgentMonitorTaskGroup
+    ) -> [AgentMonitorTask]? {
+        guard let hostKey = selectedHostKey,
+              let source = selectedAgentSource else {
+            return nil
+        }
+        return hierarchyTasks(
+            hostKey: hostKey,
+            source: source,
+            group: group
+        )
+    }
+
+    private func contextVisibleTasks(
+        for group: AgentMonitorTaskGroup
+    ) -> [AgentMonitorTask] {
+        if let leaf = leafVisibleTasks(for: group), !leaf.isEmpty {
+            return leaf
+        }
+        return visibleTasks(for: group)
     }
 }
