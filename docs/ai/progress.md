@@ -11,6 +11,15 @@
 - 计数口径：r10 当前候选 `AgentMonitorEntryTests` **20 组**（既有 20 组断言内新增“全部”顺序、跨 Agent 计数、筛选/搜索/未读、选择保持与自动补选断言）、`AgentMonitorApprovalTests` **7 组**、`AgentMonitorCodexCollectorTests` **10 passed / 0 failed**、`AgentMonitorCodexMetadataTests` **6 passed / 0 failed**、面板 UI harness **14 状态**（均 `620×680` 且焦点模态断言通过，新增 `hierarchy tasks all`）；完整 arm64 App 构建 `Build complete! (48.80秒)`（0.12.5 / build 1210，binary SHA-256 `678401851370457b73b8db0ec919cc7232c0262137f715c16d07f59ff8cf8abc`）并完成本机安装、签名校验、Agent 导出符号核对、启动冒烟与 DMG/ZIP 校验。Rust 本轮未改：r8 Cargo 原始日志 `agent-monitor --lib` **27 passed / 0 failed**、`openuu-core --lib agent` **31 passed / 0 failed（182 filtered）**、`agent_channel_ffi` **24 passed / 0 failed**（含审批帧解码、审批桥单次使用/native grant 回环与 `native_action` 授权），见 `reports/agent-monitor/tests/agent-monitor-r8.log`、`openuu-core-agent-lib-r8.log`、`agent_channel_ffi-r8.log`，仅保留为历史基线，不宣称新的 Rust 测试计数；r10 release staticlib 已重新编译链接。r9/r7/r6/r5/r4 历史计数保留为基线，不混算为 r10 增量测试。`reports/implementation/README.md`、`reports/agent-monitor/status/README.md`、`reports/compatibility/README.md`、`reports/package/README.md`、`reports/acceptance/e2e/README.md`、`reports/M1.md` 等汇总与本文件口径一致，如有差异以原始日志为准。
 - 报告说明：`reports/acceptance/e2e/README.md`、`reports/package/README.md`、`reports/M1.md` 均已存在；本文件仅引用这些并行维护的报告，不自行改写它们
 
+## 0. r11 多 Agent 元数据调研方案（2026-12-24 UTC；方案待确认，未实施代码）
+
+- **用户需求**：调研 ZCode、MiniMax Code、Kimi Code、Cursor、DSH（DeepSeek Harness）、WorkBuddy、CodeBuddy、TRAE、T3 Code 如何获取项目名、会话名、任务状态，并做进项目；先出方案。
+- **产出**：`docs/ai/agent-monitor-multi-agent-plan.md`（九工具字段/状态映射/实时方案/置信度/风险/分阶段路线/待确认决策）。本轮只做只读调研与方案，不改源码、不改第三方配置、不启动应用。
+- **调研方式**：本机只读检查（仅目录/文件名/SQLite schema/字段名/枚举/计数）+ 官方仓库与文档静态核查；未读取或输出提示词、会话正文、工具参数/输出、凭证。本机证据：ZCode 4.2.1（`dev.zcode.app`）、MiniMax Code 3.1.27（`com.minimax.agent.cn`）、WorkBuddy 5.13.2（`com.tencent.workbuddy.mac`）、Cursor 3.35.19（实际 app 路径 `/Applications/Grok Build.app`，`com.todesktop.230313mzl4w4u92`）、TRAE CN 残留（IDE 1.0.33 元数据，`~/.trae-cn`）；CodeBuddy CLI/Kimi/DSH/T3 本机未安装，仅官方源码/文档证据。
+- **核心结论**：九工具无统一实时接口；项目/会话名读本地元数据白名单列，实时状态优先官方 Hooks/事件、其次只读 SQLite 状态 + 新鲜度校正；等待审批仅部分工具可可靠获得（Kimi/DSH/CodeBuddy/TRAE/MiniMax 事件、ZCode `PermissionRequest`；Cursor 无审批事件），拿不到就如实显示，不伪造。建议新增多源采集框架 + 每工具独立只读 Adapter，分三波：r11 ZCode/MiniMax/WorkBuddy/Cursor、r12 TRAE/CodeBuddy + Hook 安装器、r13 Kimi/T3/DSH。
+- **待用户确认**：首批范围、会话标题默认策略（显式标题 vs 工具显示标题）、是否允许 UI 确认后自动安装/卸载只读 Hook、CLI-only 工具“已启动=最近活跃会话”口径、M1 是否仅展示状态不做远程审批。
+- **未验证**：所有新采集器尚未实现；官方 schema 仅静态核对，真实运行态/hooks 触发需后续实现并实机验收。
+
 ## 1. 最新验证结果与合并结论
 
 ### 1.0-r10 r10 候选交付（2026-12-24 UTC；已推送并创建私有预发布 Release）
