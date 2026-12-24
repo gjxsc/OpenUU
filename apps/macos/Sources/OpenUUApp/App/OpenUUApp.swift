@@ -456,6 +456,7 @@ final class AppState: ObservableObject {
     }
 
     init() {
+        AgentMonitorBundleFreshness.captureProcessLaunchExecutable()
         UserDefaults.standard.set(hostPIN, forKey: PrefKey.hostPIN)
         UserDefaults.standard.removeObject(forKey: PrefKey.clientPIN)
 
@@ -466,7 +467,7 @@ final class AppState: ObservableObject {
                 self.logEntries.removeFirst(self.logEntries.count - 400)
             }
         }
-        OpenUULogger.shared.info("APP", "launched version=\(AppVersion.display) multiHost=true scheme=\(captureScheme.rawValue) fps=\(targetFPS)")
+        OpenUULogger.shared.info("APP", "launched version=\(AppVersion.display) build=\(AppVersion.build) multiHost=true scheme=\(captureScheme.rawValue) fps=\(targetFPS)")
 
         updater.coordURLProvider = { [weak self] in
             self?.wanCoordURL ?? "https://openuu.1kb.ren"

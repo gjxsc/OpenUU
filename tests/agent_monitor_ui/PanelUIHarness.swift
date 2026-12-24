@@ -159,6 +159,33 @@ struct AgentMonitorPanelUIHarness {
         model.cancelPendingAction()
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))
         require(model.pendingConfirmation == nil, "confirmation must cancel")
+
+        let observerStatus = """
+        {
+          "connected": true,
+          "subscription_id": "coding-mode:harness",
+          "logical_open": true,
+          "authorized": true,
+          "grant_state": "active",
+          "grant_id": "grant-harness-observer",
+          "grant_revision": 1
+        }
+        """
+        require(
+            model.applyObserverRuntimeState(
+                statusJSON: observerStatus,
+                grantsJSON: nil,
+                now: Date()
+            ),
+            "observer ready state must apply"
+        )
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        requireFixedSize(panel, expected: expectedSize, label: "observer ready empty")
+        snapshot(
+            contentView,
+            to: outputDirectory.appendingPathComponent("harness-observer-ready-empty.png"),
+            label: "observer ready empty"
+        )
         controller.stopMonitoring()
 
         print("AgentMonitorPanelUIHarness: all assertions passed")

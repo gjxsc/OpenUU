@@ -21,6 +21,14 @@ enum AppVersion {
         !prereleaseTag.isEmpty || current.contains("-")
     }
 
+    static var build: String {
+        if let value = Bundle.main.infoDictionary?["CFBundleVersion"] as? String,
+           !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return value.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return "unknown"
+    }
+
     static var fullSemVer: String {
         if current.contains("-") || prereleaseTag.isEmpty {
             return current

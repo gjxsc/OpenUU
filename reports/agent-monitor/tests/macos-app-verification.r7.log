@@ -1,0 +1,17 @@
+=== installed verification 2026-12-24T06:22:19Z ===
+0.12.5
+1207
+/Applications/OpenUU.app/Contents/MacOS/OpenUU: Mach-O 64-bit executable arm64
+3119c58debc4a9c80b0cdbfe41f18033a445ef63bd4e92400198a40d14447782  build/OpenUU.app/Contents/MacOS/OpenUU
+3119c58debc4a9c80b0cdbfe41f18033a445ef63bd4e92400198a40d14447782  /Applications/OpenUU.app/Contents/MacOS/OpenUU
+/Applications/OpenUU.app: valid on disk
+/Applications/OpenUU.app: satisfies its Designated Requirement
+/Applications/OpenUU.app: valid on disk
+/Applications/OpenUU.app: satisfies its Designated Requirement
+00000001004b28d4 T _openuu_agent_approve_coding_grant
+00000001004b2eec T _openuu_agent_decode_projection_frame_json
+00000001004b651c T _openuu_agent_send_projection_snapshot_json
+=== r7 copy/log markers ===
+bundle_replaced_requires_restart
+observer_projection_decode
+launched version=

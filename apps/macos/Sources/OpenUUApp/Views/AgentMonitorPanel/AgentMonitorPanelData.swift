@@ -1,6 +1,45 @@
 import CoreGraphics
 import Foundation
 
+enum AgentMonitorProjectionCopy {
+    struct TaskEmptyStateContext: Equatable, Sendable {
+        let hasFilters: Bool
+        let hasRuntimeObservation: Bool
+        let hostReady: Bool
+        let observerReady: Bool
+        let hasProjectionStream: Bool
+        let hasTasks: Bool
+    }
+
+    static let capabilitySummary = "当前版本已接入真实握手、订阅审批/拒绝、授权持久化与撤销、观察端连接、状态读取，以及 Codex JSONL 只读采集与 Snapshot/Delta 投影解码；其他来源的生产采集仍待接入，不展示样例或虚构任务。"
+
+    static let projectionWaitingWatermark = "等待首帧真实任务投影"
+
+    static func taskEmptyStateMessage(
+        _ context: TaskEmptyStateContext
+    ) -> String {
+        if context.hasFilters {
+            return "调整来源、未读或搜索条件；搜索只匹配脱敏别名与状态。"
+        }
+        if context.hasProjectionStream {
+            if context.hasTasks {
+                return "真实任务快照已接入；当前分组暂无可显示任务，可切换分组查看。不会展示样例或虚构任务。"
+            }
+            return "真实任务投影已接入，当前未发现可显示任务；请确认远端已完全重启并运行支持任务投影的版本，且已开启 Coding 模式。不会展示样例或虚构任务。"
+        }
+        if context.hasRuntimeObservation {
+            if context.observerReady {
+                return "本机任务投影解码已就绪，正在等待远端首帧；请确认远端已完全退出并重新打开 OpenUU，且运行 r6 或更新版本。不会展示样例或虚构任务。"
+            }
+            if context.hostReady {
+                return "本机 Codex JSONL 只读采集已就绪，等待真实任务；当前未发现可显示任务。不会展示样例或虚构任务。"
+            }
+            return "真实握手、授权、Codex JSONL 只读采集与任务投影解码已接入；等待连接、授权或真实任务。不会展示样例或虚构任务。"
+        }
+        return "新的脱敏投影到达后会出现在这里；不会推测缺失状态或展示样例。"
+    }
+}
+
 // MARK: - Sources & Health
 
 enum AgentMonitorSource: String, CaseIterable, Codable, Identifiable, Sendable {

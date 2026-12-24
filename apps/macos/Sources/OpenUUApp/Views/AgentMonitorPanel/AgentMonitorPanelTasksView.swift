@@ -286,14 +286,38 @@ struct AgentMonitorTaskListView: View {
         !model.searchText.isEmpty || model.sourceFilter != nil || model.unreadOnly
     }
 
+    private var hostReady: Bool {
+        guard let status = model.hostRuntimeObservation?.status else {
+            return false
+        }
+        return status.connected
+            && status.logicalOpen
+            && status.authorized
+            && status.grantState == "active"
+    }
+
+    private var observerReady: Bool {
+        guard let status = model.observerRuntimeObservation?.status else {
+            return false
+        }
+        return status.connected
+            && status.logicalOpen
+            && status.authorized
+            && status.grantState == "active"
+    }
+
     private var emptyMessage: String {
-        if hasFilters {
-            return "调整来源、未读或搜索条件；搜索只匹配脱敏别名与状态。"
-        }
-        if model.hostRuntimeObservation != nil || model.observerRuntimeObservation != nil {
-            return "真实握手、授权与连接状态已接入；四来源任务采集与投影解码尚未接入，因此不会展示样例或虚构任务。"
-        }
-        return "新的脱敏投影到达后会出现在这里；不会推测缺失状态。"
+        AgentMonitorProjectionCopy.taskEmptyStateMessage(
+            AgentMonitorProjectionCopy.TaskEmptyStateContext(
+                hasFilters: hasFilters,
+                hasRuntimeObservation: model.hostRuntimeObservation != nil
+                    || model.observerRuntimeObservation != nil,
+                hostReady: hostReady,
+                observerReady: observerReady,
+                hasProjectionStream: !model.snapshot.streamID.isEmpty,
+                hasTasks: !model.snapshot.tasks.isEmpty
+            )
+        )
     }
 
     var body: some View {

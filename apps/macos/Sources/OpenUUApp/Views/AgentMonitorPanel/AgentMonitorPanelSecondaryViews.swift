@@ -383,7 +383,7 @@ struct AgentMonitorConnectionSection: View {
 
     private var projectionWatermarkText: String {
         if model.snapshot.streamID.isEmpty {
-            return "尚未接入真实任务投影"
+            return AgentMonitorProjectionCopy.projectionWaitingWatermark
         }
         return "#\(model.snapshot.watermark) · 可重放起点 #\(model.snapshot.earliestReplayable)"
     }
@@ -564,7 +564,7 @@ struct AgentMonitorConnectionSection: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                Text("当前版本已接入真实握手、订阅审批/拒绝、授权持久化与撤销、观察端连接和状态读取；四来源任务采集与任务投影解码尚未接入，因此任务页保持为空且不展示样例。")
+                Text(AgentMonitorProjectionCopy.capabilitySummary)
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

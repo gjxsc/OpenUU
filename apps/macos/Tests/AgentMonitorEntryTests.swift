@@ -2956,6 +2956,239 @@ struct AgentMonitorEntryTests {
         )
     }
 
+    static func testBundleFreshnessAndProjectionCopy() {
+        let launch = AgentMonitorExecutableIdentity(
+            path: "/Applications/OpenUU.app/Contents/MacOS/OpenUU",
+            modificationTime: 100,
+            fileSize: 4096,
+            fileNumber: 11
+        )
+        let replaced = AgentMonitorExecutableIdentity(
+            path: launch.path,
+            modificationTime: 200,
+            fileSize: 8192,
+            fileNumber: 12
+        )
+        require(
+            !AgentMonitorBundleFreshness.hasChanged(from: nil, to: replaced),
+            "missing launch identity must not raise a false freshness warning"
+        )
+        require(
+            !AgentMonitorBundleFreshness.hasChanged(from: launch, to: nil),
+            "missing current identity must not raise a false freshness warning"
+        )
+        require(
+            !AgentMonitorBundleFreshness.hasChanged(from: launch, to: launch),
+            "unchanged executable must keep the current process valid"
+        )
+        require(
+            AgentMonitorBundleFreshness.hasChanged(from: launch, to: replaced),
+            "replaced on-disk executable must require an app restart"
+        )
+        require(
+            AgentMonitorBundleFreshness.hasChanged(
+                from: launch,
+                to: AgentMonitorExecutableIdentity(
+                    path: launch.path,
+                    modificationTime: launch.modificationTime,
+                    fileSize: launch.fileSize,
+                    fileNumber: 99
+                )
+            ),
+            "in-place bundle replacement must be detected even with preserved metadata"
+        )
+
+        let probeDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openuu-bundle-freshness-\(UUID().uuidString)")
+        let probePath = probeDirectory.appendingPathComponent("OpenUU").path
+        try? FileManager.default.createDirectory(
+            at: probeDirectory,
+            withIntermediateDirectories: true
+        )
+        defer { try? FileManager.default.removeItem(at: probeDirectory) }
+        FileManager.default.createFile(atPath: probePath, contents: Data("old".utf8))
+        let initialExecutable = AgentMonitorBundleFreshness.executableIdentity(atPath: probePath)
+        try? FileManager.default.removeItem(atPath: probePath)
+        FileManager.default.createFile(atPath: probePath, contents: Data("new-binary".utf8))
+        let replacedExecutable = AgentMonitorBundleFreshness.executableIdentity(atPath: probePath)
+        require(initialExecutable != nil && replacedExecutable != nil)
+        require(
+            AgentMonitorBundleFreshness.hasChanged(
+                from: initialExecutable,
+                to: replacedExecutable
+            ),
+            "real filesystem replacement must be detected from executable metadata"
+        )
+
+        let filtered = AgentMonitorProjectionCopy.taskEmptyStateMessage(
+            .init(
+                hasFilters: true,
+                hasRuntimeObservation: true,
+                hostReady: true,
+                observerReady: true,
+                hasProjectionStream: true,
+                hasTasks: true
+            )
+        )
+        require(filtered.contains("调整来源、未读或搜索条件"))
+
+        let observerReady = AgentMonitorProjectionCopy.taskEmptyStateMessage(
+            .init(
+                hasFilters: false,
+                hasRuntimeObservation: true,
+                hostReady: false,
+                observerReady: true,
+                hasProjectionStream: false,
+                hasTasks: false
+            )
+        )
+        require(observerReady.contains("正在等待远端首帧"))
+        require(observerReady.contains("完全退出并重新打开"))
+        require(observerReady.contains("r6 或更新版本"))
+        require(!observerReady.contains("尚未接入"))
+        require(!observerReady.contains("未接入"))
+
+        let hostReady = AgentMonitorProjectionCopy.taskEmptyStateMessage(
+            .init(
+                hasFilters: false,
+                hasRuntimeObservation: true,
+                hostReady: true,
+                observerReady: false,
+                hasProjectionStream: false,
+                hasTasks: false
+            )
+        )
+        require(hostReady.contains("Codex JSONL 只读采集已就绪"))
+        require(hostReady.contains("不会展示样例或虚构任务"))
+
+        let streamWithTasksElsewhere = AgentMonitorProjectionCopy.taskEmptyStateMessage(
+            .init(
+                hasFilters: false,
+                hasRuntimeObservation: true,
+                hostReady: false,
+                observerReady: true,
+                hasProjectionStream: true,
+                hasTasks: true
+            )
+        )
+        require(streamWithTasksElsewhere.contains("当前分组暂无可显示任务"))
+        require(streamWithTasksElsewhere.contains("可切换分组查看"))
+
+        let emptyProjection = AgentMonitorProjectionCopy.taskEmptyStateMessage(
+            .init(
+                hasFilters: false,
+                hasRuntimeObservation: true,
+                hostReady: false,
+                observerReady: true,
+                hasProjectionStream: true,
+                hasTasks: false
+            )
+        )
+        require(emptyProjection.contains("当前未发现可显示任务"))
+        require(!emptyProjection.contains("尚未接入"))
+
+        let preRuntime = AgentMonitorProjectionCopy.taskEmptyStateMessage(
+            .init(
+                hasFilters: false,
+                hasRuntimeObservation: false,
+                hostReady: false,
+                observerReady: false,
+                hasProjectionStream: false,
+                hasTasks: false
+            )
+        )
+        require(preRuntime.contains("不会推测缺失状态或展示样例"))
+        require(!preRuntime.contains("尚未接入"))
+
+        let disconnected = AgentMonitorProjectionCopy.taskEmptyStateMessage(
+            .init(
+                hasFilters: false,
+                hasRuntimeObservation: true,
+                hostReady: false,
+                observerReady: false,
+                hasProjectionStream: false,
+                hasTasks: false
+            )
+        )
+        require(disconnected.contains("等待连接、授权或真实任务"))
+        require(!disconnected.contains("已就绪"))
+
+        require(AgentMonitorProjectionCopy.capabilitySummary.contains("Snapshot/Delta 投影解码"))
+        require(AgentMonitorProjectionCopy.capabilitySummary.contains("Codex JSONL 只读采集"))
+        require(!AgentMonitorProjectionCopy.capabilitySummary.contains("投影解码尚未接入"))
+        require(AgentMonitorProjectionCopy.capabilitySummary.contains("不展示样例或虚构任务"))
+        require(!AgentMonitorProjectionCopy.projectionWaitingWatermark.contains("尚未接入"))
+
+        let macosAppRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let appSource = try? String(
+            contentsOfFile: macosAppRoot
+                .appendingPathComponent("Sources/OpenUUApp/App/OpenUUApp.swift")
+                .path,
+            encoding: .utf8
+        )
+        require(
+            appSource?.contains("AgentMonitorBundleFreshness.captureProcessLaunchExecutable()") == true,
+            "app startup must snapshot the executable before an update can replace it"
+        )
+        require(
+            appSource?.contains("build=\\(AppVersion.build)") == true,
+            "launch log must include the running build number"
+        )
+
+        let coordinatorSource = try? String(
+            contentsOfFile: macosAppRoot
+                .appendingPathComponent("Sources/OpenUUApp/App/AgentMonitorRuntimeCoordinator.swift")
+                .path,
+            encoding: .utf8
+        )
+        require(
+            coordinatorSource?.contains("installedExecutableChangedSinceLaunch()") == true
+                && coordinatorSource?.contains("bundle_replaced_requires_restart") == true,
+            "runtime must detect and log an on-disk app update that still needs a restart"
+        )
+        require(
+            coordinatorSource?.contains("observer_projection_decode") == true
+                && coordinatorSource?.contains("host_projection_send") == true,
+            "projection failures must emit privacy-safe stage codes"
+        )
+
+        let tasksSource = try? String(
+            contentsOfFile: macosAppRoot
+                .appendingPathComponent(
+                    "Sources/OpenUUApp/Views/AgentMonitorPanel/AgentMonitorPanelTasksView.swift"
+                )
+                .path,
+            encoding: .utf8
+        )
+        require(
+            tasksSource?.contains("AgentMonitorProjectionCopy.taskEmptyStateMessage") == true,
+            "task empty state must use the live projection capability copy"
+        )
+        require(
+            tasksSource?.contains("投影解码尚未接入") == false,
+            "task empty state must not claim projection decoding is missing"
+        )
+
+        let secondarySource = try? String(
+            contentsOfFile: macosAppRoot
+                .appendingPathComponent(
+                    "Sources/OpenUUApp/Views/AgentMonitorPanel/AgentMonitorPanelSecondaryViews.swift"
+                )
+                .path,
+            encoding: .utf8
+        )
+        require(
+            secondarySource?.contains("AgentMonitorProjectionCopy.capabilitySummary") == true,
+            "connection panel must describe the active projection capability"
+        )
+        require(
+            secondarySource?.contains("任务投影解码尚未接入") == false,
+            "connection panel must not retain the stale r4 capability disclaimer"
+        )
+    }
+
     static func main() {
         run("entry preferences", testEntryPreferences)
         run("menu bar routing", testMenuBarRouting)
@@ -2975,6 +3208,7 @@ struct AgentMonitorEntryTests {
             "projection authorization & notifications",
             testProjectionAuthorizationAndNotifications
         )
+        run("bundle freshness & projection copy", testBundleFreshnessAndProjectionCopy)
         do {
             try testSampleSanitizationAndReadOnlyActions()
             print("  ok  sample sanitization & read-only actions")

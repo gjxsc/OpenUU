@@ -16,6 +16,9 @@ final class AgentMonitorRuntimeCoordinator {
     private var pollTask: Task<Void, Never>?
     private var isStarted = false
     private var lastReportedRuntimeError: String?
+    private var lastLoggedRuntimeErrorCode: String?
+    private var lastLoggedRuntimeErrorAt: Date?
+    private var didReportStaleBundle = false
     private var codexCollector: AgentMonitorCodexCollector?
     private let projectionQueue = DispatchQueue(
         label: "ren.onekb.openuu.agent-projection",
@@ -42,6 +45,7 @@ final class AgentMonitorRuntimeCoordinator {
         }
         isStarted = true
         lastReportedRuntimeError = nil
+        OpenUULogger.shared.info("AGENT", "runtime_started")
 
         let configureCode = hostBridge.configureAgentHost(true) { [weak self] frameJSON in
             MainActor.assumeIsolated {
@@ -96,6 +100,9 @@ final class AgentMonitorRuntimeCoordinator {
         guard isStarted else {
             return .failure("Agent 监控运行时尚未启用。")
         }
+        defer {
+            refreshBundleFreshnessWarning()
+        }
         let hostOK = refreshHostRuntimeState()
         let observerOK = observerBridge == nil ? true : refreshObserverRuntimeState()
         reconcileCodingModeWithRuntime()
@@ -131,7 +138,7 @@ final class AgentMonitorRuntimeCoordinator {
 
     private func refreshHostRuntimeState() -> Bool {
         guard let statusJSON = hostBridge.agentStatusJSON() else {
-            reportRuntimeErrorOnce("无法读取 Host Agent 状态。")
+            reportRuntimeErrorOnce("无法读取 Host Agent 状态。", logCode: "host_status_read")
             return false
         }
         let grantsJSON = hostBridge.agentGrantsJSON()
@@ -154,7 +161,7 @@ final class AgentMonitorRuntimeCoordinator {
             return true
         }
         guard let statusJSON = observerBridge.agentStatusJSON() else {
-            reportRuntimeErrorOnce("无法读取观察端 Agent 状态。")
+            reportRuntimeErrorOnce("无法读取观察端 Agent 状态。", logCode: "observer_status_read")
             return false
         }
         let grantsJSON = observerBridge.agentGrantsJSON()
@@ -176,7 +183,10 @@ final class AgentMonitorRuntimeCoordinator {
             return
         }
         guard let frame = AgentMonitorRuntimePayloadCodec.decodeFrame(frameJSON) else {
-            reportRuntimeErrorOnce("收到无法解析的 Host Agent 帧信封。")
+            reportRuntimeErrorOnce(
+                "收到无法解析的 Host Agent 帧信封。",
+                logCode: "host_frame_decode"
+            )
             return
         }
         switch frame.frameTag {
@@ -221,7 +231,10 @@ final class AgentMonitorRuntimeCoordinator {
             return
         }
         guard let frame = AgentMonitorRuntimePayloadCodec.decodeFrame(frameJSON) else {
-            reportRuntimeErrorOnce("收到无法解析的观察端 Agent 帧信封。")
+            reportRuntimeErrorOnce(
+                "收到无法解析的观察端 Agent 帧信封。",
+                logCode: "observer_frame_decode"
+            )
             return
         }
         switch frame.frameTag {
@@ -306,14 +319,20 @@ final class AgentMonitorRuntimeCoordinator {
                 frameBytes: frameData
               ),
               let payload = AgentMonitorProjectionWireCodec.decode(decodedJSON) else {
-            reportRuntimeErrorOnce("真实任务投影帧解码失败；未更新面板任务。")
+            reportRuntimeErrorOnce(
+                "真实任务投影帧解码失败；未更新面板任务。",
+                logCode: "observer_projection_decode"
+            )
             return
         }
         guard let status = model.observerRuntimeObservation?.status,
               status.connected,
               status.logicalOpen,
               status.authorized else {
-            reportRuntimeErrorOnce("收到任务投影但观察端授权无效；已拒绝更新面板。")
+            reportRuntimeErrorOnce(
+                "收到任务投影但观察端授权无效；已拒绝更新面板。",
+                logCode: "observer_projection_auth"
+            )
             return
         }
         let now = Date()
@@ -331,24 +350,40 @@ final class AgentMonitorRuntimeCoordinator {
                 snapshotPayload,
                 context: context
             ) else {
-                reportRuntimeErrorOnce("任务投影快照不符合授权或安全契约；已忽略。")
+                reportRuntimeErrorOnce(
+                    "任务投影快照不符合授权或安全契约；已忽略。",
+                    logCode: "observer_projection_snapshot_map"
+                )
                 return
             }
             guard model.apply(snapshot: incoming, now: now) else {
+                OpenUULogger.shared.debug("AGENT", "observer_projection_snapshot_ignored")
                 return
             }
+            OpenUULogger.shared.debug(
+                "AGENT",
+                "observer_projection_applied tag=15 tasks=\(model.snapshot.tasks.count)"
+            )
             reportProjectionTaskCountIfNeeded(incoming.tasks.count)
         case .delta(let deltaPayload):
             guard let incoming = AgentMonitorProjectionWireMapper.mapDelta(
                 deltaPayload,
                 context: context
             ) else {
-                reportRuntimeErrorOnce("任务投影增量不符合授权或安全契约；已忽略。")
+                reportRuntimeErrorOnce(
+                    "任务投影增量不符合授权或安全契约；已忽略。",
+                    logCode: "observer_projection_delta_map"
+                )
                 return
             }
             guard model.apply(delta: incoming, now: now) else {
+                OpenUULogger.shared.debug("AGENT", "observer_projection_delta_ignored")
                 return
             }
+            OpenUULogger.shared.debug(
+                "AGENT",
+                "observer_projection_applied tag=16 tasks=\(model.snapshot.tasks.count)"
+            )
             reportProjectionTaskCountIfNeeded(model.snapshot.tasks.count)
         }
     }
@@ -553,6 +588,7 @@ final class AgentMonitorRuntimeCoordinator {
             projectionGeneration &+= 1
             projectionPollQueued = false
             lastProjectionTaskCount = nil
+            OpenUULogger.shared.info("AGENT", "host_codex_collector_started")
         }
         scheduleHostProjectionPoll()
     }
@@ -623,11 +659,17 @@ final class AgentMonitorRuntimeCoordinator {
             let code = hostBridge.sendAgentProjectionSnapshotJSON(snapshotJSON)
             if code != 0 {
                 reportRuntimeErrorOnce(
-                    "发送真实任务投影失败：\(Self.describeError(code))"
+                    "发送真实任务投影失败：\(Self.describeError(code))",
+                    logCode: "host_projection_send"
                 )
                 codexCollector = nil
                 projectionGeneration &+= 1
                 projectionPollQueued = true
+            } else {
+                OpenUULogger.shared.debug(
+                    "AGENT",
+                    "host_projection_sent bytes=\(snapshotJSON.utf8.count)"
+                )
             }
         }
         if projectionPollQueued {
@@ -684,11 +726,34 @@ final class AgentMonitorRuntimeCoordinator {
 
     // MARK: - Helpers
 
-    private func reportRuntimeErrorOnce(_ message: String) {
+    private func refreshBundleFreshnessWarning() {
+        guard AgentMonitorBundleFreshness.installedExecutableChangedSinceLaunch() else {
+            return
+        }
+        if !didReportStaleBundle {
+            didReportStaleBundle = true
+            OpenUULogger.shared.info("AGENT", "bundle_replaced_requires_restart")
+        }
+        model.reportRuntimeIssue(
+            "OpenUU 安装包已在运行期间更新；当前进程仍是旧版本。请完全退出并重新打开 OpenUU，再重新连接以加载任务投影。"
+        )
+    }
+
+    private func reportRuntimeErrorOnce(_ message: String, logCode: String) {
         if lastReportedRuntimeError == message {
             return
         }
         lastReportedRuntimeError = message
+        let now = Date()
+        let loggedRecently = lastLoggedRuntimeErrorAt.map {
+            now.timeIntervalSince($0) < 300
+        } ?? false
+        let shouldLog = lastLoggedRuntimeErrorCode != logCode || !loggedRecently
+        if shouldLog {
+            lastLoggedRuntimeErrorCode = logCode
+            lastLoggedRuntimeErrorAt = now
+            OpenUULogger.shared.info("AGENT", "runtime_error code=\(logCode)")
+        }
         model.reportRuntimeIssue(message)
     }
 
