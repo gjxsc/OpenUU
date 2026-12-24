@@ -1,7 +1,7 @@
-# Agent Monitor · 多 Coding Agent 元数据采集方案（r11 调研）
+# Agent Monitor · 多 Coding Agent 元数据采集方案（r11 调研与实施）
 
 - 日期：2026-12-24（UTC）
-- 状态：**方案待确认，仅调研与设计，未实施代码**
+- 状态：**用户五项已确认；r11 已全量实施并发布（2026-12-24），见 §9、§11**
 - 范围：ZCode、MiniMax Code、Kimi Code、Cursor、DSH（DeepSeek Harness）、WorkBuddy、CodeBuddy、TRAE、T3 Code
 - 方法：本机只读检查（仅目录/文件名/SQLite schema/字段名/枚举/计数）+ 官方仓库与文档静态核查。未读取、保存或输出任何提示词、会话正文、工具参数/输出、凭证或完整个人路径。
 
@@ -192,6 +192,8 @@
 
 ## 6. 分阶段实施路线
 
+> **执行记录（2026-12-24）**：用户随后明确“全量做”并确认五项口径，原 r11/r12/r13 三波计划合并为 r11 一次交付，9 个新增工具与 6 个 Hook 来源均已实现；以下保留原始分波方案作为历史规划，实际完成范围、测试与未验证项见 §11。
+
 ### Phase 0（本轮，已完成文档）
 
 - 产出：本调研与方案文档；9 工具数据源、字段、状态映射、实时方案、置信度与风险；本机只读证据（ZCode/MiniMax/WorkBuddy/Cursor/TRAE 残留）。
@@ -242,13 +244,13 @@
 - 自动标题可能由 prompt 派生 → 采用标题策略开关/显式标题优先；默认值待用户确认。
 - 被动 Hook 若输出不当可能阻断/影响第三方工具 → hook helper 必须 0 退出无输出、短超时，不接管权限类事件。
 
-## 9. 需要你确认的决策（确认后进入 r11 实现）
+## 9. 用户已确认的决策（2026-12-24；r11 按此实施）
 
-1. **第一批实现范围**：建议 r11 先做 ZCode、MiniMax Code、WorkBuddy、Cursor（本机已有应用/数据，可立即做只读真实验证），TRAE/CodeBuddy 放 r12，Kimi/DSH/T3 放 r13。是否按此顺序？
-2. **会话标题策略**：是否允许显示各工具 UI 里的显示标题字段（可能由 prompt 自动生成，但只读该字段、不读正文、不读提示词），并提供开关；还是默认只显示用户显式命名/自定义标题，其余显示 `会话 <短ID>`？
-3. **Hook 安装方式**：是否允许 OpenUU 在用户点击确认后自动备份并写入各工具的只读 hook 配置（可一键卸载还原）？还是要求用户手动配置？
-4. **CLI-only 工具的“已启动”口径**：是否接受“最近 10–15 分钟有活跃会话事件 → 显示为已启动（活跃会话）”，并辅以进程检测？
-5. **等待审批能力范围**：M1 是否只显示状态徽标（不提供远程审批/回答按钮），远程审批等只读之外的扩展留到后续单独评估？
+1. **实现范围**：全量做 9 个新增工具（ZCode、MiniMax Code、Kimi Code、Cursor、DSH、WorkBuddy、CodeBuddy、TRAE、T3 Code），不按原三波延后。
+2. **标题策略**：由用户在 OpenUU 内显式授权后读取各工具 UI 显示标题字段（可能由首条 prompt 自动生成，但只读标题字段，不读正文/提示词/工具输入输出/凭证/完整路径），并提供“隐藏会话标题”开关；未授权或隐藏时降级只显示用户显式命名标题。
+3. **Hook 安装方式**：允许 OpenUU 在用户逐项显式确认后自动备份、原子合并写入各工具只读 Hook 配置，提供卸载还原并保留第三方配置；不修改 Claude/Codex 配置。
+4. **CLI-only 口径**：接受“最近 15 分钟存在活跃会话 → 显示为已启动（活跃会话）”，仅安装 CLI 不算。
+5. **数据源优先级与能力范围**：原生优先 + 内部只读降级；健康、覆盖与置信度如实上报；拿不到等待审批/失败状态时如实显示，不伪造。
 
 ## 10. 参考来源
 
@@ -260,3 +262,11 @@
 - T3 Code：https://github.com/pingdotgg/t3code 、https://t3.codes
 - TRAE：官方 TRAE/Trae AI 文档（hooks 事件 schema 经文档核验）；本机 `~/.trae-cn` 数据路径证据
 - WorkBuddy / CodeBuddy：官方产品文档 + 本机安装 bundle/数据库 schema 证据（WorkBuddy 5.13.2；CodeBuddy CLI 文档）
+
+## 11. r11 实施与验收状态（2026-12-24 UTC）
+
+- **已实现**：13 来源固定顺序 `codex, orca, claude, antigravity, zcode, minimax_code, kimi_code, cursor, deepseek_harness, workbuddy, codebuddy, trae, t3_code`；source mask `0x1FFF`、scope 上限 32；9 个新增只读 Adapter 与 `AgentMonitorMultiSourceCollector`（每 2 秒聚合、单源失败隔离、健康/覆盖/置信度上报）；GUI 工具按 OpenUU 运行应用列表判定，CLI-only 工具按最近 15 分钟活跃会话显示“已启动（活跃会话）”。
+- **Hook 配置与桥接**：6 个来源的只读 Hook 安装器支持 UI 逐项确认、备份、原子合并、幂等、卸载还原与第三方配置保留（ZCode、MiniMax Code、Kimi Code、Cursor、TRAE CN、CodeBuddy）；`--agent-monitor-hook <source>` 固定静默退出 0，顶层字节级白名单扫描，来源感知状态映射，身份在本地→Hook→过期回退中保持稳定。
+- **标题授权与隐私**：新增“读取工具显示标题”显式授权与“隐藏会话标题”开关；未授权或隐藏时不打开/不求值标题列，仅显示用户显式命名标题；不传输正文、提示词、工具输入输出、凭证或完整路径。SQLite authorizer 与隐私哨兵测试覆盖读取边界。
+- **验证（本地/离线，非真实端到端）**：Entry 21 组、Approval 7 组、LocalAdapters 1391/0、ExtendedAdapters 9/0、MultiSourceCollector 2/0（116 assertions）、Hook 13/0、Codex Collector 10/0、Metadata 6/0；UI harness 16 状态均 620×680 且焦点模态通过；Rust 最新 `agent-monitor --lib` 28、`agent-providers` 67（57 unit + 10 integration）、`openuu-core --lib agent` 35（182 filtered）、`agent_channel_ffi` 24，均 0 failed；arm64 App `0.12.5 / build 1211`、binary SHA-256 `04f2df172ca7f9086296db466b07d2bea064f6f31ae33ec9bcdbbea8ce7a1c92`，本机安装/签名/24 个 Agent 符号/启动冒烟/打包校验通过；私有预发布 Release `agent-monitor-r11`（功能提交 `86b2afbc1787a80adb80b320169ae09fc598d105`，`https://github.com/gjxsc/OpenUU/releases/tag/agent-monitor-r11`）。
+- **未验证 / 边界**：真实隔离双机、真实 9 工具与 6 Hook 运行态触发、真实厂商版本/schema、真实远程审批、真实标题显示与任务面板、真实中继计量、正式 Developer ID/公证、universal、完整视觉/辅助功能、旧端互操作、远程安装/升级/回滚仍为 `UNVERIFIED` 或 `BLOCKED`；证据见 `docs/ai/progress.md` §1.0-r11 与 `reports/agent-monitor/tests/*r11.log`。
