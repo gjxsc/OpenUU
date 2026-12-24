@@ -2,7 +2,7 @@
 
 - 任务：`STATUSQA`（`depends_on`: `ALL`, `SYNC`, `BUILD`, `ENV`）
 - 固定基线：OpenUU `v0.12.5`，提交 `7826422d14865a272b969886cd465189e5b8aa1e`
-- 候选标识：**r8 本地候选**位于 `feat/agent-monitor-v0.6` 工作树，**尚未提交、未推送，也未创建/上传私有 Release**；当前 GitHub `gh` 默认 token 已失效，推送受阻。版本 `0.12.5` / build `1208`，仅本机 arm64 ad-hoc App/DMG/ZIP。r7 功能提交 `6ac58d3a86d03bb7674ba2b11a932e3a702517eb` 与私有预发布 Release `agent-monitor-r7`、r6 提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09` 与 Release `agent-monitor-r6` 保留为历史证据。
+- 候选标识：**r8 为当前候选**，功能提交 `67f94d298cc085f96f30f5e58c82a69c5fa59ba9` 已推送至私有仓库 `https://github.com/gjxsc/OpenUU` 的 `feat/agent-monitor-v0.6`，并创建私有预发布 Release `agent-monitor-r8`（tag `agent-monitor-r8`，`https://github.com/gjxsc/OpenUU/releases/tag/agent-monitor-r8`，目标分支 `feat/agent-monitor-v0.6`；仓库 `isPrivate=true`，Release `isPrerelease=true`、`isDraft=false`）。版本 `0.12.5` / build `1208`，本机 arm64 ad-hoc App/DMG/ZIP；GitHub assets 已验证 `uploaded`：DMG size `20686993` / digest `sha256:a1399abe15e7206f59f63fb51a2fe76031edef6fc042d9f36133a9f0b2e96ca8`、ZIP size `18073430` / digest `sha256:c0a14473c41f5cdf89b6300ed11f7a3ae048175648752a5d3220d0cb91883d9d`、`SHA256SUMS.r8` size `222`。此前 r7 六份文档同步提交 `3fdf81ca018a52257cc4254d23065dfd1c3154ee` 亦已一并推送；本批 r8 文档同步随收口提交推送。r7 功能提交 `6ac58d3a86d03bb7674ba2b11a932e3a702517eb` 与私有预发布 Release `agent-monitor-r7`、r6 提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09` 与 Release `agent-monitor-r6` 保留为历史证据。
 - 环境：macOS 27.3（26C62）arm64，`rustc/cargo 1.96.0`，Node 22.22.3，Apple Swift 6.4.4；以 CLT SDK 26.5 覆盖完成 arm64 App 构建；本机 r8 已构建、安装、启动冒烟。用户远端只读报告提供 r5 自动授权链路现场与任务投影缺口（§2），旧 r4 Host 人工批准现场为历史；仍缺隔离双机/两端 r8、完整 Xcode 归档/universal、正式签名与真实宿主环境。
 - 验收结论：**真实宿主/真实任务端到端/双机场景 `UNVERIFIED` / `BLOCKED`；`MAC1` 仍未通过。** r8 本地 Entry 19 组、Approval 7 组、collector 10 项、metadata 5 项、UI harness 12 状态、r8 Cargo 27/31/24、arm64 构建/安装/签名/符号/启动冒烟与 DMG/ZIP 校验 **PASS**；r6 定向 FFI/回环 22 项、Swift 16 组、collector 9 项与 r6 本机真实 Codex JSONL 只读采样，r7 Swift 17 组、collector 9 项、5 状态 UI harness 与本地构建/安装/打包均保留为历史 `PASS`。r5 远端只读报告确认自动授权链路 PASS（首连约 0.524s、重连约 0.059s）但任务投影缺口（`tasks=0` 等）与未定位 `EXC_BREAKPOINT`。**r8 双机打开/关闭各 Agent 后本地面板实时变化、双机 Coding 自动授权、真实 Codex `PermissionRequest` Hook 完整远程审批及真实任务面板仍未实测。**
 - 当前去重/定向测试事实：r8 独立 `AgentMonitorEntryTests` **19 组**（含真实 `com.stablyai.orca` `is_installed_only` classifier nil、app-list push token/phase gate/controller map gate 源码断言）、`AgentMonitorApprovalTests` **7 组**（含 Basic 凭据、JSON password、postgres URL、相对文件名反例）、`AgentMonitorCodexCollectorTests` **10 passed / 0 failed**、`AgentMonitorCodexMetadataTests` **5 passed / 0 failed**；UI harness **12 状态**（含 approval pending/confirming、host/agent/task/ended-viewed 层级与 controlled hosts sources）均保持 620×680、焦点模态断言通过；`--agent-approval-hook` 合成输入 `exit=0/stdout=0/stderr=0`（仅本机 CLI 冒烟，未留归档日志路径）；arm64 App `Build complete! (50.17秒)`，安装版与 `build/OpenUU.app` binary SHA-256 均为 `74ecbfd50f199b9b0ba9b72adc06d54ba1e9f8fcd986cbdf884b7ee1de0fc1e0`，codesign 校验通过、启动确认 `build=1208` / `runtime_started` / `approval_bridge_listening`；DMG 20M `a1399abe…` VALID、ZIP 17M `c0a14473…` `unzip -t` 无错。r8 Cargo 原始日志已归档：`agent-monitor --lib` **27 passed / 0 failed**、`openuu-core --lib agent` **31 passed / 0 failed（182 filtered）**、`agent_channel_ffi` **24 passed / 0 failed**（含审批帧解码、审批桥单次使用/native grant 回环与 `native_action` 授权），见 `reports/agent-monitor/tests/agent-monitor-r8.log`、`openuu-core-agent-lib-r8.log`、`agent_channel_ffi-r8.log`；r6 `agent_channel_ffi` **22 passed** 与 `openuu-core --lib agent` **21 passed** 仅作历史基线；Rust release staticlib 随 arm64 App 编译链接成功。r7 17 组、collector 9 项、5 状态 UI harness 与 `Build complete! (75.66秒)` 保留为历史；r4 全量 345/4 ignored 仅作历史。
@@ -26,7 +26,7 @@
 
 ## 2. 已执行离线/现场命令与实际结果
 
-固定基线提交为 `7826422d14865a272b969886cd465189e5b8aa1e`；**r8 为当前本地候选**，位于 `feat/agent-monitor-v0.6` 工作树且**尚未提交、未推送、未创建/上传私有 Release**；r7 候选提交 `6ac58d3a86d03bb7674ba2b11a932e3a702517eb`、私有预发布 Release `agent-monitor-r7`、r6 提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09` 与 Release `agent-monitor-r6` 保留为历史证据。
+固定基线提交为 `7826422d14865a272b969886cd465189e5b8aa1e`；**r8 为当前候选**，功能提交 `67f94d298cc085f96f30f5e58c82a69c5fa59ba9` 已推送并创建私有预发布 Release `agent-monitor-r8`，DMG/ZIP/`SHA256SUMS.r8` 已上传并验证 `uploaded`；r7 候选提交 `6ac58d3a86d03bb7674ba2b11a932e3a702517eb`、私有预发布 Release `agent-monitor-r7`、r6 提交 `38083fcc0fea0c617a0dca98e6cea8773305fa09` 与 Release `agent-monitor-r6` 保留为历史证据。
 
 | 任务组 | 命令/方式 | 预期 | 实际 | 日志 |
 | --- | --- | --- | --- | --- |
@@ -92,7 +92,7 @@
 
 ## 4. 解除阻塞所需
 
-1. 先完成 r8 提交、推送与私有 Release 收口；随后两端安装 r8 并**完全退出旧进程后重开**（确认启动日志 build 1208），验证打开/关闭五类 Agent 后本地面板/来源页实时变化、真实双机 Coding 自动授权、真实 Codex `PermissionRequest` Hook 完整远程审批与真实任务层级进入面板，保留双端版本/日志/截图。
+1. r8 已推送并创建私有预发布 Release；接下来两端安装 r8 并**完全退出旧进程后重开**（确认启动日志 build 1208），验证打开/关闭五类 Agent 后本地面板/来源页实时变化、真实双机 Coding 自动授权、真实 Codex `PermissionRequest` Hook 完整远程审批与真实任务层级进入面板，保留双端版本/日志/截图。
 2. 两台隔离测试 Mac、未修改官方 v0.12.5 旧端与可控测试账户；真实原远控/剪贴板/文件回归。
 3. 补齐 Orca/Claude Code/Antigravity 生产只读采集器与 Codex app-server 只读协议（`thread/status/changed`、`turn/started`、`turn/completed` 等）；验证 waiting/failed 稳定来源与不伪造边界，并复测 Snapshot/Delta 双机任务展示与系统通知。
 4. 各宿主受控测试账户、可触发 `running/waiting/completed/failed/limited/cancelled` 的只读观察入口与版本记录。
