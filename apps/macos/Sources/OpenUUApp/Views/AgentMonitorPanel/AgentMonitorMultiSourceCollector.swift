@@ -320,7 +320,7 @@ final class AgentMonitorMultiSourceCollector {
             observedAtMs: record.observedAtMs,
             updatedAtMs: record.updatedAtMs,
             lastProgressAtMs: record.lastProgressAtMs,
-            actionable: false,
+            actionable: record.actionable,
             stale: record.stale,
             projectLabel: includeMetadata
                 ? AgentMonitorAdapterSanitizer.sanitizedLabel(record.projectLabel)

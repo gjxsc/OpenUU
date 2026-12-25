@@ -980,7 +980,7 @@ final class OpenUUBridge: @unchecked Sendable {
     // MARK: - Agent Approval Bridge
 
     @discardableResult
-    func requestAgentApprovalGrant(ttlMS: UInt64 = 86_400_000) -> Int32 {
+    func requestAgentApprovalGrant(ttlMS: UInt64 = 12 * 3_600_000) -> Int32 {
         openuu_agent_request_approval_grant(runtime, ttlMS)
     }
 

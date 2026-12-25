@@ -8,7 +8,9 @@ import Foundation
 @MainActor
 final class AgentMonitorRuntimeCoordinator {
     private static let supportedSourcesMask: UInt32 = 0x1FFF
-    private static let subscriptionTTLMS: UInt64 = 86_400_000
+    /// Use 12 hours instead of the exact 24h protocol ceiling so multi-machine
+    /// wall-clock skew never trips `InvalidLifetime` on the Host.
+    private static let subscriptionTTLMS: UInt64 = 12 * 3_600_000
 
     private let hostBridge: OpenUUBridge
     private let model: AgentMonitorPanelModel
@@ -163,9 +165,46 @@ final class AgentMonitorRuntimeCoordinator {
         )
         if applied {
             lastReportedRuntimeError = nil
+            autoApprovePendingCodingRequestsIfNeeded()
             updateHostProjectionRuntimeState()
         }
         return applied
+    }
+
+    /// Retries Coding-mode auto-approval during polling if a Frame 12 raced
+    /// with active remote-control viewer attachment, so Coding mode never gets
+    /// stuck waiting for a manual Host click.
+    private func autoApprovePendingCodingRequestsIfNeeded() {
+        var didApprove = false
+        if let pending = model.pendingHostSubscription,
+           pending.pending,
+           pending.codingMode {
+            if hostBridge.approveAgentCodingGrant() == 0 {
+                didApprove = true
+                OpenUULogger.shared.info("AGENT", "host_coding_grant_auto_approved_on_poll")
+            }
+        }
+        if model.pendingApprovalGrantIsActive {
+            installHostApprovalHookBestEffort()
+            if hostBridge.approveAgentCodingApprovalGrant() == 0 {
+                didApprove = true
+                OpenUULogger.shared.info("AGENT", "host_coding_approval_grant_auto_approved_on_poll")
+            }
+        }
+        if didApprove,
+           let statusJSON = hostBridge.agentStatusJSON() {
+            let now = Date()
+            _ = model.applyHostRuntimeState(
+                statusJSON: statusJSON,
+                grantsJSON: hostBridge.agentGrantsJSON(),
+                pendingJSON: hostBridge.agentPendingSubscriptionJSON(),
+                now: now
+            )
+            _ = model.applyHostPendingApprovalGrantJSON(
+                hostBridge.agentPendingApprovalGrantJSON(),
+                now: now
+            )
+        }
     }
 
     private func startHostApprovalBridgeIfNeeded() {
@@ -429,14 +468,6 @@ final class AgentMonitorRuntimeCoordinator {
            (try? AgentMonitorApprovalHookConfigInstaller.apply(preview)) != nil,
            preview.addedHookCount > 0 {
             OpenUULogger.shared.info("AGENT", "approval_hook_installed")
-        }
-        let agyStatus = AgentMonitorAntigravityApprovalHookConfigInstaller.status()
-        if !agyStatus.isInstalled,
-           AgentMonitorAntigravityApprovalHookConfigInstaller.isAntigravityPresent(),
-           let preview = try? AgentMonitorAntigravityApprovalHookConfigInstaller.previewInstall(),
-           (try? AgentMonitorAntigravityApprovalHookConfigInstaller.apply(preview)) != nil,
-           preview.addedHookCount > 0 {
-            OpenUULogger.shared.info("AGENT", "antigravity_approval_hook_installed")
         }
     }
 
@@ -944,7 +975,7 @@ final class AgentMonitorRuntimeCoordinator {
         guard code == 0 else {
             return .failure("发起观察端连接失败：\(Self.describeError(code))")
         }
-        return .success("已发起 Agent 观察端连接；正在握手并等待 Host 批准订阅。")
+        return .success("已发起 Agent 观察端连接；正在自动建立 Coding 监控通道。")
     }
 
     func disconnectObserver() -> AgentMonitorRuntimeActionResult {
@@ -975,7 +1006,20 @@ final class AgentMonitorRuntimeCoordinator {
     }
 
     private func reconcileCodingModeWithRuntime() {
-        guard codingModeDeviceID != nil, codingModePhase == .active else {
+        guard codingModeDeviceID != nil else {
+            return
+        }
+        if codingModePhase.isBusy,
+           let status = model.observerRuntimeObservation?.status,
+           status.connected,
+           status.logicalOpen,
+           status.authorized,
+           status.grantState == "active" {
+            updateCodingModePhase(.active)
+            requestApprovalGrantForCodingModeIfNeeded()
+            return
+        }
+        guard codingModePhase == .active else {
             return
         }
         let reconciled = AgentMonitorCodingModePolicy.reconciledPhase(

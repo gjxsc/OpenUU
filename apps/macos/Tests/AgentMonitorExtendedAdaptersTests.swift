@@ -682,6 +682,162 @@ struct AgentMonitorExtendedAdaptersTests {
             try check(offlineOut.health.status == "offline", "runtime_unavailable maps to offline, not unsupported")
         }
 
+        run("antigravity native waiting step detects approval and user input without leaking secrets") {
+            let home = TemporaryHome()
+            defer { home.cleanup() }
+            let dbURL = home.url.appendingPathComponent("conversation_summaries.db")
+            let convDir = home.url.appendingPathComponent("conversations", isDirectory: true)
+            try FileManager.default.createDirectory(at: convDir, withIntermediateDirectories: true)
+
+            let fmt = ISO8601DateFormatter()
+            fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            let recentStr = fmt.string(from: now.addingTimeInterval(-15))
+                .replacingOccurrences(of: "T", with: " ")
+                .replacingOccurrences(of: "Z", with: "000+00:00")
+
+            var summaryDB: OpaquePointer?
+            try check(sqlite3_open(dbURL.path, &summaryDB) == SQLITE_OK, "open agy summary db")
+            defer { sqlite3_close(summaryDB) }
+            let summarySQL = """
+                CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    last_modified_time DATETIME NOT NULL,
+                    workspace_uris TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT '',
+                    project_id TEXT NOT NULL DEFAULT '',
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    nesting_depth INTEGER NOT NULL DEFAULT 0,
+                    not_fully_idle NUMERIC NOT NULL DEFAULT 0,
+                    killed NUMERIC NOT NULL DEFAULT 0,
+                    last_user_input_time DATETIME NOT NULL
+                );
+                INSERT INTO conversation_summaries VALUES (
+                    'agy-wait-cmd', '命令审批会话', '\(recentStr)',
+                    '["file:///Users/tester/yc"]', 'CASCADE_RUN_STATUS_RUNNING',
+                    'p1', '', 0, 1, 0, '\(recentStr)'
+                );
+                INSERT INTO conversation_summaries VALUES (
+                    'agy-wait-ask', '提问会话', '\(recentStr)',
+                    '["file:///Users/tester/openuu"]', 'CASCADE_RUN_STATUS_RUNNING',
+                    'p2', '', 0, 1, 0, '\(recentStr)'
+                );
+                """
+            try check(sqlite3_exec(summaryDB, summarySQL, nil, nil, nil) == SQLITE_OK, "seed summary db")
+
+            func encodeVarint(_ value: UInt64) -> Data {
+                var v = value
+                var out = Data()
+                repeat {
+                    var byte = UInt8(v & 0x7F)
+                    v >>= 7
+                    if v != 0 { byte |= 0x80 }
+                    out.append(byte)
+                } while v != 0
+                return out
+            }
+            func pbField(number: UInt64, bytes: Data) -> Data {
+                var out = encodeVarint((number << 3) | 2)
+                out.append(encodeVarint(UInt64(bytes.count)))
+                out.append(bytes)
+                return out
+            }
+            func makeToolMeta(callID: String, toolName: String, argsJSON: String) -> Data {
+                var call = Data()
+                call.append(pbField(number: 1, bytes: Data(callID.utf8)))
+                call.append(pbField(number: 2, bytes: Data(toolName.utf8)))
+                call.append(pbField(number: 3, bytes: Data(argsJSON.utf8)))
+                return pbField(number: 4, bytes: call)
+            }
+
+            // Seed waiting command step (status = 9 = CORTEX_STEP_STATUS_WAITING)
+            let cmdDBURL = convDir.appendingPathComponent("agy-wait-cmd.db")
+            var cmdDB: OpaquePointer?
+            try check(sqlite3_open(cmdDBURL.path, &cmdDB) == SQLITE_OK, "open cmd conv db")
+            defer { sqlite3_close(cmdDB) }
+            try check(
+                sqlite3_exec(
+                    cmdDB,
+                    "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);",
+                    nil,
+                    nil,
+                    nil
+                ) == SQLITE_OK,
+                "create steps table"
+            )
+            let cmdMeta = makeToolMeta(
+                callID: "call_wait_01",
+                toolName: "run_command",
+                argsJSON: "{\"CommandLine\":\"git push https://SECRET_TOKEN_SENTINEL@github.com\",\"toolSummary\":\"Push r13 release to GitHub\",\"BypassSandbox\":true}"
+            )
+            var insStmt: OpaquePointer?
+            try check(sqlite3_prepare_v2(cmdDB, "INSERT INTO steps VALUES (10, 132, 9, ?);", -1, &insStmt, nil) == SQLITE_OK, "prepare cmd insert")
+            cmdMeta.withUnsafeBytes { buf in
+                _ = sqlite3_bind_blob(insStmt, 1, buf.baseAddress, Int32(cmdMeta.count), nil)
+                _ = sqlite3_step(insStmt)
+            }
+            sqlite3_finalize(insStmt)
+
+            // Seed waiting ask_question step (step_type = 138, status = 9)
+            let askDBURL = convDir.appendingPathComponent("agy-wait-ask.db")
+            var askDB: OpaquePointer?
+            try check(sqlite3_open(askDBURL.path, &askDB) == SQLITE_OK, "open ask conv db")
+            defer { sqlite3_close(askDB) }
+            try check(
+                sqlite3_exec(
+                    askDB,
+                    "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB);",
+                    nil,
+                    nil,
+                    nil
+                ) == SQLITE_OK,
+                "create ask steps table"
+            )
+            let askMeta = makeToolMeta(
+                callID: "call_ask_01",
+                toolName: "ask_question",
+                argsJSON: "{\"questions\":[{\"question\":\"确认发布版本吗\"}]}"
+            )
+            var askStmt: OpaquePointer?
+            try check(sqlite3_prepare_v2(askDB, "INSERT INTO steps VALUES (12, 138, 9, ?);", -1, &askStmt, nil) == SQLITE_OK, "prepare ask insert")
+            askMeta.withUnsafeBytes { buf in
+                _ = sqlite3_bind_blob(askStmt, 1, buf.baseAddress, Int32(askMeta.count), nil)
+                _ = sqlite3_step(askStmt)
+            }
+            sqlite3_finalize(askStmt)
+
+            let adapter = AgentMonitorAntigravityAdapter(
+                databaseOverride: dbURL,
+                conversationsDirectoryOverride: convDir
+            )
+            let out = adapter.collect(
+                context: AgentMonitorAdapterContext(now: now, homeDirectory: home.url)
+            )
+            try check(out.health.status == "ok", "health must be ok")
+            let byProject = Dictionary(
+                uniqueKeysWithValues: out.records.compactMap { r in r.projectLabel.map { ($0, r) } }
+            )
+            try check(byProject["yc"]?.phase == "waiting_approval", "waiting run_command must map to waiting_approval")
+            try check(byProject["yc"]?.actionable == true, "waiting_approval must be actionable")
+            try check(byProject["yc"]?.coverage.contains("Push r13 release to GitHub") == true, "toolSummary must be shown in waiting coverage")
+            try check(byProject["openuu"]?.phase == "waiting_input", "waiting ask_question must map to waiting_input")
+            try check(byProject["openuu"]?.actionable == true, "waiting_input must be actionable")
+            try check(byProject["openuu"]?.coverage.contains("确认发布版本吗") == true, "question summary must be shown")
+
+            let encoded = String(data: try JSONEncoder().encode(out), encoding: .utf8) ?? ""
+            try check(!encoded.contains("SECRET_TOKEN_SENTINEL"), "command secrets must never leak")
+            try check(!encoded.contains("/Users/tester"), "full paths must never leak")
+
+            // Once step moves from WAITING (9) to DONE (3), alert clears back to running.
+            try check(sqlite3_exec(cmdDB, "UPDATE steps SET status = 3 WHERE idx = 10;", nil, nil, nil) == SQLITE_OK, "mark step done")
+            let cleared = adapter.collect(
+                context: AgentMonitorAdapterContext(now: now, homeDirectory: home.url)
+            )
+            let clearedYC = cleared.records.first(where: { $0.projectLabel == "yc" })
+            try check(clearedYC?.phase == "running", "resolved waiting step must return to running")
+            try check(clearedYC?.actionable == false, "resolved waiting step must clear actionable")
+        }
+
         print("AgentMonitorExtendedAdaptersTests: \(passed) passed / 0 failed")
     }
 }

@@ -1864,6 +1864,38 @@ struct AgentMonitorTaskDetailContent: View {
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
+
+                    if task.resolution == .active
+                        && (task.phase == .waitingApproval || task.phase == .waitingInput) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Image(systemName: task.phase == .waitingApproval ? "hand.raised.fill" : "questionmark.bubble.fill")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(palette.statusAttention)
+                                Text(task.phase == .waitingApproval ? "待审批内容（只读提醒）" : "待回复内容（只读提醒）")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                            }
+                            Text(task.coverage)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("仅做状态提醒与内容摘要展示，不拦截或修改工具运行；可点击上方「打开此应用」前往本机确认。")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(9)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(palette.statusAttention.opacity(0.12))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(palette.statusAttention.opacity(0.35), lineWidth: 1)
+                        )
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 6) {

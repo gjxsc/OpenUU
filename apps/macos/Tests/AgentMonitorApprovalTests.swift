@@ -1029,7 +1029,7 @@ struct AgentMonitorApprovalTests {
         )
         require(model.confirmPendingAction(now: now), "confirming remote approval must succeed")
         require(persistedDevices == [hostA], "hostA must be persisted")
-        require(requestedTTL == 86_400_000, "remote approval TTL must follow connection (24h max window)")
+        require(requestedTTL == 12 * 3_600_000, "remote approval TTL must follow connection (12h clock-skew-safe window)")
         require(model.isRemoteApprovalEnabled(for: hostA), "hostA must be enabled")
         require(!model.isRemoteApprovalEnabled(for: hostB), "other devices must remain separately unconfirmed")
         require(model.hasActiveApprovalGrant, "remote approval must now be active for connected hostA")

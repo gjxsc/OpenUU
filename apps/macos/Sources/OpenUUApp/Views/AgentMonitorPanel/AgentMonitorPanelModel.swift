@@ -1885,7 +1885,7 @@ final class AgentMonitorPanelModel: ObservableObject {
                status.authorized,
                (status.peerDeviceID == nil || status.peerDeviceID == deviceID),
                let requestHandler = requestObserverApprovalGrantHandler {
-                let result = requestHandler(86_400_000)
+                let result = requestHandler(12 * 3_600_000)
                 setBanner(
                     result.succeeded ? .info : .warning,
                     result.succeeded

@@ -907,7 +907,7 @@ enum L10n {
         "devices.one_click_connect": Entry(zhHans: "一键连接", zhHant: "一鍵連線", en: "Connect"),
         "devices.coding_mode": Entry(zhHans: "Coding 模式", zhHant: "Coding 模式", en: "Coding Mode"),
         "devices.coding_connecting": Entry(zhHans: "Coding 连接中…", zhHant: "Coding 連線中…", en: "Connecting Coding…"),
-        "devices.coding_awaiting_approval": Entry(zhHans: "等待 Host 授权…", zhHant: "等待 Host 授權…", en: "Waiting for Host Approval…"),
+        "devices.coding_awaiting_approval": Entry(zhHans: "正在自动启用 Coding…", zhHant: "正在自動啟用 Coding…", en: "Activating Coding…"),
         "devices.coding_active": Entry(zhHans: "Coding 监控中", zhHant: "Coding 監控中", en: "Coding Monitoring"),
         "devices.coding_retry": Entry(zhHans: "重试 Coding 模式", zhHant: "重試 Coding 模式", en: "Retry Coding Mode"),
         "devices.coding_revoked": Entry(zhHans: "Coding 授权已撤销", zhHant: "Coding 授權已撤銷", en: "Coding Authorization Revoked"),

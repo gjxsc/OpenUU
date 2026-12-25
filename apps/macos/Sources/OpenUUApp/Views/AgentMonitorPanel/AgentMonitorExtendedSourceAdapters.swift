@@ -1285,10 +1285,16 @@ struct AgentMonitorT3CodeAdapter: AgentMonitorReadOnlySourceAdapter {
 struct AgentMonitorAntigravityAdapter: AgentMonitorReadOnlySourceAdapter {
     let source: AgentMonitorSource = .antigravity
     private let databaseOverride: URL?
+    private let conversationsDirectoryOverride: URL?
     private let maxSessions: Int
 
-    init(databaseOverride: URL? = nil, maxSessions: Int = 64) {
+    init(
+        databaseOverride: URL? = nil,
+        conversationsDirectoryOverride: URL? = nil,
+        maxSessions: Int = 64
+    ) {
         self.databaseOverride = databaseOverride
+        self.conversationsDirectoryOverride = conversationsDirectoryOverride
         self.maxSessions = max(1, maxSessions)
     }
 
@@ -1308,6 +1314,10 @@ struct AgentMonitorAntigravityAdapter: AgentMonitorReadOnlySourceAdapter {
                 records: []
             )
         }
+
+        let conversationsDir = conversationsDirectoryOverride
+            ?? databaseURL.deletingLastPathComponent()
+                .appendingPathComponent("conversations", isDirectory: true)
 
         let scanResult = AgentMonitorReadOnlySQLite.withDatabase(at: databaseURL) { database -> (Bool, [AgentMonitorAdapterRecord]) in
             guard AgentMonitorReadOnlySQLite.hasTable("conversation_summaries", in: database) else {
@@ -1414,13 +1424,39 @@ struct AgentMonitorAntigravityAdapter: AgentMonitorReadOnlySourceAdapter {
                 }
 
                 let age = context.nowMs > updatedAt ? context.nowMs - updatedAt : 0
-                let (phase, confidence, stale) = mapStatus(
+                var (phase, confidence, stale) = mapStatus(
                     rawStatus: rawStatus,
                     notFullyIdle: notFullyIdle,
                     killed: killed,
                     ageMs: age,
                     staleAfterMs: activeStaleAfterMs
                 )
+                var turnRawID = "antigravity-main"
+                var coverage = "SQLite metadata (read-only)"
+                var actionable = false
+
+                // Native read-only waiting/approval detection from the
+                // conversation's own `steps` table (CORTEX_STEP_STATUS_WAITING = 9).
+                // Never blocks or modifies Antigravity; strictly read-only alert + summary.
+                let shouldInspectWaiting = !killed
+                    && (phase == "running"
+                        || phase == "background"
+                        || phase == "waiting_approval"
+                        || phase == "waiting_input"
+                        || age <= 900_000)
+                if shouldInspectWaiting,
+                   let waitingStep = inspectWaitingStep(
+                       conversationID: conversationID,
+                       conversationsDirectory: conversationsDir
+                   ) {
+                    phase = waitingStep.isUserInput ? "waiting_input" : "waiting_approval"
+                    confidence = "reported"
+                    stale = false
+                    actionable = true
+                    turnRawID = "agy-wait-\(waitingStep.stepIndex)-\(waitingStep.callID ?? String(waitingStep.stepType))"
+                    coverage = waitingStep.safeCoverage
+                }
+
                 let isLive = phase == "running"
                     || phase == "waiting_approval"
                     || phase == "waiting_input"
@@ -1449,16 +1485,17 @@ struct AgentMonitorAntigravityAdapter: AgentMonitorReadOnlySourceAdapter {
                         source: source,
                         hostAlias: context.hostAlias,
                         sessionRawID: conversationID,
-                        turnRawID: "antigravity-main",
+                        turnRawID: turnRawID,
                         projectIdentity: projectIdentity,
                         projectLabel: projectLabel,
                         taskLabel: taskLabel,
                         phase: phase,
                         confidence: confidence,
-                        coverage: "SQLite metadata (read-only)",
+                        coverage: coverage,
                         updatedAtMs: updatedAt,
                         lastProgressAtMs: updatedAt,
                         nowMs: context.nowMs,
+                        actionable: actionable,
                         stale: stale
                     )
                 )
@@ -1657,6 +1694,321 @@ struct AgentMonitorAntigravityAdapter: AgentMonitorReadOnlySourceAdapter {
         }
         return AgentMonitorAdapterSanitizer.epochMs(fromISO8601: normalized)
     }
+
+    // MARK: - Native read-only waiting/approval step inspection
+
+    private struct WaitingStepSummary {
+        let stepIndex: Int64
+        let stepType: Int64
+        let callID: String?
+        let isUserInput: Bool
+        let safeCoverage: String
+    }
+
+    /// Antigravity `CORTEX_STEP_STATUS_WAITING` enum value.
+    private static let cortexStepStatusWaiting: Int64 = 9
+
+    private func inspectWaitingStep(
+        conversationID: String,
+        conversationsDirectory: URL
+    ) -> WaitingStepSummary? {
+        guard !conversationID.isEmpty,
+              !conversationID.contains("/"),
+              !conversationID.contains("\\"),
+              !conversationID.contains("..") else {
+            return nil
+        }
+        let convDB = conversationsDirectory.appendingPathComponent("\(conversationID).db")
+        guard FileManager.default.fileExists(atPath: convDB.path) else {
+            return nil
+        }
+        return AgentMonitorReadOnlySQLite.withDatabase(at: convDB, busyTimeoutMs: 50) { db in
+            guard AgentMonitorReadOnlySQLite.hasTable("steps", in: db) else {
+                return nil
+            }
+            let cols = AgentMonitorReadOnlySQLite.columns(of: "steps", in: db)
+            guard cols.contains("idx"),
+                  cols.contains("step_type"),
+                  cols.contains("status") else {
+                return nil
+            }
+            let hasMetadata = cols.contains("metadata")
+            let sql = "SELECT idx, COALESCE(step_type, 0), COALESCE(status, 0), "
+                + (hasMetadata ? "metadata" : "NULL")
+                + " FROM steps ORDER BY idx DESC LIMIT 16"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
+                  let stmt else {
+                return nil
+            }
+            defer { sqlite3_finalize(stmt) }
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let status = sqlite3_column_int64(stmt, 2)
+                guard status == Self.cortexStepStatusWaiting else {
+                    continue
+                }
+                let stepIdx = sqlite3_column_int64(stmt, 0)
+                let stepType = sqlite3_column_int64(stmt, 1)
+                var metaData: Data?
+                if hasMetadata,
+                   sqlite3_column_type(stmt, 3) == SQLITE_BLOB,
+                   let bytes = sqlite3_column_blob(stmt, 3) {
+                    let count = Int(sqlite3_column_bytes(stmt, 3))
+                    if count > 0 && count <= 64 * 1024 {
+                        metaData = Data(bytes: bytes, count: count)
+                    }
+                }
+                let parsed = metaData.flatMap(parseWaitingToolMetadata)
+                let toolName = parsed?.toolName?.lowercased() ?? ""
+                let isUserInput = stepType == 138
+                    || stepType == 82
+                    || toolName == "ask_question"
+                    || toolName == "notify_user"
+                let actionLabel = waitingActionLabel(
+                    stepType: stepType,
+                    toolName: toolName
+                )
+                let prefix = isUserInput ? "等待回复" : "等待审批"
+                let parts: [String]
+                if let detail = parsed?.summary, !detail.isEmpty {
+                    parts = [prefix, actionLabel, detail]
+                } else {
+                    parts = [prefix, actionLabel]
+                }
+                let coverage = sanitizeSafeWireCoverage(
+                    parts.joined(separator: " · "),
+                    fallback: isUserInput ? "等待回复 · Antigravity" : "等待审批 · Antigravity"
+                )
+                return WaitingStepSummary(
+                    stepIndex: stepIdx,
+                    stepType: stepType,
+                    callID: parsed?.callID,
+                    isUserInput: isUserInput,
+                    safeCoverage: coverage
+                )
+            }
+            return nil
+        } ?? nil
+    }
+
+    private func waitingActionLabel(stepType: Int64, toolName: String) -> String {
+        if !toolName.isEmpty {
+            if toolName == "run_command" || toolName.contains("command") || toolName.contains("shell") {
+                return "执行命令"
+            }
+            if toolName == "edit_file"
+                || toolName == "write_file"
+                || toolName.contains("replace_file")
+                || toolName.contains("file_change") {
+                return "修改文件"
+            }
+            if toolName == "ask_question" {
+                return "提问确认"
+            }
+            if toolName == "notify_user" {
+                return "等待回复"
+            }
+            if toolName.hasPrefix("mcp_") {
+                return "MCP 工具"
+            }
+            if toolName.contains("browser") {
+                return "浏览器操作"
+            }
+            let safeTool = sanitizeSafeWireCoverage(toolName, fallback: "")
+            if !safeTool.isEmpty {
+                return safeTool
+            }
+        }
+        switch stepType {
+        case 21: return "执行命令"
+        case 38: return "MCP 工具"
+        case 40, 41, 103: return "工具调用"
+        case 82: return "等待回复"
+        case 85: return "浏览器操作"
+        case 86: return "修改文件"
+        case 100: return "终端输入"
+        case 126: return "修改 Notebook"
+        case 138: return "提问确认"
+        default: return "操作确认"
+        }
+    }
+
+    private struct ParsedWaitingToolMetadata {
+        let callID: String?
+        let toolName: String?
+        let summary: String?
+    }
+
+    private func parseWaitingToolMetadata(_ data: Data) -> ParsedWaitingToolMetadata? {
+        let topFields = decodeProtobufFields(data)
+        guard let toolCallBytes = topFields.first(where: { $0.number == 4 && $0.wireType == 2 })?.bytes else {
+            return nil
+        }
+        let callFields = decodeProtobufFields(toolCallBytes)
+        let callID = callFields
+            .first(where: { $0.number == 1 && $0.wireType == 2 })
+            .flatMap { String(data: $0.bytes, encoding: .utf8) }
+        let toolName = callFields
+            .first(where: { $0.number == 2 && $0.wireType == 2 })
+            .flatMap { String(data: $0.bytes, encoding: .utf8) }
+        let argsJSON = callFields
+            .first(where: { $0.number == 3 && $0.wireType == 2 })
+            .flatMap { $0.bytes.count <= 32 * 1024 ? $0.bytes : nil }
+        let summary = argsJSON.flatMap {
+            extractSafeSummaryFromToolArgs(toolName: toolName ?? "", argsData: $0)
+        }
+        return ParsedWaitingToolMetadata(
+            callID: callID,
+            toolName: toolName,
+            summary: summary
+        )
+    }
+
+    private func extractSafeSummaryFromToolArgs(
+        toolName: String,
+        argsData: Data
+    ) -> String? {
+        guard let obj = try? JSONSerialization.jsonObject(with: argsData) as? [String: Any] else {
+            return nil
+        }
+        // Prefer Antigravity's own concise human summary field (`toolSummary`).
+        if let toolSummary = obj["toolSummary"] as? String {
+            let clean = sanitizeSafeWireCoverage(toolSummary, fallback: "")
+            if !clean.isEmpty {
+                return clean
+            }
+        }
+        // For file writes/edits, show basename only (never full path).
+        for pathKey in ["Path", "TargetFile", "path", "filePath"] {
+            if let rawPath = obj[pathKey] as? String,
+               let base = AgentMonitorAdapterSanitizer.basename(rawPath) {
+                let clean = sanitizeSafeWireCoverage(base, fallback: "")
+                if !clean.isEmpty {
+                    return clean
+                }
+            }
+        }
+        // For ask_question, show the first question's sanitized summary.
+        if let questions = obj["questions"] as? [[String: Any]],
+           let firstQ = questions.first?["question"] as? String {
+            let clean = sanitizeSafeWireCoverage(firstQ, fallback: "")
+            if !clean.isEmpty {
+                return clean
+            }
+        }
+        // For run_command without toolSummary, show only the safe command verb/subcommand
+        // (up to 2 tokens, stripping path prefixes & secrets).
+        if let cmd = obj["CommandLine"] as? String {
+            let tokens = cmd.split(whereSeparator: { $0.isWhitespace }).prefix(2)
+            let safeTokens: [String] = tokens.compactMap { token in
+                let raw = String(token)
+                if raw.contains("=") || raw.contains("/") || raw.contains("$") {
+                    return raw.hasPrefix("/")
+                        ? URL(fileURLWithPath: raw).lastPathComponent
+                        : nil
+                }
+                return raw
+            }
+            if !safeTokens.isEmpty {
+                let clean = sanitizeSafeWireCoverage(safeTokens.joined(separator: " "), fallback: "")
+                if !clean.isEmpty {
+                    return clean
+                }
+            }
+        }
+        return nil
+    }
+
+    private func sanitizeSafeWireCoverage(
+        _ raw: String,
+        fallback: String
+    ) -> String {
+        let allowedPunct = Set(" _-.·()[]#".unicodeScalars)
+        var out = ""
+        var bytes = 0
+        var lastWasSpace = false
+        for scalar in raw.unicodeScalars {
+            let ch: Character
+            if CharacterSet.alphanumerics.contains(scalar) || allowedPunct.contains(scalar) {
+                ch = Character(scalar)
+                if ch == " " {
+                    if lastWasSpace || out.isEmpty { continue }
+                    lastWasSpace = true
+                } else {
+                    lastWasSpace = false
+                }
+            } else {
+                if lastWasSpace || out.isEmpty { continue }
+                ch = " "
+                lastWasSpace = true
+            }
+            let s = String(ch)
+            if bytes + s.utf8.count > 112 {
+                break
+            }
+            out.append(s)
+            bytes += s.utf8.count
+        }
+        let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? fallback : trimmed
+    }
+
+    private struct ProtoField {
+        let number: UInt64
+        let wireType: UInt8
+        let bytes: Data
+    }
+
+    private func decodeProtobufFields(_ data: Data) -> [ProtoField] {
+        let bytes = [UInt8](data)
+        var index = 0
+        var result: [ProtoField] = []
+
+        func readVarint() -> UInt64? {
+            var value: UInt64 = 0
+            var shift: UInt64 = 0
+            while index < bytes.count && shift < 64 {
+                let b = bytes[index]
+                index += 1
+                value |= UInt64(b & 0x7F) << shift
+                if (b & 0x80) == 0 {
+                    return value
+                }
+                shift += 7
+            }
+            return nil
+        }
+
+        while index < bytes.count && result.count < 64 {
+            guard let tag = readVarint(), tag > 0 else {
+                break
+            }
+            let fieldNumber = tag >> 3
+            let wireType = UInt8(tag & 0x07)
+            switch wireType {
+            case 0:
+                guard readVarint() != nil else { return result }
+            case 1:
+                guard index + 8 <= bytes.count else { return result }
+                index += 8
+            case 2:
+                guard let len = readVarint(),
+                      len <= UInt64(bytes.count - index) else {
+                    return result
+                }
+                let length = Int(len)
+                let slice = Data(bytes[index..<(index + length)])
+                index += length
+                result.append(ProtoField(number: fieldNumber, wireType: 2, bytes: slice))
+            case 5:
+                guard index + 4 <= bytes.count else { return result }
+                index += 4
+            default:
+                return result
+            }
+        }
+        return result
+    }
 }
 
 // MARK: - Orca
@@ -1836,6 +2188,7 @@ struct AgentMonitorOrcaAdapter: AgentMonitorReadOnlySourceAdapter {
                 ?? entry.currentTurnId
                 ?? "orca-\((entry.kind ?? "agent").lowercased())"
 
+            let isActionable = (phase == "waiting_approval" || phase == "waiting_input") && !stale
             records.append(
                 AgentMonitorAdapterRecord(
                     source: source,
@@ -1851,6 +2204,7 @@ struct AgentMonitorOrcaAdapter: AgentMonitorReadOnlySourceAdapter {
                     updatedAtMs: updatedAt,
                     lastProgressAtMs: updatedAt,
                     nowMs: context.nowMs,
+                    actionable: isActionable,
                     stale: stale
                 )
             )
