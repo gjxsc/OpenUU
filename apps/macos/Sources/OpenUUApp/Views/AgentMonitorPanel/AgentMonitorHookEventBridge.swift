@@ -69,7 +69,7 @@ private struct AgentMonitorHookJSONScanner {
                 return false
             }
             skipWhitespace()
-            if key == "workspace_roots" {
+            if key == "workspace_roots" || key == "workspacePaths" {
                 guard parseWorkspaceRoots() else {
                     return false
                 }

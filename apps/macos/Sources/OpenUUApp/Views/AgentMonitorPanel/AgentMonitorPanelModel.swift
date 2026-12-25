@@ -39,6 +39,40 @@ enum AgentMonitorConfirmation: Equatable, Sendable {
     case disableMonitoring
     case installHook(source: AgentMonitorSource)
     case uninstallHook(source: AgentMonitorSource)
+    case enableRemoteApproval(deviceID: String, deviceName: String)
+}
+
+/// Consolidated per-device authorization card shown in the Authorizations tab:
+/// one row per device, merging status-projection + remote-approval state, hiding
+/// expired historical grants, and following the live OpenUU connection state.
+struct AgentMonitorDeviceAuthorizationSummary: Identifiable, Equatable, Sendable {
+    let id: String
+    let deviceID: String?
+    let runtimeRole: AgentMonitorRuntimeRole?
+    let displayName: String
+    let subtitle: String
+    let primaryAuthorization: AgentMonitorAuthorization
+    let approvalAuthorization: AgentMonitorAuthorization?
+    let isConnected: Bool
+    let isRemoteApprovalPersistedEnabled: Bool
+    let isRemoteApprovalActive: Bool
+    let canManageRemoteApproval: Bool
+    let taskCount: Int
+    let isMuted: Bool
+
+    var effectiveScopes: [String] {
+        var combined = primaryAuthorization.scopes
+        if isRemoteApprovalActive, let approval = approvalAuthorization {
+            for scope in approval.scopes where !combined.contains(scope) {
+                combined.append(scope)
+            }
+        }
+        return combined
+    }
+
+    var scopeSummary: String {
+        effectiveScopes.isEmpty ? "未声明范围" : effectiveScopes.joined(separator: "、")
+    }
 }
 
 struct AgentMonitorPanelBanner: Identifiable, Equatable, Sendable {
@@ -78,6 +112,8 @@ final class AgentMonitorPanelModel: ObservableObject {
     @Published private(set) var observerRuntimeObservation: AgentMonitorRuntimeObservation?
     @Published private(set) var pendingHostSubscription: AgentMonitorPendingSubscription?
     @Published private(set) var hostDisplayAliases: [String: String] = [:]
+    @Published private(set) var connectedRemoteDeviceIDs: Set<String> = []
+    @Published private(set) var remoteApprovalAuthorizedDeviceIDs: Set<String> = []
     @Published private(set) var viewedEndedTaskKeys: Set<String> = []
     @Published private(set) var handledPendingTaskKeys: Set<String> = []
     @Published private(set) var runningHostSources: [String: Set<AgentMonitorSource>] = [:]
@@ -125,6 +161,7 @@ final class AgentMonitorPanelModel: ObservableObject {
 
     var onLeftClickPreferenceChanged: ((Bool) -> Void)?
     var onTitlePreferencesChanged: ((Bool, Bool) -> Void)?
+    var onRemoteApprovalAuthorizedDeviceIDsChanged: ((Set<String>) -> Void)?
     var onDisableMonitoringRequested: (() -> Void)?
     var hookConfigStatusProvider: ((AgentMonitorSource) -> AgentMonitorHookInstallStatus)?
     var installHookHandler: ((AgentMonitorSource) -> AgentMonitorRuntimeActionResult)?
@@ -182,6 +219,15 @@ final class AgentMonitorPanelModel: ObservableObject {
     }
 
     var onlineDeviceCount: Int {
+        if hostRuntimeObservation != nil || observerRuntimeObservation != nil {
+            var count = controlledHostSummaries.count
+            if let hostStatus = hostRuntimeObservation?.status,
+               hostStatus.connected,
+               hostStatus.authorized {
+                count += 1
+            }
+            return count
+        }
         let active = snapshot.authorizations.filter { $0.isValid(at: referenceTime) }
         return Set(active.map(\.deviceAlias)).count
     }
@@ -208,6 +254,204 @@ final class AgentMonitorPanelModel: ObservableObject {
 
     var authorizations: [AgentMonitorAuthorization] {
         snapshot.authorizations
+    }
+
+    /// Consolidated, deduplicated per-device authorization list for the UI.
+    /// Shows at most one row per device, hides expired/stale historical grants,
+    /// and binds active display to live OpenUU connection status when runtime
+    /// observations are present.
+    var deviceAuthorizations: [AgentMonitorDeviceAuthorizationSummary] {
+        let hasLiveRuntime = hostRuntimeObservation != nil || observerRuntimeObservation != nil
+        var statusByKey: [String: AgentMonitorAuthorization] = [:]
+        var approvalByKey: [String: AgentMonitorAuthorization] = [:]
+        var orderedKeys: [String] = []
+
+        func keyFor(_ authorization: AgentMonitorAuthorization) -> String {
+            switch authorization.runtimeRole {
+            case .observer:
+                let devID = authorization.hostDeviceID?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let token = (devID?.isEmpty == false) ? devID! : authorization.hostAlias
+                return "observer|\(token)"
+            case .host:
+                return "host|\(authorization.deviceAlias)"
+            case .none:
+                return "sample|\(authorization.hostAlias)|\(authorization.deviceAlias)"
+            }
+        }
+
+        for authorization in snapshot.authorizations {
+            guard !authorization.isRevoked,
+                  referenceTime < authorization.expiresAt else {
+                continue
+            }
+            if hasLiveRuntime {
+                switch authorization.runtimeRole {
+                case .observer:
+                    guard isObserverAuthorizationConnected(authorization) else {
+                        continue
+                    }
+                case .host:
+                    guard isHostAuthorizationConnected(authorization) else {
+                        continue
+                    }
+                case .none:
+                    break
+                }
+            }
+
+            let key = keyFor(authorization)
+            if !orderedKeys.contains(key) {
+                orderedKeys.append(key)
+            }
+            switch authorization.purpose {
+            case .statusProjection:
+                if let existing = statusByKey[key] {
+                    if authorization.revision > existing.revision
+                        || (authorization.revision == existing.revision
+                            && authorization.issuedAt > existing.issuedAt) {
+                        statusByKey[key] = authorization
+                    }
+                } else {
+                    statusByKey[key] = authorization
+                }
+            case .nativeAction:
+                if let existing = approvalByKey[key] {
+                    if authorization.revision > existing.revision
+                        || (authorization.revision == existing.revision
+                            && authorization.issuedAt > existing.issuedAt) {
+                        approvalByKey[key] = authorization
+                    }
+                } else {
+                    approvalByKey[key] = authorization
+                }
+            }
+        }
+
+        var summaries: [AgentMonitorDeviceAuthorizationSummary] = []
+        summaries.reserveCapacity(orderedKeys.count)
+        for key in orderedKeys {
+            guard let primary = statusByKey[key] ?? approvalByKey[key] else {
+                continue
+            }
+            let approval = approvalByKey[key]
+            let isObserver = primary.runtimeRole == .observer
+            let deviceID = isObserver
+                ? primary.hostDeviceID?.trimmingCharacters(in: .whitespacesAndNewlines)
+                : nil
+            let cleanDeviceID = (deviceID?.isEmpty == false) ? deviceID : nil
+            let displayName: String
+            let subtitle: String
+            switch primary.runtimeRole {
+            case .observer:
+                displayName = displayHostName(forHostAlias: primary.hostAlias)
+                subtitle = "被控主机 · 跟随 OpenUU 连接"
+            case .host:
+                displayName = primary.deviceAlias
+                subtitle = "远端观察端 · 跟随 OpenUU 连接"
+            case .none:
+                displayName = primary.deviceAlias
+                subtitle = "\(primary.hostAlias) · \(primary.direction.displayName)"
+            }
+
+            let connected: Bool
+            if hasLiveRuntime {
+                connected = isObserver
+                    ? isObserverAuthorizationConnected(primary)
+                    : isHostAuthorizationConnected(primary)
+            } else {
+                connected = primary.isValid(at: referenceTime)
+            }
+
+            let persistedEnabled = cleanDeviceID.map {
+                isRemoteApprovalEnabled(for: $0)
+            } ?? false
+            let approvalActive = isObserver
+                && connected
+                && persistedEnabled
+                && approval != nil
+                && (observerRuntimeObservation?.status.connected == true)
+                && (observerRuntimeObservation?.status.logicalOpen == true)
+                && (observerRuntimeObservation?.status.authorized == true)
+            let canManageApproval = isObserver && cleanDeviceID != nil && connected
+
+            summaries.append(
+                AgentMonitorDeviceAuthorizationSummary(
+                    id: key,
+                    deviceID: cleanDeviceID,
+                    runtimeRole: primary.runtimeRole,
+                    displayName: displayName,
+                    subtitle: subtitle,
+                    primaryAuthorization: primary,
+                    approvalAuthorization: approval,
+                    isConnected: connected,
+                    isRemoteApprovalPersistedEnabled: persistedEnabled,
+                    isRemoteApprovalActive: approvalActive,
+                    canManageRemoteApproval: canManageApproval,
+                    taskCount: taskCount(forAuthorization: primary.id),
+                    isMuted: primary.isMuted
+                )
+            )
+        }
+        return summaries
+    }
+
+    private func isObserverAuthorizationConnected(
+        _ authorization: AgentMonitorAuthorization
+    ) -> Bool {
+        let devID = authorization.hostDeviceID?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let devID, !devID.isEmpty {
+            if connectedRemoteDeviceIDs.contains(devID) {
+                return true
+            }
+            if let status = observerRuntimeObservation?.status,
+               status.connected {
+                if let peerID = status.peerDeviceID?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                    !peerID.isEmpty {
+                    return peerID == devID
+                }
+                if let activeGrantID = status.grantID, !activeGrantID.isEmpty {
+                    return authorization.id == activeGrantID
+                        || (authorization.purpose == .nativeAction
+                            && snapshot.authorizations.contains {
+                                $0.id == activeGrantID && $0.hostDeviceID == devID
+                            })
+                }
+                return true
+            }
+            // When connectedRemoteDeviceIDs is populated or observer is explicitly
+            // disconnected, stale offline grants must not appear as active.
+            if observerRuntimeObservation != nil || !connectedRemoteDeviceIDs.isEmpty {
+                return false
+            }
+            return true
+        }
+        if let status = observerRuntimeObservation?.status {
+            return status.connected
+        }
+        return true
+    }
+
+    private func isHostAuthorizationConnected(
+        _ authorization: AgentMonitorAuthorization
+    ) -> Bool {
+        guard let status = hostRuntimeObservation?.status else {
+            return true
+        }
+        guard status.connected else {
+            return false
+        }
+        if let peerID = status.peerDeviceID?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !peerID.isEmpty {
+            return authorization.deviceAlias == AgentMonitorRuntimeAlias.device(peerID)
+        }
+        if let activeGrantID = status.grantID, !activeGrantID.isEmpty {
+            return authorization.id == activeGrantID
+        }
+        return true
     }
 
     var connection: AgentMonitorConnectionSummary {
@@ -367,7 +611,8 @@ final class AgentMonitorPanelModel: ObservableObject {
         for authorization in snapshot.authorizations {
             guard authorization.runtimeRole == .observer,
                   authorization.isValid(at: referenceTime),
-                  !authorization.hostAlias.isEmpty else {
+                  !authorization.hostAlias.isEmpty,
+                  isObserverAuthorizationConnected(authorization) else {
                 continue
             }
             authorizedHostKeys.insert(authorization.hostAlias)
@@ -627,6 +872,74 @@ final class AgentMonitorPanelModel: ObservableObject {
             return
         }
         hostDisplayAliases[trimmedID] = normalized
+    }
+
+    func setConnectedRemoteDeviceIDs(_ deviceIDs: Set<String>) {
+        let normalized = Set(
+            deviceIDs
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
+        guard connectedRemoteDeviceIDs != normalized else {
+            return
+        }
+        connectedRemoteDeviceIDs = normalized
+        reconcileHierarchyNavigation(tasks: snapshot.tasks)
+    }
+
+    func setRemoteApprovalAuthorizedDeviceIDs(
+        _ deviceIDs: Set<String>,
+        notify: Bool = false
+    ) {
+        let normalized = Set(
+            deviceIDs
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
+        guard remoteApprovalAuthorizedDeviceIDs != normalized else {
+            return
+        }
+        remoteApprovalAuthorizedDeviceIDs = normalized
+        if notify {
+            onRemoteApprovalAuthorizedDeviceIDsChanged?(normalized)
+        }
+    }
+
+    func isRemoteApprovalEnabled(for deviceID: String?) -> Bool {
+        guard let trimmed = deviceID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return false
+        }
+        return remoteApprovalAuthorizedDeviceIDs.contains(trimmed)
+    }
+
+    func requestEnableRemoteApproval(deviceID: String, deviceName: String) {
+        let trimmedID = deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isScreenLocked, !trimmedID.isEmpty else {
+            return
+        }
+        let cleanName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        pendingConfirmation = .enableRemoteApproval(
+            deviceID: trimmedID,
+            deviceName: cleanName.isEmpty ? AgentMonitorRuntimeAlias.host(trimmedID) : cleanName
+        )
+    }
+
+    func disableRemoteApproval(for deviceID: String) {
+        let trimmedID = deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty else {
+            return
+        }
+        var updated = remoteApprovalAuthorizedDeviceIDs
+        let removed = updated.remove(trimmedID) != nil
+        if removed {
+            setRemoteApprovalAuthorizedDeviceIDs(updated, notify: true)
+        }
+        approvalItems.removeAll()
+        let hostName = displayHostName(
+            forHostAlias: AgentMonitorRuntimeAlias.host(trimmedID)
+        )
+        setBanner(.info, "已关闭“\(hostName)”的远程审批授权；后续连接需重新确认开启。")
     }
 
     func hierarchyTasks(
@@ -895,7 +1208,8 @@ final class AgentMonitorPanelModel: ObservableObject {
             snapshot.authorizations.compactMap { authorization -> String? in
                 guard authorization.runtimeRole == .observer,
                       authorization.isValid(at: referenceTime),
-                      !authorization.hostAlias.isEmpty else {
+                      !authorization.hostAlias.isEmpty,
+                      isObserverAuthorizationConnected(authorization) else {
                     return nil
                 }
                 return authorization.hostAlias
@@ -984,7 +1298,35 @@ final class AgentMonitorPanelModel: ObservableObject {
     // MARK: - Approval Grant & Remote Approval Items
 
     var activeApprovalGrant: AgentMonitorAuthorization? {
-        snapshot.authorizations.first { authorization in
+        if let status = observerRuntimeObservation?.status {
+            guard status.connected, status.logicalOpen, status.authorized else {
+                return nil
+            }
+            let peerID = status.peerDeviceID?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return snapshot.authorizations.first { authorization in
+                guard authorization.purpose == .nativeAction
+                    && authorization.direction == .observerToHost
+                    && authorization.runtimeRole == .observer
+                    && authorization.revokedAt == nil
+                    && referenceTime < authorization.expiresAt
+                    && authorization.scopes.contains("approval.read")
+                    && authorization.scopes.contains("approval.decide") else {
+                    return false
+                }
+                if let peerID, !peerID.isEmpty {
+                    guard authorization.hostDeviceID == peerID else {
+                        return false
+                    }
+                    return isRemoteApprovalEnabled(for: peerID)
+                }
+                if let hostID = authorization.hostDeviceID, !hostID.isEmpty {
+                    return isRemoteApprovalEnabled(for: hostID)
+                }
+                return true
+            }
+        }
+        return snapshot.authorizations.first { authorization in
             authorization.purpose == .nativeAction
                 && authorization.direction == .observerToHost
                 && authorization.runtimeRole == .observer
@@ -1532,6 +1874,31 @@ final class AgentMonitorPanelModel: ObservableObject {
                 setBanner(.error, result.message)
             }
             return result.succeeded
+        case .enableRemoteApproval(let deviceID, let deviceName):
+            var updated = remoteApprovalAuthorizedDeviceIDs
+            updated.insert(deviceID)
+            setRemoteApprovalAuthorizedDeviceIDs(updated, notify: true)
+            referenceTime = max(referenceTime, actionTime)
+            if let status = observerRuntimeObservation?.status,
+               status.connected,
+               status.logicalOpen,
+               status.authorized,
+               (status.peerDeviceID == nil || status.peerDeviceID == deviceID),
+               let requestHandler = requestObserverApprovalGrantHandler {
+                let result = requestHandler(86_400_000)
+                setBanner(
+                    result.succeeded ? .info : .warning,
+                    result.succeeded
+                        ? "已为“\(deviceName)”开启并持久化远程审批授权，有效期跟随 OpenUU 连接状态。"
+                        : result.message
+                )
+            } else {
+                setBanner(
+                    .info,
+                    "已为“\(deviceName)”持久化开启远程审批授权；OpenUU 连接后自动生效。"
+                )
+            }
+            return true
         }
     }
 
@@ -1756,6 +2123,7 @@ final class AgentMonitorPanelModel: ObservableObject {
             replaceAuthorizations(
                 role: .host,
                 records: grantsPayload.grants,
+                localDeviceID: grantsPayload.localDeviceID ?? status.localDeviceID,
                 now: now
             )
         }
@@ -1794,6 +2162,7 @@ final class AgentMonitorPanelModel: ObservableObject {
             replaceAuthorizations(
                 role: .observer,
                 records: grantsPayload.grants,
+                localDeviceID: grantsPayload.localDeviceID ?? status.localDeviceID,
                 now: now
             )
         }
@@ -1929,14 +2298,32 @@ final class AgentMonitorPanelModel: ObservableObject {
     private func replaceAuthorizations(
         role: AgentMonitorRuntimeRole,
         records: [AgentMonitorGrantRecordPayload],
+        localDeviceID: String? = nil,
         now: Date
     ) {
         let existingByID = Dictionary(
             snapshot.authorizations.map { ($0.id, $0) },
             uniquingKeysWith: { first, _ in first }
         )
-        let mapped = records
-            .filter { !$0.grantID.isEmpty }
+        let normalizedLocalID = localDeviceID?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let roleFiltered = records.filter { record in
+            guard !record.grantID.isEmpty else {
+                return false
+            }
+            guard let local = normalizedLocalID, !local.isEmpty else {
+                return true
+            }
+            switch role {
+            case .host:
+                return record.issuerDeviceID == local
+                    && record.subjectDeviceID != local
+            case .observer:
+                return record.subjectDeviceID == local
+                    && record.issuerDeviceID != local
+            }
+        }
+        let mapped = roleFiltered
             .map { mappedAuthorization($0, role: role, existing: existingByID[$0.grantID], now: now) }
         let mappedIDs = Set(mapped.map(\.id))
 
@@ -2616,6 +3003,8 @@ final class AgentMonitorPanelModel: ObservableObject {
             case .disableMonitoring:
                 break
             case .installHook, .uninstallHook:
+                break
+            case .enableRemoteApproval:
                 break
             }
         }

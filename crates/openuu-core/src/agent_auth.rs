@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use agent_monitor::auth::{
     AuthContext, AuthError, Direction, GrantEngine, GrantRecord, GrantRequest, GrantStatus,
-    Purpose, MAX_APPROVAL_TTL_MS, MAX_GRANT_TTL_MS,
+    Purpose, MAX_GRANT_TTL_MS,
 };
 use agent_monitor::store::{Store, StoreError};
 use thiserror::Error;
@@ -463,8 +463,7 @@ fn validate_grant_lifetime(
         return Err(AuthError::InvalidLifetime);
     }
     let max_ttl = match purpose {
-        Purpose::StatusProjection => MAX_GRANT_TTL_MS,
-        Purpose::NativeAction => MAX_APPROVAL_TTL_MS,
+        Purpose::StatusProjection | Purpose::NativeAction => MAX_GRANT_TTL_MS,
     };
     if expires_at_ms - issued_at_ms > max_ttl {
         return Err(AuthError::InvalidLifetime);
@@ -662,7 +661,7 @@ mod tests {
                         direction: Direction::ObserverToHost,
                         purpose: Purpose::NativeAction,
                         expected_revision: 0,
-                        expires_at_ms: 301_001,
+                        expires_at_ms: 1_000 + MAX_GRANT_TTL_MS + 1,
                         scopes: vec!["approval.decide".into(), "approval.read".into()],
                         nonce: vec![3; 16],
                     },
@@ -673,11 +672,11 @@ mod tests {
             Some(&AuthError::InvalidLifetime)
         );
         assert_eq!(
-            validate_grant_lifetime(Purpose::NativeAction, 1_000, 301_000),
+            validate_grant_lifetime(Purpose::NativeAction, 1_000, 1_000 + MAX_GRANT_TTL_MS),
             Ok(())
         );
         assert_eq!(
-            validate_grant_lifetime(Purpose::NativeAction, 1_000, 301_001),
+            validate_grant_lifetime(Purpose::NativeAction, 1_000, 1_000 + MAX_GRANT_TTL_MS + 1),
             Err(AuthError::InvalidLifetime)
         );
 

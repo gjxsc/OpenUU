@@ -1280,6 +1280,854 @@ struct AgentMonitorT3CodeAdapter: AgentMonitorReadOnlySourceAdapter {
     }
 }
 
+// MARK: - Antigravity
+
+struct AgentMonitorAntigravityAdapter: AgentMonitorReadOnlySourceAdapter {
+    let source: AgentMonitorSource = .antigravity
+    private let databaseOverride: URL?
+    private let maxSessions: Int
+
+    init(databaseOverride: URL? = nil, maxSessions: Int = 64) {
+        self.databaseOverride = databaseOverride
+        self.maxSessions = max(1, maxSessions)
+    }
+
+    func collect(context: AgentMonitorAdapterContext) -> AgentMonitorAdapterOutput {
+        let databaseURL = databaseOverride ?? antigravityDatabaseURL(context: context)
+        guard FileManager.default.fileExists(atPath: databaseURL.path) else {
+            return AgentMonitorAdapterOutput(
+                health: AgentMonitorAdapterHealth(
+                    source: source,
+                    status: "offline",
+                    hostVersion: "Antigravity",
+                    coverage: "SQLite metadata (read-only)",
+                    confidence: "unknown",
+                    observedAtMs: context.nowMs,
+                    detail: "未检测到 Antigravity 本地会话摘要库"
+                ),
+                records: []
+            )
+        }
+
+        let scanResult = AgentMonitorReadOnlySQLite.withDatabase(at: databaseURL) { database -> (Bool, [AgentMonitorAdapterRecord]) in
+            guard AgentMonitorReadOnlySQLite.hasTable("conversation_summaries", in: database) else {
+                return (false, [])
+            }
+            let columns = AgentMonitorReadOnlySQLite.columns(
+                of: "conversation_summaries",
+                in: database
+            )
+            guard columns.contains("conversation_id") else {
+                return (false, [])
+            }
+
+            let allowTitle = context.allowToolDisplayTitles && !context.hideSessionTitles
+            let selectParts = [
+                "COALESCE(conversation_id, '')",
+                allowTitle && columns.contains("title")
+                    ? "substr(COALESCE(title, ''), 1, 512)"
+                    : "''",
+                columns.contains("workspace_uris")
+                    ? "substr(COALESCE(workspace_uris, ''), 1, 2048)"
+                    : "''",
+                columns.contains("status")
+                    ? "substr(COALESCE(status, ''), 1, 128)"
+                    : "''",
+                columns.contains("project_id")
+                    ? "substr(COALESCE(project_id, ''), 1, 256)"
+                    : "''",
+                columns.contains("parent_conversation_id")
+                    ? "substr(COALESCE(parent_conversation_id, ''), 1, 256)"
+                    : "''",
+                columns.contains("nesting_depth")
+                    ? "COALESCE(CAST(nesting_depth AS INTEGER), 0)"
+                    : "0",
+                columns.contains("not_fully_idle")
+                    ? "COALESCE(CAST(not_fully_idle AS INTEGER), 0)"
+                    : "0",
+                columns.contains("killed")
+                    ? "COALESCE(CAST(killed AS INTEGER), 0)"
+                    : "0",
+                columns.contains("last_modified_time")
+                    ? "COALESCE(CAST(last_modified_time AS TEXT), '')"
+                    : "''",
+                columns.contains("last_user_input_time")
+                    ? "COALESCE(CAST(last_user_input_time AS TEXT), '')"
+                    : "''",
+            ]
+
+            var predicates: [String] = []
+            if columns.contains("parent_conversation_id") {
+                predicates.append("COALESCE(parent_conversation_id, '') = ''")
+            }
+            if columns.contains("nesting_depth") {
+                predicates.append("COALESCE(CAST(nesting_depth AS INTEGER), 0) = 0")
+            }
+            let whereSQL = predicates.isEmpty
+                ? ""
+                : " WHERE \(predicates.joined(separator: " AND "))"
+            let orderSQL = columns.contains("last_modified_time")
+                ? " ORDER BY last_modified_time DESC"
+                : ""
+            let sql = "SELECT \(selectParts.joined(separator: ", ")) "
+                + "FROM conversation_summaries\(whereSQL)\(orderSQL) "
+                + "LIMIT \(maxSessions * 4)"
+
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK,
+                  let statement else {
+                return (false, [])
+            }
+            defer {
+                sqlite3_finalize(statement)
+            }
+
+            var records: [AgentMonitorAdapterRecord] = []
+            let activeStaleAfterMs: UInt64 = 600_000
+            let retentionMs: UInt64 = 86_400_000
+
+            while sqlite3_step(statement) == SQLITE_ROW {
+                let conversationID = AgentMonitorReadOnlySQLite.text(statement, 0)
+                guard !conversationID.isEmpty else {
+                    continue
+                }
+                let parentID = AgentMonitorReadOnlySQLite.text(statement, 5)
+                let nestingDepth = sqlite3_column_int64(statement, 6)
+                guard parentID.isEmpty, nestingDepth == 0 else {
+                    continue
+                }
+
+                let rawTitle = AgentMonitorReadOnlySQLite.text(statement, 1)
+                let rawWorkspaceURIs = AgentMonitorReadOnlySQLite.text(statement, 2)
+                let rawStatus = AgentMonitorReadOnlySQLite.text(statement, 3)
+                let projectID = AgentMonitorReadOnlySQLite.text(statement, 4)
+                let notFullyIdle = sqlite3_column_int64(statement, 7) != 0
+                let killed = sqlite3_column_int64(statement, 8) != 0
+                let modifiedRaw = AgentMonitorReadOnlySQLite.text(statement, 9)
+                let userInputRaw = AgentMonitorReadOnlySQLite.text(statement, 10)
+
+                let modifiedMs = parseAntigravityTimestampMs(modifiedRaw)
+                let userInputMs = parseAntigravityTimestampMs(userInputRaw)
+                let updatedAt = max(modifiedMs ?? 0, userInputMs ?? 0)
+                guard updatedAt > 0 else {
+                    continue
+                }
+
+                let age = context.nowMs > updatedAt ? context.nowMs - updatedAt : 0
+                let (phase, confidence, stale) = mapStatus(
+                    rawStatus: rawStatus,
+                    notFullyIdle: notFullyIdle,
+                    killed: killed,
+                    ageMs: age,
+                    staleAfterMs: activeStaleAfterMs
+                )
+                let isLive = phase == "running"
+                    || phase == "waiting_approval"
+                    || phase == "waiting_input"
+                    || phase == "background"
+                    || phase == "loaded"
+                if !isLive && age > retentionMs {
+                    continue
+                }
+
+                let workspacePath = extractFirstWorkspacePath(from: rawWorkspaceURIs)
+                let projectLabel = AgentMonitorAdapterSanitizer.projectLabel(
+                    explicit: nil,
+                    fallbackPath: workspacePath,
+                    allowToolDisplayTitles: false
+                )
+                let taskLabel = AgentMonitorAdapterSanitizer.toolSessionLabel(
+                    rawTitle,
+                    allowToolDisplayTitles: context.allowToolDisplayTitles,
+                    hideSessionTitles: context.hideSessionTitles
+                )
+                let projectIdentity = workspacePath
+                    ?? (projectID.isEmpty ? conversationID : projectID)
+
+                records.append(
+                    AgentMonitorAdapterRecord(
+                        source: source,
+                        hostAlias: context.hostAlias,
+                        sessionRawID: conversationID,
+                        turnRawID: "antigravity-main",
+                        projectIdentity: projectIdentity,
+                        projectLabel: projectLabel,
+                        taskLabel: taskLabel,
+                        phase: phase,
+                        confidence: confidence,
+                        coverage: "SQLite metadata (read-only)",
+                        updatedAtMs: updatedAt,
+                        lastProgressAtMs: updatedAt,
+                        nowMs: context.nowMs,
+                        stale: stale
+                    )
+                )
+            }
+
+            records.sort { lhs, rhs in
+                if lhs.updatedAtMs != rhs.updatedAtMs {
+                    return lhs.updatedAtMs > rhs.updatedAtMs
+                }
+                return lhs.taskID < rhs.taskID
+            }
+            if records.count > maxSessions {
+                records = Array(records.prefix(maxSessions))
+            }
+            return (true, records)
+        }
+
+        guard let (recognized, records) = scanResult else {
+            return AgentMonitorAdapterOutput(
+                health: AgentMonitorAdapterHealth(
+                    source: source,
+                    status: "degraded",
+                    hostVersion: "Antigravity",
+                    coverage: "SQLite metadata (read-only)",
+                    confidence: "unknown",
+                    observedAtMs: context.nowMs,
+                    detail: "Antigravity 会话摘要库暂时无法只读打开"
+                ),
+                records: []
+            )
+        }
+        return AgentMonitorAdapterOutput(
+            health: AgentMonitorAdapterHealth(
+                source: source,
+                status: recognized ? "ok" : "unsupported",
+                hostVersion: "Antigravity",
+                coverage: "SQLite metadata (read-only)",
+                confidence: records.isEmpty ? "unknown" : "reported",
+                observedAtMs: context.nowMs,
+                detail: recognized
+                    ? "已连接 Antigravity 只读会话摘要库"
+                    : "Antigravity 会话摘要库 schema 缺少必要元数据列"
+            ),
+            records: records
+        )
+    }
+
+    private func antigravityDatabaseURL(context: AgentMonitorAdapterContext) -> URL {
+        if let override = context.environment["ANTIGRAVITY_HOME"],
+           override.hasPrefix("/") {
+            return URL(fileURLWithPath: override, isDirectory: true)
+                .appendingPathComponent("conversation_summaries.db")
+        }
+        return context.homeDirectory
+            .appendingPathComponent(".gemini", isDirectory: true)
+            .appendingPathComponent("antigravity", isDirectory: true)
+            .appendingPathComponent("conversation_summaries.db")
+    }
+
+    private func mapStatus(
+        rawStatus: String,
+        notFullyIdle: Bool,
+        killed: Bool,
+        ageMs: UInt64,
+        staleAfterMs: UInt64
+    ) -> (phase: String, confidence: String, stale: Bool) {
+        if killed {
+            return ("cancelled", "reported", false)
+        }
+        var token = rawStatus
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        for prefix in ["cascade_run_status_", "run_state_", "status_"] {
+            if token.hasPrefix(prefix) {
+                token.removeFirst(prefix.count)
+                break
+            }
+        }
+        token = token.replacingOccurrences(of: "-", with: "_")
+
+        switch token {
+        case "running", "in_progress", "inprogress", "invoking", "working", "executing":
+            if ageMs > staleAfterMs {
+                return ("stopped_unconfirmed", "inferred", true)
+            }
+            return ("running", "reported", false)
+        case "waiting_approval", "waitingapproval", "waiting_permission", "approval":
+            if ageMs > staleAfterMs {
+                return ("stopped_unconfirmed", "inferred", true)
+            }
+            return ("waiting_approval", "reported", false)
+        case "waiting_for_user", "waiting_input", "waitinginput", "waiting_user_input":
+            if ageMs > staleAfterMs {
+                return ("stopped_unconfirmed", "inferred", true)
+            }
+            return ("waiting_input", "reported", false)
+        case "background":
+            if ageMs > staleAfterMs {
+                return ("stopped_unconfirmed", "inferred", true)
+            }
+            return ("background", "reported", false)
+        case "cancelling", "canceling", "cancelled", "canceled", "interrupted":
+            return ("cancelled", "reported", false)
+        case "failed", "error", "system_error", "systemerror":
+            return ("failed", "reported", false)
+        case "limited", "rate_limited", "ratelimited", "quota_exceeded", "quotaexceeded":
+            return ("limited", "reported", false)
+        case "completed", "complete", "done", "idle", "":
+            if notFullyIdle {
+                if ageMs > staleAfterMs {
+                    return ("stopped_unconfirmed", "inferred", true)
+                }
+                return ("background", "reported", false)
+            }
+            return ("completed", "reported", false)
+        case "loaded", "open", "active":
+            if notFullyIdle {
+                if ageMs > staleAfterMs {
+                    return ("stopped_unconfirmed", "inferred", true)
+                }
+                return ("background", "reported", false)
+            }
+            return ("loaded", "reported", false)
+        default:
+            return ("unknown", "unknown", false)
+        }
+    }
+
+    private func extractFirstWorkspacePath(from raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.hasPrefix("["),
+           let data = trimmed.data(using: .utf8),
+           let items = try? JSONSerialization.jsonObject(with: data) as? [String] {
+            for item in items {
+                if let path = localPath(fromWorkspaceEntry: item) {
+                    return path
+                }
+            }
+            return nil
+        }
+        return localPath(fromWorkspaceEntry: trimmed)
+    }
+
+    private func localPath(fromWorkspaceEntry entry: String) -> String? {
+        let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.hasPrefix("file://"),
+           let url = URL(string: trimmed),
+           url.isFileURL {
+            return AgentMonitorAdapterSanitizer.normalizedPath(url.path)
+        }
+        return AgentMonitorAdapterSanitizer.normalizedPath(trimmed)
+    }
+
+    private func parseAntigravityTimestampMs(_ raw: String) -> UInt64? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return nil
+        }
+        if let value = AgentMonitorAdapterSanitizer.epochMs(fromISO8601: trimmed) {
+            return value
+        }
+        if let numeric = Double(trimmed) {
+            return AgentMonitorAdapterSanitizer.normalizeEpoch(numeric)
+        }
+        // Normalize SQLite datetime strings like "2026-12-25 00:57:19.286138+00:00"
+        // into RFC 3339 with millisecond precision for ISO8601DateFormatter.
+        var normalized = trimmed
+        if normalized.count >= 11 {
+            let sepIndex = normalized.index(normalized.startIndex, offsetBy: 10)
+            if normalized[sepIndex] == " " {
+                normalized.replaceSubrange(sepIndex...sepIndex, with: "T")
+            }
+        }
+        if let dotIndex = normalized.firstIndex(of: ".") {
+            let fracStart = normalized.index(after: dotIndex)
+            var fracEnd = fracStart
+            while fracEnd < normalized.endIndex, normalized[fracEnd].isASCII, normalized[fracEnd].isNumber {
+                fracEnd = normalized.index(after: fracEnd)
+            }
+            let fracDigits = normalized[fracStart..<fracEnd]
+            if fracDigits.count > 3 {
+                let kept = fracDigits.prefix(3)
+                normalized.replaceSubrange(fracStart..<fracEnd, with: kept)
+            }
+        }
+        if !normalized.hasSuffix("Z")
+            && !normalized.contains("+")
+            && normalized.dropFirst(10).firstIndex(of: "-") == nil {
+            normalized.append("Z")
+        }
+        return AgentMonitorAdapterSanitizer.epochMs(fromISO8601: normalized)
+    }
+}
+
+// MARK: - Orca
+
+struct AgentMonitorOrcaAdapter: AgentMonitorReadOnlySourceAdapter {
+    typealias CommandRunner = @Sendable (String, [String], TimeInterval) -> CommandResult
+
+    struct CommandResult: Sendable {
+        let exitCode: Int32
+        let stdout: Data
+        let timedOut: Bool
+    }
+
+    let source: AgentMonitorSource = .orca
+    private let executableOverride: String?
+    private let commandRunner: CommandRunner
+    private let maxSessions: Int
+    private let timeoutSeconds: TimeInterval
+
+    init(
+        executableOverride: String? = nil,
+        commandRunner: CommandRunner? = nil,
+        maxSessions: Int = 64,
+        timeoutSeconds: TimeInterval = 2.5
+    ) {
+        self.executableOverride = executableOverride
+        self.commandRunner = commandRunner ?? { executable, arguments, timeout in
+            Self.runReadOnlyCLI(
+                executable: executable,
+                arguments: arguments,
+                timeoutSeconds: timeout
+            )
+        }
+        self.maxSessions = max(1, maxSessions)
+        self.timeoutSeconds = max(0.2, timeoutSeconds)
+    }
+
+    func collect(context: AgentMonitorAdapterContext) -> AgentMonitorAdapterOutput {
+        guard let executable = resolveExecutable(context: context) else {
+            return AgentMonitorAdapterOutput(
+                health: AgentMonitorAdapterHealth(
+                    source: source,
+                    status: "offline",
+                    hostVersion: "Orca CLI",
+                    coverage: "Orca CLI agent list (read-only)",
+                    confidence: "unknown",
+                    observedAtMs: context.nowMs,
+                    detail: "未检测到 Orca CLI 可执行文件"
+                ),
+                records: []
+            )
+        }
+
+        let result = commandRunner(
+            executable,
+            ["agent", "list", "--environment", "local", "--json"],
+            timeoutSeconds
+        )
+        if result.timedOut {
+            return AgentMonitorAdapterOutput(
+                health: AgentMonitorAdapterHealth(
+                    source: source,
+                    status: "degraded",
+                    hostVersion: "Orca CLI",
+                    coverage: "Orca CLI agent list (read-only)",
+                    confidence: "unknown",
+                    observedAtMs: context.nowMs,
+                    detail: "查询 Orca CLI 会话列表超时"
+                ),
+                records: []
+            )
+        }
+        guard !result.stdout.isEmpty,
+              let envelope = try? JSONDecoder().decode(OrcaListEnvelope.self, from: result.stdout) else {
+            return AgentMonitorAdapterOutput(
+                health: AgentMonitorAdapterHealth(
+                    source: source,
+                    status: result.exitCode == 0 ? "degraded" : "offline",
+                    hostVersion: "Orca CLI",
+                    coverage: "Orca CLI agent list (read-only)",
+                    confidence: "unknown",
+                    observedAtMs: context.nowMs,
+                    detail: result.exitCode == 0
+                        ? "Orca CLI 返回内容无法解析"
+                        : "Orca 当前未运行或无法读取本地运行时"
+                ),
+                records: []
+            )
+        }
+
+        if envelope.ok == false {
+            let errorCode = (envelope.error?.code ?? "").lowercased()
+            let offline = errorCode.contains("not_running")
+                || errorCode.contains("unavailable")
+                || errorCode.contains("connect")
+            return AgentMonitorAdapterOutput(
+                health: AgentMonitorAdapterHealth(
+                    source: source,
+                    status: offline ? "offline" : "degraded",
+                    hostVersion: "Orca CLI",
+                    coverage: "Orca CLI agent list (read-only)",
+                    confidence: "unknown",
+                    observedAtMs: context.nowMs,
+                    detail: offline
+                        ? "Orca 当前未运行或运行时暂不可用"
+                        : "Orca 只读查询返回错误（\(errorCode.isEmpty ? "unknown" : errorCode)）"
+                ),
+                records: []
+            )
+        }
+
+        guard let agents = envelope.result?.agents else {
+            return AgentMonitorAdapterOutput(
+                health: AgentMonitorAdapterHealth(
+                    source: source,
+                    status: "degraded",
+                    hostVersion: "Orca CLI",
+                    coverage: "Orca CLI agent list (read-only)",
+                    confidence: "unknown",
+                    observedAtMs: context.nowMs,
+                    detail: "Orca CLI 返回结构缺少 agents 列表"
+                ),
+                records: []
+            )
+        }
+
+        let truncated = envelope.result?.truncated == true
+        let activeStaleAfterMs: UInt64 = 600_000
+        let retentionMs: UInt64 = 86_400_000
+        let coverage = truncated
+            ? "Orca CLI agent list (read-only - truncated)"
+            : "Orca CLI agent list (read-only)"
+
+        var records: [AgentMonitorAdapterRecord] = []
+        var seenSessionIDs = Set<String>()
+
+        for entry in agents {
+            let rawID = (entry.orcaSessionId ?? entry.sessionId ?? entry.id ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawID.isEmpty,
+                  seenSessionIDs.insert(rawID).inserted else {
+                continue
+            }
+
+            let updatedAt = entry.updatedAt?.milliseconds ?? context.nowMs
+            let age = context.nowMs > updatedAt ? context.nowMs - updatedAt : 0
+            let (phase, confidence, stale) = mapState(
+                rawState: entry.state ?? entry.status ?? "",
+                waitingFor: entry.waitingFor ?? entry.waiting_for ?? "",
+                outcome: entry.outcome ?? entry.terminationReason ?? "",
+                ageMs: age,
+                staleAfterMs: activeStaleAfterMs
+            )
+            let isLive = phase == "running"
+                || phase == "waiting_approval"
+                || phase == "waiting_input"
+                || phase == "background"
+                || phase == "loaded"
+            if !isLive && age > retentionMs {
+                continue
+            }
+
+            let projectLabel = resolveProjectLabel(
+                repo: entry.repo,
+                workspace: entry.workspace
+            )
+            let taskLabel = AgentMonitorAdapterSanitizer.toolSessionLabel(
+                entry.title,
+                allowToolDisplayTitles: context.allowToolDisplayTitles,
+                hideSessionTitles: context.hideSessionTitles
+            )
+            let projectIdentity = entry.repo
+                ?? entry.workspace
+                ?? entry.worktreeId
+                ?? rawID
+            let turnRawID = entry.activeTurnId
+                ?? entry.currentTurnId
+                ?? "orca-\((entry.kind ?? "agent").lowercased())"
+
+            records.append(
+                AgentMonitorAdapterRecord(
+                    source: source,
+                    hostAlias: context.hostAlias,
+                    sessionRawID: rawID,
+                    turnRawID: turnRawID,
+                    projectIdentity: projectIdentity,
+                    projectLabel: projectLabel,
+                    taskLabel: taskLabel,
+                    phase: phase,
+                    confidence: confidence,
+                    coverage: coverage,
+                    updatedAtMs: updatedAt,
+                    lastProgressAtMs: updatedAt,
+                    nowMs: context.nowMs,
+                    stale: stale
+                )
+            )
+        }
+
+        records.sort { lhs, rhs in
+            if lhs.updatedAtMs != rhs.updatedAtMs {
+                return lhs.updatedAtMs > rhs.updatedAtMs
+            }
+            return lhs.taskID < rhs.taskID
+        }
+        if records.count > maxSessions {
+            records = Array(records.prefix(maxSessions))
+        }
+
+        return AgentMonitorAdapterOutput(
+            health: AgentMonitorAdapterHealth(
+                source: source,
+                status: truncated ? "degraded" : "ok",
+                hostVersion: "Orca CLI",
+                coverage: coverage,
+                confidence: records.isEmpty ? "unknown" : "reported",
+                observedAtMs: context.nowMs,
+                detail: truncated
+                    ? "Orca 返回列表已截断，仅展示部分会话状态"
+                    : "已连接 Orca 只读 CLI 会话列表"
+            ),
+            records: records
+        )
+    }
+
+    private func resolveExecutable(context: AgentMonitorAdapterContext) -> String? {
+        if let override = executableOverride, !override.isEmpty {
+            return override
+        }
+        let fm = FileManager.default
+        if let envCLI = context.environment["ORCA_CLI_COMMAND"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           envCLI.hasPrefix("/"),
+           fm.isExecutableFile(atPath: envCLI) {
+            return envCLI
+        }
+        if let pathEnv = context.environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") {
+                let candidate = URL(fileURLWithPath: String(dir), isDirectory: true)
+                    .appendingPathComponent("orca").path
+                if fm.isExecutableFile(atPath: candidate) {
+                    return candidate
+                }
+            }
+        }
+        let standardCandidates = [
+            "/usr/local/bin/orca",
+            "/opt/homebrew/bin/orca",
+            "/Applications/Orca.app/Contents/Resources/bin/orca",
+            context.homeDirectory
+                .appendingPathComponent("Applications/Orca.app/Contents/Resources/bin/orca")
+                .path,
+        ]
+        for candidate in standardCandidates where fm.isExecutableFile(atPath: candidate) {
+            return candidate
+        }
+        return nil
+    }
+
+    private func resolveProjectLabel(repo: String?, workspace: String?) -> String? {
+        for raw in [repo, workspace] {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty else {
+                continue
+            }
+            if trimmed.hasPrefix("/") {
+                if let name = AgentMonitorAdapterSanitizer.basename(trimmed) {
+                    return name
+                }
+            } else if let name = AgentMonitorAdapterSanitizer.sanitizedLabel(trimmed) {
+                return name
+            }
+        }
+        return nil
+    }
+
+    private func mapState(
+        rawState: String,
+        waitingFor: String,
+        outcome: String,
+        ageMs: UInt64,
+        staleAfterMs: UInt64
+    ) -> (phase: String, confidence: String, stale: Bool) {
+        let state = rawState
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+        let wait = waitingFor
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+        let outcomeToken = outcome
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+
+        switch state {
+        case "working", "running", "in_progress", "inprogress", "active":
+            if ageMs > staleAfterMs {
+                return ("stopped_unconfirmed", "inferred", true)
+            }
+            return ("running", "reported", false)
+        case "blocked", "waiting":
+            if ageMs > staleAfterMs {
+                return ("stopped_unconfirmed", "inferred", true)
+            }
+            switch wait {
+            case "approval", "permission", "permission_request", "permissionrequest", "tool_approval", "toolapproval":
+                return ("waiting_approval", "reported", false)
+            default:
+                return ("waiting_input", "reported", false)
+            }
+        case "waiting_approval", "waitingapproval":
+            if ageMs > staleAfterMs {
+                return ("stopped_unconfirmed", "inferred", true)
+            }
+            return ("waiting_approval", "reported", false)
+        case "waiting_input", "waitinginput":
+            if ageMs > staleAfterMs {
+                return ("stopped_unconfirmed", "inferred", true)
+            }
+            return ("waiting_input", "reported", false)
+        case "done", "completed", "complete":
+            switch outcomeToken {
+            case "failed", "error", "failure":
+                return ("failed", "reported", false)
+            case "cancelled", "canceled", "interrupted", "aborted", "stopped_by_user":
+                return ("cancelled", "reported", false)
+            case "limited", "rate_limited", "ratelimited", "quota_exceeded", "quotaexceeded":
+                return ("limited", "reported", false)
+            default:
+                return ("completed", "reported", false)
+            }
+        case "failed", "error":
+            return ("failed", "reported", false)
+        case "cancelled", "canceled", "interrupted", "aborted":
+            return ("cancelled", "reported", false)
+        case "limited", "rate_limited", "ratelimited", "quota_exceeded":
+            return ("limited", "reported", false)
+        case "stopped":
+            return ("stopped_unconfirmed", "inferred", true)
+        case "idle", "loaded":
+            return ("loaded", "reported", false)
+        default:
+            return ("unknown", "unknown", false)
+        }
+    }
+
+    private static func runReadOnlyCLI(
+        executable: String,
+        arguments: [String],
+        timeoutSeconds: TimeInterval
+    ) -> CommandResult {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+        process.standardInput = FileHandle.nullDevice
+
+        final class OutputBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var data = Data()
+            private let maxBytes = 2 * 1024 * 1024
+
+            func append(_ chunk: Data) {
+                guard !chunk.isEmpty else { return }
+                lock.lock()
+                defer { lock.unlock() }
+                if data.count < maxBytes {
+                    let remaining = maxBytes - data.count
+                    data.append(chunk.prefix(remaining))
+                }
+            }
+
+            func snapshot() -> Data {
+                lock.lock()
+                defer { lock.unlock() }
+                return data
+            }
+        }
+
+        let box = OutputBox()
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            exitSemaphore.signal()
+        }
+
+        do {
+            try process.run()
+        } catch {
+            return CommandResult(exitCode: -1, stdout: Data(), timedOut: false)
+        }
+
+        let readGroup = DispatchGroup()
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            let handle = stdoutPipe.fileHandleForReading
+            while true {
+                let chunk = handle.availableData
+                if chunk.isEmpty {
+                    break
+                }
+                box.append(chunk)
+            }
+            readGroup.leave()
+        }
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            _ = try? stderrPipe.fileHandleForReading.readToEnd()
+            readGroup.leave()
+        }
+
+        let waitResult = exitSemaphore.wait(timeout: .now() + timeoutSeconds)
+        if waitResult == .timedOut {
+            process.terminate()
+            _ = exitSemaphore.wait(timeout: .now() + 0.5)
+            try? stdoutPipe.fileHandleForReading.close()
+            try? stderrPipe.fileHandleForReading.close()
+            return CommandResult(exitCode: -1, stdout: Data(), timedOut: true)
+        }
+
+        _ = readGroup.wait(timeout: .now() + 0.5)
+        return CommandResult(
+            exitCode: process.terminationStatus,
+            stdout: box.snapshot(),
+            timedOut: false
+        )
+    }
+
+    // Strict whitelist DTO: deliberately omits `lastAssistantMessage` and any
+    // free-form transcript/message fields so they are never retained or emitted.
+    private struct OrcaListEnvelope: Decodable {
+        let ok: Bool?
+        let result: ResultPayload?
+        let error: ErrorPayload?
+
+        struct ResultPayload: Decodable {
+            let agents: [AgentEntry]?
+            let truncated: Bool?
+        }
+
+        struct ErrorPayload: Decodable {
+            let code: String?
+        }
+
+        struct AgentEntry: Decodable {
+            let orcaSessionId: String?
+            let sessionId: String?
+            let id: String?
+            let kind: String?
+            let agent: String?
+            let state: String?
+            let status: String?
+            let waitingFor: String?
+            let waiting_for: String?
+            let outcome: String?
+            let terminationReason: String?
+            let worktreeId: String?
+            let workspace: String?
+            let repo: String?
+            let title: String?
+            let updatedAt: FlexibleTimestamp?
+            let activeTurnId: String?
+            let currentTurnId: String?
+        }
+    }
+}
+
 // MARK: - Shared helpers
 
 private struct FlexibleTimestamp: Decodable {

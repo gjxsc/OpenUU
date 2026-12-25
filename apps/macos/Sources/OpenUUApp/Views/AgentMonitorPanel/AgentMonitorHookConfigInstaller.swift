@@ -30,6 +30,7 @@ enum AgentMonitorHookConfigError: Error, Equatable {
 
 enum AgentMonitorHookConfigInstaller {
     static let supportedSources: [AgentMonitorSource] = [
+        .antigravity,
         .zcode,
         .minimaxCode,
         .kimiCode,
@@ -39,6 +40,12 @@ enum AgentMonitorHookConfigInstaller {
     ]
 
     private static let hookArgument = "--agent-monitor-hook"
+    private static let antigravityHookName = "openuu-agent-monitor"
+    private static let antigravityEvents = [
+        "SessionStart",
+        "PreInvocation",
+        "Stop",
+    ]
     private static let zcodeEvents = [
         "SessionStart",
         "UserPromptSubmit",
@@ -97,6 +104,14 @@ enum AgentMonitorHookConfigInstaller {
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> URL? {
         switch source {
+        case .antigravity:
+            let base = environmentBase(
+                environment["ANTIGRAVITY_CONFIG_DIR"],
+                relativeTo: homeDirectory
+            ) ?? homeDirectory
+                .appendingPathComponent(".gemini", isDirectory: true)
+                .appendingPathComponent("config", isDirectory: true)
+            return base.appendingPathComponent("hooks.json")
         case .zcode:
             return homeDirectory
                 .appendingPathComponent(".zcode", isDirectory: true)
@@ -175,6 +190,11 @@ enum AgentMonitorHookConfigInstaller {
         let isInstalled: Bool
         do {
             switch source {
+            case .antigravity:
+                guard let root = try parseJSONObject(data) else {
+                    return invalidStatus(target)
+                }
+                isInstalled = containsManagedAntigravityHook(in: root)
             case .zcode:
                 guard let root = try parseJSONObject(data),
                       let hooks = root["hooks"] as? [String: Any],
@@ -264,6 +284,8 @@ enum AgentMonitorHookConfigInstaller {
         let before = try readExistingData(at: target)
         let result: TransformResult
         switch source {
+        case .antigravity:
+            result = try antigravityInstall(before: before)
         case .zcode, .minimaxCode, .trae, .codebuddy:
             result = try groupedInstall(
                 before: before,
@@ -300,6 +322,8 @@ enum AgentMonitorHookConfigInstaller {
         let before = try readExistingData(at: target)
         let result: TransformResult
         switch source {
+        case .antigravity:
+            result = try antigravityUninstall(before: before)
         case .zcode, .minimaxCode, .trae, .codebuddy:
             result = try groupedUninstall(
                 before: before,
@@ -610,6 +634,171 @@ enum AgentMonitorHookConfigInstaller {
             changed: true,
             added: added,
             removed: 0
+        )
+    }
+
+    private static func containsManagedAntigravityHook(
+        in root: [String: Any]
+    ) -> Bool {
+        guard let hookSpec = root[antigravityHookName] as? [String: Any] else {
+            return false
+        }
+        if let enabled = hookSpec["enabled"], jsonBool(enabled) == false {
+            return false
+        }
+        return antigravityEvents.contains { event in
+            guard let handlers = hookSpec[event] as? [Any] else {
+                return false
+            }
+            return handlers.contains { item in
+                guard let entry = item as? [String: Any],
+                      let command = entry["command"] as? String else {
+                    return false
+                }
+                return isManagedCommand(command, for: .antigravity)
+            }
+        }
+    }
+
+    private static func antigravityInstall(
+        before: Data?
+    ) throws -> TransformResult {
+        var root: [String: Any]
+        if let before {
+            guard let parsed = try parseJSONObject(before) else {
+                throw AgentMonitorHookConfigError.invalidJSON
+            }
+            root = parsed
+        } else {
+            root = [:]
+        }
+        if let existing = root[antigravityHookName], !(existing is [String: Any]) {
+            throw AgentMonitorHookConfigError.unsupportedConfigShape
+        }
+        var spec = (root[antigravityHookName] as? [String: Any]) ?? [:]
+        spec.removeValue(forKey: "enabled")
+        let command = currentCommand(for: .antigravity)
+        var added = 0
+        var modified = false
+        for event in antigravityEvents {
+            if let raw = spec[event], !(raw is [Any]) {
+                throw AgentMonitorHookConfigError.unsupportedConfigShape
+            }
+            var entries = (spec[event] as? [Any]) ?? []
+            var foundIndex: Int?
+            for (idx, item) in entries.enumerated() {
+                guard let dict = item as? [String: Any],
+                      let existingCmd = dict["command"] as? String else {
+                    continue
+                }
+                if isManagedCommand(existingCmd, for: .antigravity) {
+                    foundIndex = idx
+                    break
+                }
+            }
+            let managedEntry: [String: Any] = [
+                "type": "command",
+                "command": command,
+                "timeout": 5,
+            ]
+            if let foundIndex {
+                if let existingDict = entries[foundIndex] as? [String: Any],
+                   existingDict["command"] as? String == command,
+                   existingDict["type"] as? String == "command",
+                   (existingDict["timeout"] as? NSNumber)?.intValue == 5 {
+                    continue
+                }
+                entries[foundIndex] = managedEntry
+                modified = true
+            } else {
+                entries.append(managedEntry)
+                added += 1
+                modified = true
+            }
+            spec[event] = entries
+        }
+        root[antigravityHookName] = spec
+        let afterData = try serializeJSON(root)
+        let changed = modified || before != afterData
+        return TransformResult(
+            before: before,
+            after: changed ? afterData : (before ?? afterData),
+            changed: changed,
+            added: added,
+            removed: 0
+        )
+    }
+
+    private static func antigravityUninstall(
+        before: Data?
+    ) throws -> TransformResult {
+        guard let before else {
+            return TransformResult(
+                before: nil,
+                after: Data(),
+                changed: false,
+                added: 0,
+                removed: 0
+            )
+        }
+        guard var root = try parseJSONObject(before) else {
+            throw AgentMonitorHookConfigError.invalidJSON
+        }
+        guard let rawSpec = root[antigravityHookName] else {
+            return TransformResult(
+                before: before,
+                after: before,
+                changed: false,
+                added: 0,
+                removed: 0
+            )
+        }
+        guard var spec = rawSpec as? [String: Any] else {
+            throw AgentMonitorHookConfigError.unsupportedConfigShape
+        }
+        var removed = 0
+        for event in antigravityEvents {
+            guard let entries = spec[event] as? [Any] else {
+                continue
+            }
+            let kept = entries.filter { item in
+                guard let dict = item as? [String: Any],
+                      let command = dict["command"] as? String else {
+                    return true
+                }
+                if isManagedCommand(command, for: .antigravity) {
+                    removed += 1
+                    return false
+                }
+                return true
+            }
+            if kept.isEmpty {
+                spec.removeValue(forKey: event)
+            } else {
+                spec[event] = kept
+            }
+        }
+        guard removed > 0 else {
+            return TransformResult(
+                before: before,
+                after: before,
+                changed: false,
+                added: 0,
+                removed: 0
+            )
+        }
+        let nonMetaKeys = spec.keys.filter { $0 != "enabled" }
+        if nonMetaKeys.isEmpty {
+            root.removeValue(forKey: antigravityHookName)
+        } else {
+            root[antigravityHookName] = spec
+        }
+        return TransformResult(
+            before: before,
+            after: try serializeJSON(root),
+            changed: true,
+            added: 0,
+            removed: removed
         )
     }
 

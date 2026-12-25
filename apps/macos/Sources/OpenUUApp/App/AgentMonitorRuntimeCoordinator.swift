@@ -223,6 +223,7 @@ final class AgentMonitorRuntimeCoordinator {
         )
         if applied {
             lastReportedRuntimeError = nil
+            renewApprovalGrantIfNeeded()
         }
         return applied
     }
@@ -256,8 +257,24 @@ final class AgentMonitorRuntimeCoordinator {
             _ = refreshHostRuntimeState()
         case 12:
             let codingApproval = hostBridge.approveAgentCodingGrant()
+            let pendingApprovalRaw = hostBridge.agentPendingApprovalGrantJSON()
+            var codingNativeApproval: Int32 = -3
+            if let pendingApprovalRaw,
+               let data = pendingApprovalRaw.data(using: .utf8),
+               let pendingApproval = try? JSONDecoder().decode(
+                   AgentMonitorPendingApprovalGrant.self,
+                   from: data
+               ),
+               pendingApproval.pending {
+                installHostApprovalHookBestEffort()
+                codingNativeApproval = hostBridge.approveAgentCodingApprovalGrant()
+            }
             _ = refreshHostRuntimeState()
-            if codingApproval == 0 {
+            if codingNativeApproval == 0 {
+                model.reportRuntimeInfo(
+                    "已根据主控端授权与当前 OpenUU 连接自动激活远程审批通道。"
+                )
+            } else if codingApproval == 0 {
                 model.reportRuntimeInfo(
                     "已根据当前已连接的远控设备身份自动批准 Coding 模式只读订阅。"
                 )
@@ -405,24 +422,88 @@ final class AgentMonitorRuntimeCoordinator {
         }
     }
 
+    private func installHostApprovalHookBestEffort() {
+        let hookStatus = AgentMonitorApprovalHookConfigInstaller.status()
+        if !hookStatus.isInstalled,
+           let preview = try? AgentMonitorApprovalHookConfigInstaller.previewInstall(),
+           (try? AgentMonitorApprovalHookConfigInstaller.apply(preview)) != nil,
+           preview.addedHookCount > 0 {
+            OpenUULogger.shared.info("AGENT", "approval_hook_installed")
+        }
+        let agyStatus = AgentMonitorAntigravityApprovalHookConfigInstaller.status()
+        if !agyStatus.isInstalled,
+           AgentMonitorAntigravityApprovalHookConfigInstaller.isAntigravityPresent(),
+           let preview = try? AgentMonitorAntigravityApprovalHookConfigInstaller.previewInstall(),
+           (try? AgentMonitorAntigravityApprovalHookConfigInstaller.apply(preview)) != nil,
+           preview.addedHookCount > 0 {
+            OpenUULogger.shared.info("AGENT", "antigravity_approval_hook_installed")
+        }
+    }
+
+    private func activeObserverPeerDeviceID() -> String? {
+        if let peer = model.observerRuntimeObservation?.status.peerDeviceID?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !peer.isEmpty {
+            return peer
+        }
+        if let grantID = model.observerRuntimeObservation?.status.grantID,
+           let matched = model.snapshot.authorizations.first(where: {
+               $0.id == grantID && $0.runtimeRole == .observer
+           }),
+           let hostID = matched.hostDeviceID?
+               .trimmingCharacters(in: .whitespacesAndNewlines),
+           !hostID.isEmpty {
+            return hostID
+        }
+        return nil
+    }
+
     private func requestApprovalGrantForCodingModeIfNeeded() {
         guard codingModeDeviceID != nil,
               !didRequestObserverApprovalGrant,
               model.canRequestObserverApprovalGrant,
+              let peerDeviceID = activeObserverPeerDeviceID(),
+              model.isRemoteApprovalEnabled(for: peerDeviceID),
               let observerBridge else {
             return
         }
         didRequestObserverApprovalGrant = true
-        let code = observerBridge.requestAgentApprovalGrant(ttlMS: 240_000)
+        let code = observerBridge.requestAgentApprovalGrant(ttlMS: Self.subscriptionTTLMS)
         _ = refreshObserverRuntimeState()
         if code == 0 {
             model.reportRuntimeInfo(
-                "已申请远程审批授权（最长 4 分钟）；等待 Host 明确批准后生效。"
+                "已按该设备持久化配置自动启用远程审批（有效期跟随 OpenUU 连接）。"
             )
         } else {
+            didRequestObserverApprovalGrant = false
             model.reportRuntimeInfo(
-                "远程审批授权尚未可用：\(Self.describeError(code))。"
+                "远程审批通道尚未可用：\(Self.describeError(code))。"
             )
+        }
+    }
+
+    private func renewApprovalGrantIfNeeded() {
+        guard codingModeDeviceID != nil,
+              let observerBridge,
+              let status = model.observerRuntimeObservation?.status,
+              status.connected,
+              status.logicalOpen,
+              status.authorized,
+              let peerDeviceID = activeObserverPeerDeviceID(),
+              model.isRemoteApprovalEnabled(for: peerDeviceID) else {
+            return
+        }
+        if let active = model.activeApprovalGrant {
+            let remaining = active.expiresAt.timeIntervalSince(model.referenceTime)
+            if remaining > 7_200 {
+                return
+            }
+            let code = observerBridge.requestAgentApprovalGrant(ttlMS: Self.subscriptionTTLMS)
+            if code == 0 {
+                OpenUULogger.shared.info("AGENT", "observer_approval_grant_renewed")
+            }
+        } else if !didRequestObserverApprovalGrant && model.canRequestObserverApprovalGrant {
+            requestApprovalGrantForCodingModeIfNeeded()
         }
     }
 
@@ -672,17 +753,27 @@ final class AgentMonitorRuntimeCoordinator {
         ttlMS: UInt64
     ) -> AgentMonitorRuntimeActionResult {
         guard let observerBridge else {
-            return .failure("当前没有已创建的观察端运行时，未申请审批授权。")
+            return .failure("当前没有已创建的观察端运行时，未启用远程审批。")
         }
-        guard model.canRequestObserverApprovalGrant else {
-            return .failure("观察端未授权、未协商审批能力或已有有效审批授权。")
+        guard let status = model.observerRuntimeObservation?.status,
+              status.connected,
+              status.logicalOpen,
+              status.authorized else {
+            return .failure("当前 OpenUU 观察端未连接，无法启用远程审批。")
         }
-        let code = observerBridge.requestAgentApprovalGrant(ttlMS: ttlMS)
+        guard let features = status.negotiatedFeatures,
+              (features & (1 << 7)) != 0 else {
+            return .failure("当前连接的 Host 版本不支持远程审批能力。")
+        }
+        let effectiveTTL = min(max(ttlMS, 60_000), Self.subscriptionTTLMS)
+        didRequestObserverApprovalGrant = true
+        let code = observerBridge.requestAgentApprovalGrant(ttlMS: effectiveTTL)
         _ = refreshObserverRuntimeState()
         guard code == 0 else {
-            return .failure("申请远程审批授权失败：\(Self.describeError(code))")
+            didRequestObserverApprovalGrant = false
+            return .failure("启用远程审批失败：\(Self.describeError(code))")
         }
-        return .success("已向 Host 申请远程审批授权；等待 Host 明确批准。")
+        return .success("已开启远程审批授权，有效期跟随当前 OpenUU 连接状态。")
     }
 
     func sendApprovalDecision(

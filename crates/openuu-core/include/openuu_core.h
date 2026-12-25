@@ -344,6 +344,12 @@ int32_t openuu_agent_request_approval_grant(
 /// grant store errors.
 int32_t openuu_agent_approve_approval_grant(OpenUURuntime *rt);
 
+/// Auto-approve the pending `observer_to_host` `native_action`
+/// SubscriptionRequest on this Host runtime when the controller already holds
+/// an active Coding-mode OpenUU remote-control Viewer session matching the
+/// exact same peer device identity.
+int32_t openuu_agent_approve_coding_approval_grant(OpenUURuntime *rt);
+
 /// Reject the pending `observer_to_host` `native_action` SubscriptionRequest
 /// with a bounded reason code (NULL or empty defaults to `user_denied`).
 /// Returns 0 on success, -1 for a null runtime, -2 for invalid UTF-8, -3 when

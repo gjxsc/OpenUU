@@ -39,6 +39,8 @@ final class AgentMonitorMultiSourceCollector {
 
     static func defaultAdapters() -> [any AgentMonitorReadOnlySourceAdapter] {
         [
+            AgentMonitorOrcaAdapter(),
+            AgentMonitorAntigravityAdapter(),
             AgentMonitorZCodeAdapter(),
             AgentMonitorMiniMaxCodeAdapter(),
             AgentMonitorKimiCodeAdapter(),
@@ -137,7 +139,7 @@ final class AgentMonitorMultiSourceCollector {
         }
 
         // Sources that intentionally do not have a production collector yet.
-        for unsupported in [AgentMonitorSource.orca, .claudeCode, .antigravity] {
+        for unsupported in [AgentMonitorSource.claudeCode] {
             sourcesBySource[unsupported] = SourcePayload(
                 source: unsupported.rawValue,
                 status: "unsupported",

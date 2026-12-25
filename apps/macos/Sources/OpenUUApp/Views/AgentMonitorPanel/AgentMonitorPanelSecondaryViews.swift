@@ -674,26 +674,10 @@ struct AgentMonitorAuthorizationsSection: View {
                     Text("逐设备监控授权")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.primary)
-                    Text("授权独立于原设备配对。撤销只停止该设备的 Agent 投影与待办；原配对、远控、剪贴板与 Host 不受影响。")
+                    Text("同一台设备仅展示一条当前连接中的授权记录，状态与有效期跟随 OpenUU 连接；远程审批由主控端按设备单独确认并持久化保存。")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                }
-
-                if let pendingGrant = model.pendingApprovalGrant,
-                   pendingGrant.isActive(at: model.referenceTime) {
-                    AgentMonitorApprovalGrantCard(
-                        model: model,
-                        grant: pendingGrant,
-                        palette: palette
-                    )
-                }
-
-                if model.observerRuntimeObservation != nil {
-                    AgentMonitorApprovalAccessCard(
-                        model: model,
-                        palette: palette
-                    )
                 }
 
                 ForEach(model.approvalItems) { item in
@@ -704,18 +688,19 @@ struct AgentMonitorAuthorizationsSection: View {
                     )
                 }
 
-                if model.authorizations.isEmpty {
+                let deviceItems = model.deviceAuthorizations
+                if deviceItems.isEmpty {
                     AgentMonitorEmptyStateView(
                         icon: "checkmark.shield",
-                        title: "暂无监控授权",
-                        message: "只有经过独立同意并绑定双端身份的授权才会接收状态投影；配对本身不等于监控授权。",
+                        title: "暂无在线监控授权",
+                        message: "授权连接跟随 OpenUU 连接状态；在 OpenUU 中连接设备并开启监控后，这里会为每台设备展示一条授权记录。",
                         palette: palette
                     )
                 } else {
-                    ForEach(model.authorizations) { authorization in
-                        AgentMonitorAuthorizationCard(
+                    ForEach(deviceItems) { item in
+                        AgentMonitorDeviceAuthorizationCard(
                             model: model,
-                            authorization: authorization,
+                            item: item,
                             palette: palette,
                             reduceMotion: reduceMotion
                         )
@@ -729,101 +714,111 @@ struct AgentMonitorAuthorizationsSection: View {
     }
 }
 
-struct AgentMonitorAuthorizationCard: View {
+struct AgentMonitorDeviceAuthorizationCard: View {
     @ObservedObject var model: AgentMonitorPanelModel
-    let authorization: AgentMonitorAuthorization
+    let item: AgentMonitorDeviceAuthorizationSummary
     let palette: AgentMonitorSurfacePalette
     let reduceMotion: Bool
 
-    private var state: AgentMonitorAuthorizationState {
-        authorization.state(at: model.referenceTime)
+    private var authorization: AgentMonitorAuthorization {
+        item.primaryAuthorization
     }
 
-    private var expiryText: String {
-        if authorization.isRevoked {
-            return "已撤销"
+    private var statusText: String {
+        if item.isMuted {
+            return "已静音"
         }
-        if state == .expired {
-            return "已过期"
-        }
-        let remaining = authorization.expiresAt.timeIntervalSince(model.referenceTime)
-        if remaining < 3_600 {
-            return "\(max(1, Int(remaining / 60))) 分钟后到期"
-        }
-        if remaining < 86_400 {
-            return "\(Int(remaining / 3_600)) 小时后到期"
-        }
-        return "\(Int(remaining / 86_400)) 天后到期"
+        return item.isConnected ? "已连接 · 有效" : "有效"
     }
 
-    private var originText: String {
-        if let role = authorization.runtimeRole {
-            return "\(authorization.hostAlias) · \(authorization.direction.displayName) · \(role.displayName)"
+    private var statusColor: Color {
+        if item.isMuted {
+            return Color(nsColor: .systemOrange)
         }
-        return "\(authorization.hostAlias) · \(authorization.direction.displayName)"
+        return Color(nsColor: .systemGreen)
     }
 
-    private var revokedReasonText: String {
-        switch authorization.revokedReason {
-        case "user_revoked":
-            return "本机撤销"
-        case "user_denied":
-            return "用户拒绝"
-        case let reason? where !reason.isEmpty:
-            return reason
-        default:
-            return "已撤销"
+    private var approvalStatusLabel: String {
+        if item.isRemoteApprovalActive {
+            return "已开启 · 跟随 OpenUU 连接"
         }
+        if item.isRemoteApprovalPersistedEnabled {
+            return "已记录开启 · 等待通道就绪"
+        }
+        return "未开启（主控端单独确认后生效）"
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(authorization.deviceAlias)
+                    Text(item.displayName)
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.primary)
-                    Text(originText)
+                    Text(item.subtitle)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 4)
                 AgentMonitorStatusChip(
-                    text: state.displayName,
-                    color: agentAuthorizationStateColor(state, palette: palette),
+                    text: statusText,
+                    color: statusColor,
                     palette: palette
                 )
             }
 
             HStack(alignment: .top, spacing: 12) {
-                AgentMonitorMetadataItem(label: "用途", value: authorization.purpose.displayName)
-                AgentMonitorMetadataItem(label: "范围", value: authorization.scopeSummary)
+                AgentMonitorMetadataItem(label: "有效期", value: "跟随 OpenUU 连接状态")
+                AgentMonitorMetadataItem(label: "范围", value: item.scopeSummary)
             }
 
             HStack(alignment: .top, spacing: 12) {
-                AgentMonitorMetadataItem(label: "授权修订", value: "r\(authorization.revision)")
-                AgentMonitorMetadataItem(label: "到期状态", value: expiryText)
-                AgentMonitorMetadataItem(
-                    label: "关联任务",
-                    value: "\(model.taskCount(forAuthorization: authorization.id)) 个活动任务"
-                )
+                AgentMonitorMetadataItem(label: "关联任务", value: "\(item.taskCount) 个活动任务")
+                if item.canManageRemoteApproval {
+                    AgentMonitorMetadataItem(label: "远程审批", value: approvalStatusLabel)
+                }
             }
 
             HStack(spacing: 8) {
+                if item.canManageRemoteApproval, let deviceID = item.deviceID {
+                    if item.isRemoteApprovalPersistedEnabled {
+                        Button {
+                            model.disableRemoteApproval(for: deviceID)
+                        } label: {
+                            Label("关闭远程审批", systemImage: "lock.shield")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    } else {
+                        Button {
+                            model.requestEnableRemoteApproval(
+                                deviceID: deviceID,
+                                deviceName: item.displayName
+                            )
+                        } label: {
+                            Label("开启远程审批…", systemImage: "lock.open.shield")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                }
+
                 Button {
                     model.toggleMuteAuthorization(authorization.id)
                 } label: {
                     Label(
-                        authorization.isMuted ? "取消静音" : "静音该设备",
-                        systemImage: authorization.isMuted ? "speaker.wave.2" : "speaker.slash"
+                        item.isMuted ? "取消静音" : "静音该设备",
+                        systemImage: item.isMuted ? "speaker.wave.2" : "speaker.slash"
                     )
                     .font(.system(size: 11, weight: .medium))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(authorization.isRevoked)
-                .accessibilityLabel(Text(authorization.isMuted ? "取消静音该设备授权" : "静音该设备授权"))
+                .accessibilityLabel(Text(item.isMuted ? "取消静音该设备授权" : "静音该设备授权"))
 
                 Button(role: .destructive) {
                     model.requestRevokeAuthorization(authorization.id)
@@ -840,17 +835,7 @@ struct AgentMonitorAuthorizationCard: View {
                 Spacer(minLength: 0)
             }
 
-            if let revokedAt = authorization.revokedAt {
-                Text("撤销于 \(AgentMonitorRelativeTime.string(from: revokedAt, to: model.referenceTime)) · \(revokedReasonText)。原配对与 Host 保持不受影响。")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if state == .expired {
-                Text("授权已过期；停止新增量与心跳，需重新授权后才能继续接收投影。")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if authorization.isMuted {
+            if item.isMuted {
                 Text("该设备已静音本地提醒；待处理计数与未读仍保留。")
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
@@ -1665,6 +1650,8 @@ struct AgentMonitorConfirmationCard: View {
             return "写入 \(source.displayName) 只读 Hook？"
         case .uninstallHook(let source):
             return "移除 \(source.displayName) 只读 Hook？"
+        case .enableRemoteApproval(_, let deviceName):
+            return "为“\(deviceName)”开启远程审批？"
         }
     }
 
@@ -1678,6 +1665,8 @@ struct AgentMonitorConfirmationCard: View {
             return "OpenUU 将先备份现有配置，再合并写入 \(hookConfigDisplayPath(for: source)) 的只读状态 Hook。Hook 仅回传事件与会话白名单元数据，不回传提示词或正文，并始终保持 stdout/stderr 为空；可随时卸载还原。"
         case .uninstallHook(let source):
             return "OpenUU 仅移除自己写入 \(hookConfigDisplayPath(for: source)) 的只读 Hook，并保留工具原有配置、其他 Hook 与会话数据。"
+        case .enableRemoteApproval(_, let deviceName):
+            return "确认为“\(deviceName)”单独开启远程审批？授权将持久化记录在本机该设备配置中，有效期跟随 OpenUU 连接状态，无需被控端再次同意；其他设备仍需单独确认。"
         }
     }
 
@@ -1691,6 +1680,8 @@ struct AgentMonitorConfirmationCard: View {
             return "确认写入"
         case .uninstallHook:
             return "确认移除"
+        case .enableRemoteApproval:
+            return "确认开启"
         }
     }
 
@@ -1704,12 +1695,14 @@ struct AgentMonitorConfirmationCard: View {
             return "doc.badge.plus"
         case .uninstallHook:
             return "arrow.uturn.backward"
+        case .enableRemoteApproval:
+            return "lock.open.shield"
         }
     }
 
     private var confirmTint: Color {
         switch confirmation {
-        case .installHook:
+        case .installHook, .enableRemoteApproval:
             return palette.accent
         case .revokeAuthorization, .disableMonitoring, .uninstallHook:
             return palette.statusCritical

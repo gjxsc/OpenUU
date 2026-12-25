@@ -70,6 +70,13 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
         for (deviceID, apps) in runningAppsByRemoteDeviceID {
             model.updateRunningApps(deviceID: deviceID, apps: apps)
         }
+        model.setConnectedRemoteDeviceIDs(Set(remoteDeviceIDBySessionID.values))
+        model.setRemoteApprovalAuthorizedDeviceIDs(
+            preferences.remoteApprovalAuthorizedDeviceIDs
+        )
+        model.onRemoteApprovalAuthorizedDeviceIDsChanged = { [weak self] deviceIDs in
+            self?.setRemoteApprovalAuthorizedDeviceIDs(deviceIDs)
+        }
         model.leftClickOpensMenuPreference = leftClickOpensMenu
         model.onLeftClickPreferenceChanged = { [weak self] value in
             self?.setLeftClickOpensMenu(value)
@@ -418,6 +425,23 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
         }
     }
 
+    func setRemoteApprovalAuthorizedDeviceIDs(_ deviceIDs: Set<String>) {
+        let normalized = Set(
+            deviceIDs
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
+        guard preferences.remoteApprovalAuthorizedDeviceIDs != normalized else {
+            return
+        }
+        preferences.remoteApprovalAuthorizedDeviceIDs = normalized
+        preferences.save(to: defaults)
+        if let panelModelStorage,
+           panelModelStorage.remoteApprovalAuthorizedDeviceIDs != normalized {
+            panelModelStorage.setRemoteApprovalAuthorizedDeviceIDs(normalized)
+        }
+    }
+
     private func applyToCoordinator() {
         MenuBarAndDockCoordinator.shared.updateAgentMonitorEntry(
             enabled: isMonitoringEnabled,
@@ -650,9 +674,14 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
         if let remoteDeviceID = remoteDeviceIDBySessionID.removeValue(
             forKey: deviceID
         ) {
-            runningAppsByRemoteDeviceID.removeValue(forKey: remoteDeviceID)
-            panelModelStorage?.clearRunningApps(deviceID: remoteDeviceID)
+            if !remoteDeviceIDBySessionID.values.contains(remoteDeviceID) {
+                runningAppsByRemoteDeviceID.removeValue(forKey: remoteDeviceID)
+                panelModelStorage?.clearRunningApps(deviceID: remoteDeviceID)
+            }
         }
+        panelModelStorage?.setConnectedRemoteDeviceIDs(
+            Set(remoteDeviceIDBySessionID.values)
+        )
         guard codingModeDeviceID == deviceID else {
             return
         }
@@ -664,7 +693,8 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
 
     func remoteSessionDidConnect(
         sessionID: String,
-        remoteDeviceID: String
+        remoteDeviceID: String,
+        alias: String? = nil
     ) {
         let remote = remoteDeviceID.trimmingCharacters(
             in: .whitespacesAndNewlines
@@ -679,6 +709,12 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
         remoteDeviceIDBySessionID[sessionID] = remote
         runningAppsByRemoteDeviceID[remote] = []
         panelModelStorage?.updateRunningApps(deviceID: remote, apps: [])
+        panelModelStorage?.setConnectedRemoteDeviceIDs(
+            Set(remoteDeviceIDBySessionID.values)
+        )
+        if let alias, !alias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            panelModelStorage?.registerHostDisplayAlias(deviceID: remote, alias: alias)
+        }
     }
 
     func remoteSessionDidUpdateApps(

@@ -6914,7 +6914,7 @@ pub unsafe extern "C" fn openuu_agent_request_approval_grant(
         if rt.is_null() {
             return -1;
         }
-        if ttl_ms == 0 || ttl_ms > MAX_APPROVAL_TTL_MS {
+        if ttl_ms == 0 || ttl_ms > MAX_GRANT_TTL_MS {
             return -4;
         }
         let rt_ref = &*rt;
@@ -7003,7 +7003,10 @@ pub unsafe extern "C" fn openuu_agent_request_approval_grant(
     .unwrap_or(-99)
 }
 
-fn approve_host_pending_approval_grant(rt_ref: &OpenUURuntime) -> i32 {
+fn approve_host_pending_approval_grant(
+    rt_ref: &OpenUURuntime,
+    require_coding: bool,
+) -> i32 {
     let Ok(current) = rt_ref.agent_session.current.lock() else {
         return -3;
     };
@@ -7032,9 +7035,33 @@ fn approve_host_pending_approval_grant(rt_ref: &OpenUURuntime) -> i32 {
     {
         return -6;
     }
+    let (_viewer_guard, _origin_guard) = if require_coding {
+        if !logical
+            .subscription_id()
+            .starts_with(AGENT_CODING_SUBSCRIPTION_PREFIX)
+        {
+            return -6;
+        }
+        let Ok(viewer) = rt_ref.active_session.current.lock() else {
+            return -6;
+        };
+        let Ok(origin) = rt_ref.active_session.origin.lock() else {
+            return -6;
+        };
+        if *origin != Some(SessionOrigin::HostInbound)
+            || !viewer
+                .as_ref()
+                .is_some_and(|viewer| viewer.peer_device_id == request.device_id)
+        {
+            return -6;
+        }
+        (Some(viewer), Some(origin))
+    } else {
+        (None, None)
+    };
     let now_ms = now_epoch_ms();
     if request.expires_at_ms <= now_ms
-        || request.expires_at_ms - now_ms > MAX_APPROVAL_TTL_MS
+        || request.expires_at_ms - now_ms > MAX_GRANT_TTL_MS
     {
         return -6;
     }
@@ -7113,7 +7140,20 @@ pub unsafe extern "C" fn openuu_agent_approve_approval_grant(
         if rt.is_null() {
             return -1;
         }
-        approve_host_pending_approval_grant(&*rt)
+        approve_host_pending_approval_grant(&*rt, false)
+    }))
+    .unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openuu_agent_approve_coding_approval_grant(
+    rt: *mut OpenUURuntime,
+) -> i32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if rt.is_null() {
+            return -1;
+        }
+        approve_host_pending_approval_grant(&*rt, true)
     }))
     .unwrap_or(-99)
 }
@@ -8009,8 +8049,10 @@ pub unsafe extern "C" fn openuu_agent_grants_json(rt: *mut OpenUURuntime) -> *mu
     let Ok(records) = grants.records() else {
         return std::ptr::null_mut();
     };
+    let local_device_id = rt.snapshot_identity().device_id;
     let json = serde_json::json!({
         "host_generation": rt.agent_state.host_generation(),
+        "local_device_id": local_device_id,
         "grants": records,
     });
     CString::new(json.to_string())
@@ -8777,11 +8819,17 @@ pub unsafe extern "C" fn openuu_agent_status_json(rt: *mut OpenUURuntime) -> *mu
                 .map(|outbox| outbox.pending.load(Ordering::Acquire))
         })
         .unwrap_or(0);
+    let peer_device_id = logical_session
+        .map(|logical| logical.peer_device_id().to_string())
+        .filter(|id| !id.is_empty());
     drop(grants);
     drop(logical);
     drop(current);
+    let local_device_id = rt.snapshot_identity().device_id;
     let json = serde_json::json!({
         "connected": connected,
+        "local_device_id": local_device_id,
+        "peer_device_id": peer_device_id,
         "subscription_id": subscription_id,
         "logical_open": logical_open,
         "authorized": authorized,

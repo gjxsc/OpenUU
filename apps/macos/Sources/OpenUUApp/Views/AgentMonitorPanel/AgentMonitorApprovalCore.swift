@@ -690,22 +690,58 @@ enum AgentMonitorApprovalSanitizer {
               let root = try? JSONSerialization.jsonObject(with: rawInput) as? [String: Any] else {
             return nil
         }
-        if let eventName = root["hook_event_name"] as? String,
+        let codexEvent = root["hook_event_name"] as? String
+        let agyEvent = root["hookEventName"] as? String
+        let isAntigravityPreToolUse = agyEvent == "PreToolUse"
+        if !isAntigravityPreToolUse,
+           let eventName = codexEvent,
            eventName != "PermissionRequest" {
             return nil
         }
-        guard let sessionID = root["session_id"] as? String,
-              !sessionID.isEmpty,
-              let turnID = root["turn_id"] as? String,
-              !turnID.isEmpty,
-              let toolNameRaw = root["tool_name"] as? String,
-              !toolNameRaw.isEmpty else {
-            return nil
+
+        let sessionID: String
+        let turnID: String
+        let toolNameRaw: String
+        let cwd: String?
+        let toolInput: Any?
+
+        if isAntigravityPreToolUse {
+            guard let conversationID = root["conversationId"] as? String,
+                  !conversationID.isEmpty,
+                  let toolCall = root["toolCall"] as? [String: Any],
+                  let name = toolCall["name"] as? String,
+                  !name.isEmpty else {
+                return nil
+            }
+            sessionID = conversationID
+            if let callID = toolCall["id"] as? String, !callID.isEmpty {
+                turnID = callID
+            } else if let stepIdx = root["stepIdx"] as? Int {
+                turnID = "step-\(stepIdx)"
+            } else {
+                turnID = "agy-pretool"
+            }
+            toolNameRaw = name
+            let workspaceFirst = (root["workspacePaths"] as? [String])?.first
+            cwd = (root["cwd"] as? String) ?? workspaceFirst
+            toolInput = toolCall["args"]
+        } else {
+            guard let sid = root["session_id"] as? String,
+                  !sid.isEmpty,
+                  let tid = root["turn_id"] as? String,
+                  !tid.isEmpty,
+                  let name = root["tool_name"] as? String,
+                  !name.isEmpty else {
+                return nil
+            }
+            sessionID = sid
+            turnID = tid
+            toolNameRaw = name
+            cwd = root["cwd"] as? String
+            toolInput = root["tool_input"]
         }
 
         let toolName = sanitizeIdentifier(toolNameRaw, maxBytes: 64) ?? "tool"
-        let cwd = root["cwd"] as? String
-        let toolInput = root["tool_input"]
         let kind = approvalKind(toolName: toolName, toolInput: toolInput)
         let title = approvalTitle(kind: kind, toolName: toolName)
         let detail = approvalDetail(kind: kind, toolName: toolName, toolInput: toolInput)

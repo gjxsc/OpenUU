@@ -40,6 +40,19 @@ enum AgentMonitorApprovalPaths {
         return codexHome.appendingPathComponent("hooks.json")
     }
 
+    static var antigravityHooksURL: URL {
+        let configDir: URL
+        if let custom = ProcessInfo.processInfo.environment["ANTIGRAVITY_CONFIG_DIR"],
+           !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            configDir = URL(fileURLWithPath: custom, isDirectory: true)
+        } else {
+            configDir = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".gemini", isDirectory: true)
+                .appendingPathComponent("config", isDirectory: true)
+        }
+        return configDir.appendingPathComponent("hooks.json")
+    }
+
     static var backupDirectory: URL {
         configDirectory.appendingPathComponent(
             "agent-approval-backups",
@@ -57,18 +70,43 @@ enum AgentMonitorApprovalHookClient {
         return 0
     }
 
+    private static func isAntigravityInvocation(rawInput: Data) -> Bool {
+        let args = CommandLine.arguments
+        if let idx = args.firstIndex(of: "--source"),
+           idx + 1 < args.count,
+           args[idx + 1].lowercased() == "antigravity" {
+            return true
+        }
+        if let root = try? JSONSerialization.jsonObject(with: rawInput) as? [String: Any],
+           root["hookEventName"] as? String == "PreToolUse" {
+            return true
+        }
+        return false
+    }
+
     private static func handleHook() -> Bool {
         guard let rawInput = readBoundedStandardInput(
             maxBytes: AgentMonitorApprovalSanitizer.maxHookInputBytes
         ) else {
             return false
         }
+        let isAntigravity = isAntigravityInvocation(rawInput: rawInput)
         guard let payload = AgentMonitorApprovalSanitizer.makeHookPayload(
             from: rawInput
         ) else {
+            if isAntigravity {
+                return writeAntigravityHookDecision(
+                    AgentMonitorApprovalHookWireResponse(decision: .unavailable, message: nil)
+                )
+            }
             return false
         }
         guard let request = AgentMonitorApprovalWireCodec.encodeHookRequest(payload) else {
+            if isAntigravity {
+                return writeAntigravityHookDecision(
+                    AgentMonitorApprovalHookWireResponse(decision: .unavailable, message: nil)
+                )
+            }
             return false
         }
         guard let response = sendToRunningApp(request: request),
@@ -77,7 +115,15 @@ enum AgentMonitorApprovalHookClient {
                   AgentMonitorApprovalHookWireResponse.self,
                   from: data
               ) else {
+            if isAntigravity {
+                return writeAntigravityHookDecision(
+                    AgentMonitorApprovalHookWireResponse(decision: .unavailable, message: nil)
+                )
+            }
             return false
+        }
+        if isAntigravity {
+            return writeAntigravityHookDecision(decoded)
         }
         return writeHookDecision(decoded)
     }
@@ -171,6 +217,33 @@ enum AgentMonitorApprovalHookClient {
             return nil
         }
         return String(data: responseData, encoding: .utf8)
+    }
+
+    private static func writeAntigravityHookDecision(
+        _ response: AgentMonitorApprovalHookWireResponse
+    ) -> Bool {
+        let payload: [String: Any]
+        switch response.decision {
+        case .allow:
+            payload = ["decision": "allow"]
+        case .deny:
+            payload = [
+                "decision": "deny",
+                "reason": sanitizedDenyMessage(response.message),
+            ]
+        case .unavailable:
+            payload = ["decision": "ask"]
+        }
+        guard JSONSerialization.isValidJSONObject(payload),
+              let data = try? JSONSerialization.data(
+                  withJSONObject: payload,
+                  options: [.sortedKeys]
+              ) else {
+            return false
+        }
+        FileHandle.standardOutput.write(data)
+        FileHandle.standardOutput.write(Data([0x0A]))
+        return true
     }
 
     private static func writeHookDecision(
@@ -955,5 +1028,155 @@ enum AgentMonitorApprovalHookConfigInstaller {
         AgentMonitorApprovalSanitizer.digestHex(
             String(decoding: data, as: UTF8.self)
         )
+    }
+}
+
+enum AgentMonitorAntigravityApprovalHookConfigInstaller {
+    private static let managedHookName = "openuu-agent-approval"
+    private static let managedMatcher = "run_command"
+    private static let hookTimeoutSeconds = 295
+
+    static func isAntigravityPresent(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Bool {
+        let fm = FileManager.default
+        let agyDir = homeDirectory
+            .appendingPathComponent(".gemini", isDirectory: true)
+            .appendingPathComponent("antigravity", isDirectory: true)
+        let configDir = homeDirectory
+            .appendingPathComponent(".gemini", isDirectory: true)
+            .appendingPathComponent("config", isDirectory: true)
+        return fm.fileExists(atPath: agyDir.path) || fm.fileExists(atPath: configDir.path)
+    }
+
+    static func currentCommand() -> String {
+        AgentMonitorApprovalHookConfigInstaller.currentCommand() + " --source antigravity"
+    }
+
+    static func status(
+        configURL: URL = AgentMonitorApprovalPaths.antigravityHooksURL
+    ) -> AgentMonitorApprovalHookInstallStatus {
+        guard let data = try? Data(contentsOf: configURL),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let spec = root[managedHookName] as? [String: Any],
+              let groups = spec["PreToolUse"] as? [Any] else {
+            return AgentMonitorApprovalHookInstallStatus(
+                isInstalled: false,
+                configURL: configURL,
+                detail: "未安装 Antigravity PreToolUse 远程审批 Hook。"
+            )
+        }
+        let installed = groups.contains { group in
+            guard let groupDict = group as? [String: Any],
+                  let hooks = groupDict["hooks"] as? [Any] else {
+                return false
+            }
+            return hooks.contains { item in
+                guard let hook = item as? [String: Any],
+                      let command = hook["command"] as? String else {
+                    return false
+                }
+                return command.contains(AgentMonitorApprovalPaths.hookArgument)
+            }
+        }
+        return AgentMonitorApprovalHookInstallStatus(
+            isInstalled: installed,
+            configURL: configURL,
+            detail: installed
+                ? "已安装 Antigravity PreToolUse 远程审批 Hook（离线/超时自动回退本地弹窗）。"
+                : "尚未安装 Antigravity PreToolUse 远程审批 Hook。"
+        )
+    }
+
+    static func previewInstall(
+        configURL: URL = AgentMonitorApprovalPaths.antigravityHooksURL,
+        now: Date = Date()
+    ) throws -> AgentMonitorApprovalHookConfigPreview {
+        let before = try? Data(contentsOf: configURL)
+        var root: [String: Any]
+        if let before, !before.isEmpty {
+            guard let parsed = try? JSONSerialization.jsonObject(with: before) as? [String: Any] else {
+                throw AgentMonitorApprovalHookConfigError.invalidJSON
+            }
+            root = parsed
+        } else {
+            root = [:]
+        }
+        if let existing = root[managedHookName], !(existing is [String: Any]) {
+            throw AgentMonitorApprovalHookConfigError.unsupportedConfigShape
+        }
+        var spec = (root[managedHookName] as? [String: Any]) ?? [:]
+        if let raw = spec["PreToolUse"], !(raw is [Any]) {
+            throw AgentMonitorApprovalHookConfigError.unsupportedConfigShape
+        }
+        var groups = (spec["PreToolUse"] as? [Any]) ?? []
+        let alreadyInstalled = groups.contains { item in
+            guard let dict = item as? [String: Any],
+                  let hooks = dict["hooks"] as? [Any] else {
+                return false
+            }
+            return hooks.contains { h in
+                (h as? [String: Any])?["command"]
+                    .flatMap { $0 as? String }?
+                    .contains(AgentMonitorApprovalPaths.hookArgument) == true
+            }
+        }
+        var added = 0
+        if !alreadyInstalled {
+            let group: [String: Any] = [
+                "matcher": managedMatcher,
+                "hooks": [
+                    [
+                        "type": "command",
+                        "command": currentCommand(),
+                        "timeout": hookTimeoutSeconds,
+                    ] as [String: Any],
+                ],
+            ]
+            groups.append(group)
+            spec["PreToolUse"] = groups
+            root[managedHookName] = spec
+            added = 1
+        }
+        guard JSONSerialization.isValidJSONObject(root),
+              let rawJSON = try? JSONSerialization.data(
+                  withJSONObject: root,
+                  options: [.prettyPrinted, .sortedKeys]
+              ) else {
+            throw AgentMonitorApprovalHookConfigError.writeFailed
+        }
+        var afterData = rawJSON
+        if afterData.last != 0x0A {
+            afterData.append(0x0A)
+        }
+        let changed = before != afterData
+        let beforeSHA = before.map {
+            AgentMonitorApprovalSanitizer.digestHex(String(decoding: $0, as: UTF8.self))
+        }
+        let afterSHA = AgentMonitorApprovalSanitizer.digestHex(
+            String(decoding: afterData, as: UTF8.self)
+        )
+        let backupURL: URL? = changed && before != nil
+            ? AgentMonitorApprovalPaths.backupDirectory.appendingPathComponent(
+                "antigravity-hooks-\(Int(now.timeIntervalSince1970)).bak.json"
+            )
+            : nil
+        return AgentMonitorApprovalHookConfigPreview(
+            targetURL: configURL,
+            changed: changed,
+            beforeSHA256: beforeSHA,
+            afterSHA256: afterSHA,
+            backupURL: backupURL,
+            diff: "",
+            addedHookCount: added,
+            removedHookCount: 0,
+            afterData: afterData
+        )
+    }
+
+    static func apply(
+        _ preview: AgentMonitorApprovalHookConfigPreview
+    ) throws {
+        try AgentMonitorApprovalHookConfigInstaller.apply(preview)
     }
 }

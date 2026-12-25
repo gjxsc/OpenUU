@@ -281,6 +281,7 @@ private func testConfigPathsAndCommands(
         withIntermediateDirectories: true
     )
     let expected: [(AgentMonitorSource, String)] = [
+        (.antigravity, ".gemini/config/hooks.json"),
         (.zcode, ".zcode/cli/config.json"),
         (.minimaxCode, ".minimax/hooks.json"),
         (.kimiCode, ".kimi-code/config.toml"),

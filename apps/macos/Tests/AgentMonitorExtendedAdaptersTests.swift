@@ -445,6 +445,243 @@ struct AgentMonitorExtendedAdaptersTests {
             try check(byProject["最旧项目"] == nil, "oldest inactive thread must be truncated")
         }
 
+        run("antigravity sqlite metadata, status mapping, and privacy") {
+            let home = TemporaryHome()
+            defer { home.cleanup() }
+            let dbURL = home.url.appendingPathComponent("conversation_summaries.db")
+            var db: OpaquePointer?
+            try check(sqlite3_open(dbURL.path, &db) == SQLITE_OK, "open agy fixture db")
+            defer { sqlite3_close(db) }
+            let fmt = ISO8601DateFormatter()
+            fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            let recentStr = fmt.string(from: now.addingTimeInterval(-30))
+                .replacingOccurrences(of: "T", with: " ")
+                .replacingOccurrences(of: "Z", with: "123+00:00")
+            let bgStr = fmt.string(from: now.addingTimeInterval(-60))
+                .replacingOccurrences(of: "T", with: " ")
+                .replacingOccurrences(of: "Z", with: "456+00:00")
+            let staleStr = fmt.string(from: now.addingTimeInterval(-1_800))
+                .replacingOccurrences(of: "T", with: " ")
+                .replacingOccurrences(of: "Z", with: "000+00:00")
+            let doneStr = fmt.string(from: now.addingTimeInterval(-3_600))
+                .replacingOccurrences(of: "T", with: " ")
+                .replacingOccurrences(of: "Z", with: "000+00:00")
+            let schema = """
+                CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    preview TEXT NOT NULL DEFAULT '',
+                    step_count INTEGER NOT NULL DEFAULT 0,
+                    last_modified_time DATETIME NOT NULL,
+                    workspace_uris TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT '',
+                    project_id TEXT NOT NULL DEFAULT '',
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    nesting_depth INTEGER NOT NULL DEFAULT 0,
+                    not_fully_idle NUMERIC NOT NULL DEFAULT 0,
+                    killed NUMERIC NOT NULL DEFAULT 0,
+                    last_user_input_time DATETIME NOT NULL,
+                    raw_summary BLOB
+                );
+                INSERT INTO conversation_summaries VALUES (
+                    'agy-run', 'AGY 运行任务', 'SECRET_PREVIEW_SENTINEL', 12,
+                    '\(recentStr)', '["file:///Users/tester/agy-repo"]',
+                    'CASCADE_RUN_STATUS_RUNNING', 'proj-1', '', 0, 0, 0,
+                    '\(recentStr)', X'534543524554'
+                );
+                INSERT INTO conversation_summaries VALUES (
+                    'agy-bg', 'AGY 后台任务', 'SECRET_PREVIEW_SENTINEL', 8,
+                    '\(bgStr)', '["file:///Users/tester/agy-bg"]',
+                    'CASCADE_RUN_STATUS_IDLE', 'proj-2', '', 0, 1, 0,
+                    '\(bgStr)', NULL
+                );
+                INSERT INTO conversation_summaries VALUES (
+                    'agy-stale', 'AGY 陈旧运行', 'SECRET_PREVIEW_SENTINEL', 4,
+                    '\(staleStr)', '["file:///Users/tester/agy-stale"]',
+                    'CASCADE_RUN_STATUS_RUNNING', 'proj-3', '', 0, 0, 0,
+                    '\(staleStr)', NULL
+                );
+                INSERT INTO conversation_summaries VALUES (
+                    'agy-done', 'AGY 已完成', 'SECRET_PREVIEW_SENTINEL', 5,
+                    '\(doneStr)', '["file:///Users/tester/agy-done"]',
+                    'CASCADE_RUN_STATUS_IDLE', 'proj-4', '', 0, 0, 0,
+                    '\(doneStr)', NULL
+                );
+                INSERT INTO conversation_summaries VALUES (
+                    'agy-killed', 'AGY 已取消', 'SECRET_PREVIEW_SENTINEL', 2,
+                    '\(doneStr)', '["file:///Users/tester/agy-killed"]',
+                    'CASCADE_RUN_STATUS_IDLE', 'proj-5', '', 0, 0, 1,
+                    '\(doneStr)', NULL
+                );
+                INSERT INTO conversation_summaries VALUES (
+                    'agy-child', '子代理不应出现', 'SECRET_PREVIEW_SENTINEL', 3,
+                    '\(recentStr)', '["file:///Users/tester/agy-child"]',
+                    'CASCADE_RUN_STATUS_RUNNING', 'proj-1', 'agy-run', 1, 0, 0,
+                    '\(recentStr)', NULL
+                );
+                """
+            try check(sqlite3_exec(db, schema, nil, nil, nil) == SQLITE_OK, "seed agy fixture db")
+
+            let adapter = AgentMonitorAntigravityAdapter(databaseOverride: dbURL)
+            let baseOutput = adapter.collect(
+                context: AgentMonitorAdapterContext(
+                    now: now,
+                    allowToolDisplayTitles: false,
+                    hideSessionTitles: false,
+                    homeDirectory: home.url
+                )
+            )
+            try check(baseOutput.health.status == "ok", "antigravity health must be ok")
+            try check(baseOutput.records.count == 5, "child conversation must be excluded; got \(baseOutput.records.count)")
+            let byProject = Dictionary(
+                uniqueKeysWithValues: baseOutput.records.compactMap { record in
+                    record.projectLabel.map { ($0, record) }
+                }
+            )
+            try check(byProject["agy-repo"]?.phase == "running", "recent running maps to running")
+            try check(byProject["agy-bg"]?.phase == "background", "idle + not_fully_idle maps to background")
+            try check(byProject["agy-stale"]?.phase == "stopped_unconfirmed", "stale running maps to stopped_unconfirmed")
+            try check(byProject["agy-stale"]?.stale == true, "stale running must set stale=true")
+            try check(byProject["agy-done"]?.phase == "completed", "idle maps to completed")
+            try check(byProject["agy-killed"]?.phase == "cancelled", "killed maps to cancelled")
+            try check(baseOutput.records.allSatisfy { $0.taskLabel == nil }, "tool titles must stay hidden without authorization")
+
+            let encoded = String(data: try JSONEncoder().encode(baseOutput), encoding: .utf8) ?? ""
+            try check(!encoded.contains("SECRET_PREVIEW_SENTINEL"), "preview sentinel must never leak")
+            try check(!encoded.contains("/Users/tester"), "full workspace path must never leak")
+            try check(!encoded.contains("file://"), "file URI must never leak")
+
+            let allowedOutput = adapter.collect(
+                context: AgentMonitorAdapterContext(
+                    now: now,
+                    allowToolDisplayTitles: true,
+                    hideSessionTitles: false,
+                    homeDirectory: home.url
+                )
+            )
+            try check(
+                allowedOutput.records.contains(where: { $0.taskLabel == "AGY 运行任务" }),
+                "tool title shown after authorization"
+            )
+        }
+
+        run("orca cli read-only adapter, states, and privacy") {
+            let nowMS = Int(now.timeIntervalSince1970 * 1_000)
+            let payload: [String: Any] = [
+                "ok": true,
+                "result": [
+                    "truncated": false,
+                    "agents": [
+                        [
+                            "orcaSessionId": "orca-run-1",
+                            "kind": "chat",
+                            "agent": "codex",
+                            "state": "working",
+                            "repo": "OpenUU",
+                            "workspace": "main",
+                            "title": "修复 Orca 适配器",
+                            "lastAssistantMessage": "SECRET_ORCA_REPLY_SENTINEL",
+                            "updatedAt": nowMS - 20_000,
+                        ],
+                        [
+                            "orcaSessionId": "orca-wait-1",
+                            "kind": "terminal",
+                            "agent": "antigravity",
+                            "state": "blocked",
+                            "waitingFor": "approval",
+                            "repo": "/Users/tester/orca-secret-repo",
+                            "workspace": "feat",
+                            "title": "等待审批任务",
+                            "lastAssistantMessage": "SECRET_ORCA_REPLY_SENTINEL",
+                            "updatedAt": nowMS - 15_000,
+                        ],
+                        [
+                            "orcaSessionId": "orca-done-1",
+                            "kind": "chat",
+                            "agent": "codex",
+                            "state": "done",
+                            "repo": "yc",
+                            "workspace": "main",
+                            "title": "已完成任务",
+                            "lastAssistantMessage": "SECRET_ORCA_REPLY_SENTINEL",
+                            "updatedAt": nowMS - 600_000,
+                        ],
+                        [
+                            "orcaSessionId": "orca-old-1",
+                            "kind": "chat",
+                            "agent": "codex",
+                            "state": "done",
+                            "repo": "old-repo",
+                            "workspace": "main",
+                            "title": "过期历史任务",
+                            "updatedAt": nowMS - 172_800_000,
+                        ],
+                    ],
+                ],
+            ]
+            let jsonData = try JSONSerialization.data(withJSONObject: payload)
+            let adapter = AgentMonitorOrcaAdapter(
+                executableOverride: "/usr/local/bin/orca",
+                commandRunner: { _, _, _ in
+                    AgentMonitorOrcaAdapter.CommandResult(
+                        exitCode: 0,
+                        stdout: jsonData,
+                        timedOut: false
+                    )
+                }
+            )
+            let output = adapter.collect(
+                context: AgentMonitorAdapterContext(
+                    now: now,
+                    allowToolDisplayTitles: false,
+                    hideSessionTitles: false
+                )
+            )
+            try check(output.health.status == "ok", "orca health must be ok")
+            try check(output.records.count == 3, "expired done session must be filtered out; got \(output.records.count)")
+            let byProject = Dictionary(
+                uniqueKeysWithValues: output.records.compactMap { record in
+                    record.projectLabel.map { ($0, record) }
+                }
+            )
+            try check(byProject["OpenUU"]?.phase == "running", "working maps to running")
+            try check(byProject["orca-secret-repo"]?.phase == "waiting_approval", "blocked+approval maps to waiting_approval")
+            try check(byProject["yc"]?.phase == "completed", "done maps to completed")
+            try check(output.records.allSatisfy { $0.taskLabel == nil }, "orca title hidden without authorization")
+
+            let encoded = String(data: try JSONEncoder().encode(output), encoding: .utf8) ?? ""
+            try check(!encoded.contains("SECRET_ORCA_REPLY_SENTINEL"), "lastAssistantMessage must never leak")
+            try check(!encoded.contains("/Users/tester"), "full repo path must never leak")
+
+            let allowed = adapter.collect(
+                context: AgentMonitorAdapterContext(
+                    now: now,
+                    allowToolDisplayTitles: true,
+                    hideSessionTitles: false
+                )
+            )
+            try check(
+                allowed.records.contains(where: { $0.taskLabel == "修复 Orca 适配器" }),
+                "orca title shown after authorization"
+            )
+
+            let offlinePayload = Data("{\"ok\":false,\"error\":{\"code\":\"runtime_unavailable\"}}".utf8)
+            let offlineAdapter = AgentMonitorOrcaAdapter(
+                executableOverride: "/usr/local/bin/orca",
+                commandRunner: { _, _, _ in
+                    AgentMonitorOrcaAdapter.CommandResult(
+                        exitCode: 1,
+                        stdout: offlinePayload,
+                        timedOut: false
+                    )
+                }
+            )
+            let offlineOut = offlineAdapter.collect(
+                context: AgentMonitorAdapterContext(now: now)
+            )
+            try check(offlineOut.health.status == "offline", "runtime_unavailable maps to offline, not unsupported")
+        }
+
         print("AgentMonitorExtendedAdaptersTests: \(passed) passed / 0 failed")
     }
 }

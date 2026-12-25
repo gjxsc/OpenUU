@@ -149,6 +149,7 @@ struct AgentMonitorApprovalTests {
         run("host broker resolves only an applied decision", testHostBroker)
         run("approval socket server rejects invalid input and returns decision", testSocketServer)
         run("hook config install/uninstall preserves third-party hooks", testHookConfig)
+        run("per-device remote approval persistence and deduplicated connection-bound authorizations", testPerDeviceApprovalPersistenceAndDeduplication)
         print("AgentMonitorApprovalTests: all assertions passed!")
     }
 
@@ -826,5 +827,292 @@ struct AgentMonitorApprovalTests {
             invalidFailed = true
         }
         require(invalidFailed, "unsupported hook shapes must not be overwritten")
+    }
+
+    static func testPerDeviceApprovalPersistenceAndDeduplication() throws {
+        // 1. Per-device persistence via AgentMonitorEntryPreferences
+        let suiteName = "openuu.test.approval.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let savedPrefs = AgentMonitorEntryPreferences(
+            remoteApprovalAuthorizedDeviceIDs: ["host-mac-mini-a83e2bee"]
+        )
+        savedPrefs.save(to: defaults)
+        let loadedPrefs = AgentMonitorEntryPreferences.load(from: defaults)
+        require(
+            loadedPrefs.remoteApprovalAuthorizedDeviceIDs == ["host-mac-mini-a83e2bee"],
+            "per-device remote approval preference must persist across reload"
+        )
+
+        // 2. Role isolation, expired filtering, deduplication to 1 card per device,
+        // and OpenUU connection-bound visibility.
+        let model = AgentMonitorPanelModel(
+            snapshot: AgentMonitorSnapshot.waitingForRuntime(now: now),
+            now: now
+        )
+        let localID = "observer-local-b335cf28"
+        let hostA = "a83e2bee-1111-2222-3333-444455556666"
+        let hostB = "b335cf28-9999-8888-7777-666655554444"
+        model.registerHostDisplayAlias(deviceID: hostA, alias: "家里 mac mini")
+        model.setConnectedRemoteDeviceIDs([hostA])
+
+        let nowMS = Int(now.timeIntervalSince1970 * 1_000)
+        let futureMS = nowMS + 86_400_000
+        let expiredMS = nowMS - 60_000
+
+        let sharedGrantsJSON = """
+        {
+          "host_generation": 1,
+          "local_device_id": "\(localID)",
+          "grants": [
+            {
+              "grant_id": "grant-hosta-status",
+              "subject_device_id": "\(localID)",
+              "issuer_device_id": "\(hostA)",
+              "direction": "host_to_observer",
+              "purpose": "status_projection",
+              "revision": 3,
+              "issued_at_ms": \(nowMS - 5_000),
+              "expires_at_ms": \(futureMS),
+              "scopes": ["status.read", "codex", "antigravity", "orca"],
+              "status": "active",
+              "host_generation": 1
+            },
+            {
+              "grant_id": "grant-hosta-approval-active",
+              "subject_device_id": "\(localID)",
+              "issuer_device_id": "\(hostA)",
+              "direction": "observer_to_host",
+              "purpose": "native_action",
+              "revision": 2,
+              "issued_at_ms": \(nowMS - 2_000),
+              "expires_at_ms": \(futureMS),
+              "scopes": ["approval.read", "approval.decide"],
+              "status": "active",
+              "host_generation": 1
+            },
+            {
+              "grant_id": "grant-hosta-approval-expired",
+              "subject_device_id": "\(localID)",
+              "issuer_device_id": "\(hostA)",
+              "direction": "observer_to_host",
+              "purpose": "native_action",
+              "revision": 1,
+              "issued_at_ms": \(expiredMS - 240_000),
+              "expires_at_ms": \(expiredMS),
+              "scopes": ["approval.read", "approval.decide"],
+              "status": "active",
+              "host_generation": 1
+            },
+            {
+              "grant_id": "grant-hostb-offline",
+              "subject_device_id": "\(localID)",
+              "issuer_device_id": "\(hostB)",
+              "direction": "host_to_observer",
+              "purpose": "status_projection",
+              "revision": 8,
+              "issued_at_ms": \(nowMS - 10_000),
+              "expires_at_ms": \(futureMS),
+              "scopes": ["status.read", "codex"],
+              "status": "active",
+              "host_generation": 1
+            },
+            {
+              "grant_id": "grant-self-as-host",
+              "subject_device_id": "\(hostA)",
+              "issuer_device_id": "\(localID)",
+              "direction": "host_to_observer",
+              "purpose": "status_projection",
+              "revision": 1,
+              "issued_at_ms": \(nowMS - 10_000),
+              "expires_at_ms": \(futureMS),
+              "scopes": ["status.read"],
+              "status": "active",
+              "host_generation": 1
+            }
+          ]
+        }
+        """
+
+        let hostStatusJSON = """
+        {
+          "connected": false,
+          "local_device_id": "\(localID)",
+          "logical_open": false,
+          "authorized": false,
+          "grant_state": "none",
+          "host_agent_enabled": true
+        }
+        """
+        let observerStatusJSON = """
+        {
+          "connected": true,
+          "local_device_id": "\(localID)",
+          "peer_device_id": "\(hostA)",
+          "logical_open": true,
+          "authorized": true,
+          "grant_state": "active",
+          "grant_id": "grant-hosta-status",
+          "grant_revision": 3,
+          "negotiated_features": \(1 << 7),
+          "link_mode": "wan_direct"
+        }
+        """
+        require(
+            model.applyHostRuntimeState(
+                statusJSON: hostStatusJSON,
+                grantsJSON: sharedGrantsJSON,
+                pendingJSON: nil,
+                now: now
+            ),
+            "host runtime state must apply"
+        )
+        require(
+            model.applyObserverRuntimeState(
+                statusJSON: observerStatusJSON,
+                grantsJSON: sharedGrantsJSON,
+                now: now
+            ),
+            "observer runtime state must apply"
+        )
+
+        // Role isolation: self-issued host grant must not leak into observer,
+        // and observer grants must not leak into host.
+        require(
+            !model.authorizations.contains { $0.runtimeRole == .observer && $0.id == "grant-self-as-host" },
+            "host-side grant must never appear as observer authorization"
+        )
+        require(
+            !model.authorizations.contains { $0.runtimeRole == .host && $0.id == "grant-hosta-status" },
+            "observer-side grant must never appear as host authorization"
+        )
+
+        // Controlled hosts and online count follow live OpenUU connection:
+        // only connected hostA ("家里 mac mini") appears, not offline hostB.
+        require(
+            model.controlledHostSummaries.count == 1
+                && model.controlledHostSummaries[0].displayName == "家里 mac mini",
+            "only connected hostA should appear in controlled hosts; got \(model.controlledHostSummaries.map(\.displayName))"
+        )
+        require(
+            model.onlineDeviceCount == 1,
+            "online device count must be 1 for single connected host; got \(model.onlineDeviceCount)"
+        )
+
+        // Consolidated authorizations: 1 card for hostA only (expired + offline hidden).
+        let deviceCards = model.deviceAuthorizations
+        require(
+            deviceCards.count == 1
+                && deviceCards[0].displayName == "家里 mac mini"
+                && deviceCards[0].deviceID == hostA,
+            "same device must show exactly 1 consolidated authorization card; got \(deviceCards.count)"
+        )
+        // Before controller-side confirmation, remote approval is NOT active for hostA.
+        require(
+            !model.hasActiveApprovalGrant && !deviceCards[0].isRemoteApprovalActive,
+            "remote approval must stay inactive until confirmed on controller for this device"
+        )
+
+        // Confirm enabling remote approval for hostA on controller:
+        var persistedDevices: Set<String> = []
+        var requestedTTL: UInt64 = 0
+        model.onRemoteApprovalAuthorizedDeviceIDsChanged = { persistedDevices = $0 }
+        model.requestObserverApprovalGrantHandler = { ttl in
+            requestedTTL = ttl
+            return .success("enabled")
+        }
+        model.requestEnableRemoteApproval(deviceID: hostA, deviceName: "家里 mac mini")
+        require(
+            model.pendingConfirmation == .enableRemoteApproval(deviceID: hostA, deviceName: "家里 mac mini"),
+            "enabling remote approval must prompt per-device confirmation"
+        )
+        require(model.confirmPendingAction(now: now), "confirming remote approval must succeed")
+        require(persistedDevices == [hostA], "hostA must be persisted")
+        require(requestedTTL == 86_400_000, "remote approval TTL must follow connection (24h max window)")
+        require(model.isRemoteApprovalEnabled(for: hostA), "hostA must be enabled")
+        require(!model.isRemoteApprovalEnabled(for: hostB), "other devices must remain separately unconfirmed")
+        require(model.hasActiveApprovalGrant, "remote approval must now be active for connected hostA")
+        require(model.deviceAuthorizations[0].isRemoteApprovalActive, "device card must reflect active remote approval")
+
+        // When OpenUU disconnects, authorization card and approval state immediately follow connection state.
+        model.setConnectedRemoteDeviceIDs([])
+        let disconnectedObserverStatus = """
+        {
+          "connected": false,
+          "local_device_id": "\(localID)",
+          "logical_open": false,
+          "authorized": false,
+          "grant_state": "none"
+        }
+        """
+        require(
+            model.applyObserverRuntimeState(
+                statusJSON: disconnectedObserverStatus,
+                grantsJSON: sharedGrantsJSON,
+                now: now.addingTimeInterval(2)
+            ),
+            "disconnected observer state must apply"
+        )
+        require(model.deviceAuthorizations.isEmpty, "disconnected host must not stay in active authorizations")
+        require(!model.hasActiveApprovalGrant, "remote approval must become inactive when OpenUU disconnects")
+        require(model.onlineDeviceCount == 0, "online count must drop to 0 when disconnected")
+        // Persistence survives disconnect so reconnecting to hostA remembers confirmation.
+        require(model.isRemoteApprovalEnabled(for: hostA), "per-device approval preference must stay persisted across disconnect")
+
+        // 3. Antigravity PreToolUse approval sanitizer + config installer
+        let agyPreToolInput = """
+        {
+          "conversationId": "ec33ebf9-0cba-4100-8142-c61503f6c587",
+          "workspacePaths": ["/Users/tester/secret-agy-project"],
+          "transcriptPath": "/Users/tester/.gemini/antigravity/transcript.jsonl",
+          "lastUserInput": "SECRET_USER_PROMPT_SENTINEL",
+          "hookEventName": "PreToolUse",
+          "cwd": "/Users/tester/secret-agy-project",
+          "stepIdx": 19,
+          "toolCall": {
+            "id": "toolu_agy_01",
+            "name": "run_command",
+            "args": {
+              "CommandLine": "rm -rf /SECRET_COMMAND_SENTINEL"
+            }
+          }
+        }
+        """
+        let agyPayload = AgentMonitorApprovalSanitizer.makeHookPayload(
+            from: Data(agyPreToolInput.utf8),
+            now: now
+        )
+        require(agyPayload != nil, "Antigravity PreToolUse input must produce valid approval payload")
+        if let agyPayload {
+            require(agyPayload.kind == .command, "run_command must map to command kind")
+            require(agyPayload.projectLabel == "secret-agy-project", "project label must be basename only")
+            let serialized = agyPayload.requestJSON ?? ""
+            require(!serialized.contains("SECRET_USER_PROMPT_SENTINEL"), "lastUserInput must never leak")
+            require(!serialized.contains("SECRET_COMMAND_SENTINEL"), "CommandLine must never leak")
+            require(!serialized.contains("/Users/tester"), "full path must never leak")
+        }
+
+        let agyTempDir = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "openuu-agy-approval-hook-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: agyTempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: agyTempDir) }
+        let agyHooksURL = agyTempDir.appendingPathComponent("hooks.json")
+        try Data("{\"existing-hook\":{\"Stop\":[{\"type\":\"command\",\"command\":\"/usr/bin/true\"}]}}\n".utf8)
+            .write(to: agyHooksURL)
+        let agyPreview = try AgentMonitorAntigravityApprovalHookConfigInstaller.previewInstall(
+            configURL: agyHooksURL,
+            now: now
+        )
+        require(agyPreview.changed && agyPreview.addedHookCount == 1, "agy approval hook preview must add 1 hook")
+        try AgentMonitorAntigravityApprovalHookConfigInstaller.apply(agyPreview)
+        require(
+            AgentMonitorAntigravityApprovalHookConfigInstaller.status(configURL: agyHooksURL).isInstalled,
+            "agy approval hook status must report installed"
+        )
+        let merged = try JSONSerialization.jsonObject(with: Data(contentsOf: agyHooksURL)) as? [String: Any]
+        require(merged?["existing-hook"] != nil, "existing third-party Antigravity hooks must be preserved")
     }
 }

@@ -1573,7 +1573,8 @@ final class AppState: ObservableObject {
             }
             AgentMonitorEntryController.shared.remoteSessionDidConnect(
                 sessionID: connectedSess.id,
-                remoteDeviceID: remoteDevID
+                remoteDeviceID: remoteDevID,
+                alias: connectedSess.alias
             )
             self.selectedSessionID = connectedSess.id
             self.refreshIdentitySnapshot()

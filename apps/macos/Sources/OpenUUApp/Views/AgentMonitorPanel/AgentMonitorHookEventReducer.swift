@@ -265,7 +265,7 @@ enum AgentMonitorHookEventReducer {
         switch canonicalEventName(event.event) {
         case "sessionstart":
             return "loaded"
-        case "userpromptsubmit", "beforesubmitprompt", "turnstarted":
+        case "userpromptsubmit", "beforesubmitprompt", "turnstarted", "preinvocation":
             return "running"
         case "permissionrequest":
             return "waiting_approval"

@@ -237,6 +237,8 @@ enum AgentMonitorRuntimeRole: String, Codable, Equatable, Sendable {
 
 struct AgentMonitorRuntimeStatus: Codable, Equatable, Sendable {
     let connected: Bool
+    let localDeviceID: String?
+    let peerDeviceID: String?
     let subscriptionID: String
     let logicalOpen: Bool
     let authorized: Bool
@@ -260,6 +262,8 @@ struct AgentMonitorRuntimeStatus: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case connected
+        case localDeviceID = "local_device_id"
+        case peerDeviceID = "peer_device_id"
         case subscriptionID = "subscription_id"
         case logicalOpen = "logical_open"
         case authorized
@@ -285,6 +289,8 @@ struct AgentMonitorRuntimeStatus: Codable, Equatable, Sendable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         connected = try container.decodeIfPresent(Bool.self, forKey: .connected) ?? false
+        localDeviceID = try container.decodeIfPresent(String.self, forKey: .localDeviceID)
+        peerDeviceID = try container.decodeIfPresent(String.self, forKey: .peerDeviceID)
         subscriptionID = try container.decodeIfPresent(String.self, forKey: .subscriptionID) ?? ""
         logicalOpen = try container.decodeIfPresent(Bool.self, forKey: .logicalOpen) ?? false
         authorized = try container.decodeIfPresent(Bool.self, forKey: .authorized) ?? false
@@ -359,16 +365,19 @@ struct AgentMonitorGrantRecordPayload: Codable, Equatable, Sendable {
 
 struct AgentMonitorGrantsPayload: Codable, Equatable, Sendable {
     let hostGeneration: Int
+    let localDeviceID: String?
     let grants: [AgentMonitorGrantRecordPayload]
 
     private enum CodingKeys: String, CodingKey {
         case hostGeneration = "host_generation"
+        case localDeviceID = "local_device_id"
         case grants
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         hostGeneration = try container.decodeIfPresent(Int.self, forKey: .hostGeneration) ?? 0
+        localDeviceID = try container.decodeIfPresent(String.self, forKey: .localDeviceID)
         grants = try container.decodeIfPresent([AgentMonitorGrantRecordPayload].self, forKey: .grants) ?? []
     }
 }
@@ -1384,6 +1393,7 @@ struct AgentMonitorEntryPreferences: Equatable, Sendable {
     static let leftClickOpensMenuKey = "openuu.agentMonitor.leftClickOpensMenu"
     static let allowToolDisplayTitlesKey = "openuu.agentMonitor.allowToolDisplayTitles"
     static let hideSessionTitlesKey = "openuu.agentMonitor.hideSessionTitles"
+    static let remoteApprovalAuthorizedDeviceIDsKey = "openuu.agentMonitor.remoteApprovalAuthorizedDeviceIDs"
     static let launchEnableArgument = "--enable-agent-monitor"
     static let launchEnableEnvironmentKey = "OPENUU_AGENT_MONITOR"
     static let launchOpenPanelArgument = "--open-agent-monitor-panel"
@@ -1397,17 +1407,24 @@ struct AgentMonitorEntryPreferences: Equatable, Sendable {
     var leftClickOpensMenu: Bool
     var allowToolDisplayTitles: Bool
     var hideSessionTitles: Bool
+    var remoteApprovalAuthorizedDeviceIDs: Set<String>
 
     init(
         monitoringEnabled: Bool = true,
         leftClickOpensMenu: Bool = false,
         allowToolDisplayTitles: Bool = false,
-        hideSessionTitles: Bool = false
+        hideSessionTitles: Bool = false,
+        remoteApprovalAuthorizedDeviceIDs: Set<String> = []
     ) {
         self.monitoringEnabled = monitoringEnabled
         self.leftClickOpensMenu = leftClickOpensMenu
         self.allowToolDisplayTitles = allowToolDisplayTitles
         self.hideSessionTitles = hideSessionTitles
+        self.remoteApprovalAuthorizedDeviceIDs = Set(
+            remoteApprovalAuthorizedDeviceIDs
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        )
     }
 
     func settingMonitoringEnabled(_ enabled: Bool) -> AgentMonitorEntryPreferences {
@@ -1415,7 +1432,8 @@ struct AgentMonitorEntryPreferences: Equatable, Sendable {
             monitoringEnabled: enabled,
             leftClickOpensMenu: leftClickOpensMenu,
             allowToolDisplayTitles: allowToolDisplayTitles,
-            hideSessionTitles: hideSessionTitles
+            hideSessionTitles: hideSessionTitles,
+            remoteApprovalAuthorizedDeviceIDs: remoteApprovalAuthorizedDeviceIDs
         )
     }
 
@@ -1424,7 +1442,8 @@ struct AgentMonitorEntryPreferences: Equatable, Sendable {
             monitoringEnabled: monitoringEnabled,
             leftClickOpensMenu: enabled,
             allowToolDisplayTitles: allowToolDisplayTitles,
-            hideSessionTitles: hideSessionTitles
+            hideSessionTitles: hideSessionTitles,
+            remoteApprovalAuthorizedDeviceIDs: remoteApprovalAuthorizedDeviceIDs
         )
     }
 
@@ -1433,7 +1452,8 @@ struct AgentMonitorEntryPreferences: Equatable, Sendable {
             monitoringEnabled: monitoringEnabled,
             leftClickOpensMenu: leftClickOpensMenu,
             allowToolDisplayTitles: enabled,
-            hideSessionTitles: hideSessionTitles
+            hideSessionTitles: hideSessionTitles,
+            remoteApprovalAuthorizedDeviceIDs: remoteApprovalAuthorizedDeviceIDs
         )
     }
 
@@ -1442,17 +1462,34 @@ struct AgentMonitorEntryPreferences: Equatable, Sendable {
             monitoringEnabled: monitoringEnabled,
             leftClickOpensMenu: leftClickOpensMenu,
             allowToolDisplayTitles: allowToolDisplayTitles,
-            hideSessionTitles: enabled
+            hideSessionTitles: enabled,
+            remoteApprovalAuthorizedDeviceIDs: remoteApprovalAuthorizedDeviceIDs
+        )
+    }
+
+    func settingRemoteApprovalAuthorizedDeviceIDs(
+        _ deviceIDs: Set<String>
+    ) -> AgentMonitorEntryPreferences {
+        AgentMonitorEntryPreferences(
+            monitoringEnabled: monitoringEnabled,
+            leftClickOpensMenu: leftClickOpensMenu,
+            allowToolDisplayTitles: allowToolDisplayTitles,
+            hideSessionTitles: hideSessionTitles,
+            remoteApprovalAuthorizedDeviceIDs: deviceIDs
         )
     }
 
     static func load(from defaults: UserDefaults = .standard) -> AgentMonitorEntryPreferences {
         let storedMonitoring = defaults.object(forKey: monitoringEnabledKey) as? Bool
+        let storedApprovalDevices = defaults.stringArray(
+            forKey: remoteApprovalAuthorizedDeviceIDsKey
+        ) ?? []
         return AgentMonitorEntryPreferences(
             monitoringEnabled: storedMonitoring ?? Self.defaultMonitoringEnabled,
             leftClickOpensMenu: defaults.bool(forKey: leftClickOpensMenuKey),
             allowToolDisplayTitles: defaults.bool(forKey: allowToolDisplayTitlesKey),
-            hideSessionTitles: defaults.bool(forKey: hideSessionTitlesKey)
+            hideSessionTitles: defaults.bool(forKey: hideSessionTitlesKey),
+            remoteApprovalAuthorizedDeviceIDs: Set(storedApprovalDevices)
         )
     }
 
@@ -1461,6 +1498,10 @@ struct AgentMonitorEntryPreferences: Equatable, Sendable {
         defaults.set(leftClickOpensMenu, forKey: Self.leftClickOpensMenuKey)
         defaults.set(allowToolDisplayTitles, forKey: Self.allowToolDisplayTitlesKey)
         defaults.set(hideSessionTitles, forKey: Self.hideSessionTitlesKey)
+        defaults.set(
+            remoteApprovalAuthorizedDeviceIDs.sorted(),
+            forKey: Self.remoteApprovalAuthorizedDeviceIDsKey
+        )
     }
 
     static func launchRequestsEnable(

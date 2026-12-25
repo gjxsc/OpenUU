@@ -3992,7 +3992,7 @@ fn approval_bridge_roundtrip_is_single_use_and_requires_native_grant() {
 
         assert_eq!(openuu_agent_request_approval_grant(observer_rt, 0), -4);
         assert_eq!(
-            openuu_agent_request_approval_grant(observer_rt, 300_001),
+            openuu_agent_request_approval_grant(observer_rt, 86_400_001),
             -4
         );
         assert_eq!(
