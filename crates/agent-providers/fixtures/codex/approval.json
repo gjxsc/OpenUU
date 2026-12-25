@@ -1,0 +1,44 @@
+{
+  "version": "0.172.0",
+  "observedAtMs": 1700000001000,
+  "runtime": "macos",
+  "loadedListResponse": {
+    "data": [
+      {
+        "threadId": "codex-approval-1",
+        "safeAlias": "approval task",
+        "prompt": "SECRET_APPROVAL_PROMPT"
+      }
+    ]
+  },
+  "threadReadResponses": [
+    {
+      "thread": {
+        "id": "codex-approval-1",
+        "status": "waitingApproval",
+        "activeTurnId": "turn-approval-1",
+        "waitingOnApproval": true,
+        "waitingOnUserInput": false,
+        "pendingRequestId": "req-codex-approval-1",
+        "safeAlias": "approval task",
+        "runtime": "macos",
+        "updatedAtMs": 1700000001001,
+        "approvalPrompt": "SECRET_APPROVAL_PROMPT"
+      }
+    }
+  ],
+  "turnsListResponses": [
+    {
+      "threadId": "codex-approval-1",
+      "response": {
+        "data": [
+          {
+            "id": "turn-approval-1",
+            "status": "waitingApproval",
+            "isActive": true
+          }
+        ]
+      }
+    }
+  ]
+}

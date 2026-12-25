@@ -10,6 +10,7 @@ using System.Windows.Media.Imaging;
 
 namespace OpenUU.App;
 
+using OpenUU.AgentMonitor;
 using OpenUU.Client;
 using OpenUU.Shared;
 using OpenUU.Views;
@@ -18,10 +19,16 @@ public partial class OpenUUApplication : System.Windows.Application
 {
     private const string ActivateEventName = @"Local\OpenUU.ActivateWindow.v1";
     private const string TakeoverExitEventName = @"Local\OpenUU.TakeoverExit.v1";
+    private const int AgentMonitorHotkeyId = 0x4F55; // "OU"
 
     private AppState? _state;
     private MainWindow? _mainWindow;
     private System.Windows.Forms.NotifyIcon? _trayIcon;
+    private Icon? _baseTrayIcon;
+    private Icon? _badgedTrayIcon;
+    private int _lastRenderedAgentBadge = -1;
+    private System.Windows.Interop.HwndSource? _hotkeySource;
+    private bool _hotkeyRegistered;
     private EventWaitHandle? _activateEvent;
     private EventWaitHandle? _takeoverExitEvent;
     private CancellationTokenSource? _ipcCts;
@@ -82,6 +89,7 @@ public partial class OpenUUApplication : System.Windows.Application
             MainWindow = _mainWindow;
 
             SetupSystemTrayIcon();
+            SetupAgentMonitor(configDir);
             _state.PropertyChanged += OnAppStatePropertyChanged;
             L10n.LanguageChanged += OnAppLanguageChanged;
             _mainWindow.Show();
@@ -255,7 +263,8 @@ public partial class OpenUUApplication : System.Windows.Application
     }
 
     private static bool IsNonGuiServiceFlag(string arg)
-        => string.Equals(arg, "--service", StringComparison.OrdinalIgnoreCase)
+        => string.Equals(arg, "--agent-monitor-hook", StringComparison.OrdinalIgnoreCase)
+           || string.Equals(arg, "--service", StringComparison.OrdinalIgnoreCase)
            || string.Equals(arg, "--service-host", StringComparison.OrdinalIgnoreCase)
            || string.Equals(arg, "--install-service", StringComparison.OrdinalIgnoreCase)
            || string.Equals(arg, "--uninstall-service", StringComparison.OrdinalIgnoreCase)
@@ -369,6 +378,20 @@ public partial class OpenUUApplication : System.Windows.Application
         }
 
         AddTrayItem(L10n.T("tray.open_main"), (_, _) => Dispatcher.Invoke(ShowMainWindow));
+        if (AgentMonitorEntryController.Shared.IsMonitoringEnabled)
+        {
+            AddTrayItem("打开 Agent 监控面板 (Ctrl+Shift+A)", (_, _) => Dispatcher.Invoke(() => AgentMonitorEntryController.Shared.ShowPanel()));
+            string leftClickLabel = AgentMonitorEntryController.Shared.LeftClickOpensMenu
+                ? "✓ 托盘左键打开原菜单"
+                : "托盘左键打开原菜单";
+            AddTrayItem(leftClickLabel, (_, _) => Dispatcher.Invoke(() =>
+                AgentMonitorEntryController.Shared.SetLeftClickOpensMenu(!AgentMonitorEntryController.Shared.LeftClickOpensMenu)));
+        }
+        else
+        {
+            AddTrayItem("启用 Agent 监控", (_, _) => Dispatcher.Invoke(() => AgentMonitorEntryController.Shared.SetMonitoringEnabled(true)));
+        }
+        menu.Items.Add(new System.Windows.Forms.ToolStripSeparator { Margin = new System.Windows.Forms.Padding(6, 3, 6, 3) });
         AddTrayItem(L10n.T("tray.toggle_host"), (_, _) => Dispatcher.Invoke(() => _mainWindow?.ToggleHostWithAntiFraudCheck()));
         if (_state != null && !_state.IsRunningAsAdministrator)
         {
@@ -411,12 +434,21 @@ public partial class OpenUUApplication : System.Windows.Application
                 winIcon = new Icon(s);
             }
 
+            _baseTrayIcon = winIcon ?? (Icon)SystemIcons.Application.Clone();
             _trayIcon = new System.Windows.Forms.NotifyIcon
             {
-                Icon = winIcon ?? SystemIcons.Application,
+                Icon = _baseTrayIcon,
                 Text = L10n.T("tray.tooltip"),
                 Visible = _state?.ShowTrayIcon ?? true,
                 ContextMenuStrip = BuildTrayContextMenu()
+            };
+            _trayIcon.MouseClick += (_, e) =>
+            {
+                if (e.Button != System.Windows.Forms.MouseButtons.Left) return;
+                var ctrl = AgentMonitorEntryController.Shared;
+                if (!ctrl.IsMonitoringEnabled || ctrl.LeftClickOpensMenu) return;
+                var pt = System.Windows.Forms.Control.MousePosition;
+                Dispatcher.BeginInvoke(() => ctrl.TogglePanel(pt));
             };
             _trayIcon.DoubleClick += (_, _) => Dispatcher.Invoke(ShowMainWindow);
             if (_state != null)
@@ -425,6 +457,195 @@ public partial class OpenUUApplication : System.Windows.Application
         catch
         {
         }
+    }
+
+    private void SetupAgentMonitor(string? configDir)
+    {
+        if (_state == null) return;
+        var ctrl = AgentMonitorEntryController.Shared;
+        ctrl.Configure(
+            hostBridge: _state.HostBridge,
+            wanConfigProvider: () => _state.GetCurrentWanConfigSnapshot(),
+            notificationManager: _state.ClientNotificationManager,
+            onOpenMainWindow: ShowMainWindow,
+            openRemoteDesktop: (hk, devId) => _state.OpenRemoteDesktopForAgentMonitor(hk, devId),
+            openRemoteApp: (hk, devId, src, bid, appName) => _state.OpenRemoteAppForAgentMonitor(hk, devId, src, bid, appName),
+            syncAgentNote: (hash, json, hk, devId) => _state.SyncAgentNoteToHost(hash, json, hk, devId),
+            customConfigDir: configDir
+        );
+        ctrl.EntryStateChanged += OnAgentMonitorEntryStateChanged;
+        Microsoft.Win32.SystemEvents.SessionSwitch += OnSystemSessionSwitch;
+        SyncGlobalAgentHotkey();
+        RefreshTrayAgentMonitorState();
+    }
+
+    private void OnAgentMonitorEntryStateChanged()
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            SyncGlobalAgentHotkey();
+            RefreshTrayAgentMonitorState();
+        });
+    }
+
+    private void OnSystemSessionSwitch(object sender, Microsoft.Win32.SessionSwitchEventArgs e)
+    {
+        if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionLock)
+            Dispatcher.BeginInvoke(() => AgentMonitorEntryController.Shared.SetScreenLocked(true));
+        else if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionUnlock)
+            Dispatcher.BeginInvoke(() => AgentMonitorEntryController.Shared.SetScreenLocked(false));
+    }
+
+    private void RefreshTrayAgentMonitorState()
+    {
+        if (_trayIcon == null) return;
+        var ctrl = AgentMonitorEntryController.Shared;
+        int count = ctrl.ActionableCount;
+        string tip = L10n.T("tray.tooltip");
+        if (ctrl.IsMonitoringEnabled && count > 0)
+            tip = $"{tip} · {count} 项待处理";
+        if (tip.Length > 63) tip = tip[..63];
+        try
+        {
+            _trayIcon.Text = tip;
+            var oldMenu = _trayIcon.ContextMenuStrip;
+            _trayIcon.ContextMenuStrip = BuildTrayContextMenu();
+            oldMenu?.Dispose();
+
+            if (_lastRenderedAgentBadge != count && _baseTrayIcon != null)
+            {
+                _lastRenderedAgentBadge = count;
+                if (count <= 0)
+                {
+                    _trayIcon.Icon = _baseTrayIcon;
+                    _badgedTrayIcon?.Dispose();
+                    _badgedTrayIcon = null;
+                }
+                else
+                {
+                    var nextIcon = BuildBadgedTrayIcon(_baseTrayIcon, count);
+                    if (nextIcon != null)
+                    {
+                        var prevBadged = _badgedTrayIcon;
+                        _badgedTrayIcon = nextIcon;
+                        _trayIcon.Icon = nextIcon;
+                        prevBadged?.Dispose();
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static Icon? BuildBadgedTrayIcon(Icon baseIcon, int count)
+    {
+        try
+        {
+            using var bmp = new Bitmap(32, 32, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.DrawIcon(baseIcon, new Rectangle(0, 0, 32, 32));
+
+                string text = count > 99 ? "99+" : count.ToString();
+                int w = text.Length > 1 ? 20 : 14;
+                int h = 14;
+                var rect = new Rectangle(32 - w, 0, w, h);
+                using var bgBrush = new SolidBrush(System.Drawing.Color.FromArgb(220, 38, 38));
+                using var borderPen = new System.Drawing.Pen(System.Drawing.Color.White, 1.5f);
+                g.FillEllipse(bgBrush, rect);
+                g.DrawEllipse(borderPen, rect);
+
+                using var font = new System.Drawing.Font("Segoe UI", text.Length > 1 ? 6.8f : 8f, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point);
+                using var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                g.DrawString(text, font, System.Drawing.Brushes.White, rect, sf);
+            }
+            IntPtr hIcon = bmp.GetHicon();
+            try
+            {
+                using var temp = Icon.FromHandle(hIcon);
+                return (Icon)temp.Clone();
+            }
+            finally
+            {
+                Win32Interop.DestroyIcon(hIcon);
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void SyncGlobalAgentHotkey()
+    {
+        bool want = AgentMonitorEntryController.Shared.IsMonitoringEnabled
+            && AgentMonitorEntryController.Shared.EnableGlobalHotkey;
+        if (want == _hotkeyRegistered) return;
+
+        if (want)
+        {
+            try
+            {
+                if (_hotkeySource == null)
+                {
+                    var p = new System.Windows.Interop.HwndSourceParameters("OpenUUAgentMonitorHotkey")
+                    {
+                        Width = 0,
+                        Height = 0,
+                        WindowStyle = 0
+                    };
+                    _hotkeySource = new System.Windows.Interop.HwndSource(p);
+                    _hotkeySource.AddHook(HotkeyWndProc);
+                }
+                // Ctrl + Shift + A (VK_A = 0x41)
+                _hotkeyRegistered = Win32Interop.RegisterHotKey(
+                    _hotkeySource.Handle,
+                    AgentMonitorHotkeyId,
+                    Win32Interop.MOD_CONTROL | Win32Interop.MOD_SHIFT | Win32Interop.MOD_NOREPEAT,
+                    0x41
+                );
+            }
+            catch
+            {
+                _hotkeyRegistered = false;
+            }
+        }
+        else
+        {
+            TeardownGlobalAgentHotkey();
+        }
+    }
+
+    private void TeardownGlobalAgentHotkey()
+    {
+        if (_hotkeySource != null)
+        {
+            if (_hotkeyRegistered)
+            {
+                try { Win32Interop.UnregisterHotKey(_hotkeySource.Handle, AgentMonitorHotkeyId); } catch { }
+                _hotkeyRegistered = false;
+            }
+            try
+            {
+                _hotkeySource.RemoveHook(HotkeyWndProc);
+                _hotkeySource.Dispose();
+            }
+            catch { }
+            _hotkeySource = null;
+        }
+    }
+
+    private IntPtr HotkeyWndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == Win32Interop.WM_HOTKEY && wParam.ToInt32() == AgentMonitorHotkeyId)
+        {
+            Dispatcher.BeginInvoke(() => AgentMonitorEntryController.Shared.TogglePanel());
+            handled = true;
+        }
+        return IntPtr.Zero;
     }
 
     private void OnAppStatePropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
@@ -480,6 +701,10 @@ public partial class OpenUUApplication : System.Windows.Application
         if (_isShuttingDown) return;
         _isShuttingDown = true;
         L10n.LanguageChanged -= OnAppLanguageChanged;
+        Microsoft.Win32.SystemEvents.SessionSwitch -= OnSystemSessionSwitch;
+        AgentMonitorEntryController.Shared.EntryStateChanged -= OnAgentMonitorEntryStateChanged;
+        TeardownGlobalAgentHotkey();
+        AgentMonitorEntryController.Shared.Dispose();
         if (_state != null)
             _state.PropertyChanged -= OnAppStatePropertyChanged;
         DisposeIpcListeners();
@@ -489,6 +714,10 @@ public partial class OpenUUApplication : System.Windows.Application
             _trayIcon.Dispose();
             _trayIcon = null;
         }
+        _badgedTrayIcon?.Dispose();
+        _badgedTrayIcon = null;
+        _baseTrayIcon?.Dispose();
+        _baseTrayIcon = null;
         if (_mainWindow != null)
         {
             var window = _mainWindow;
@@ -511,6 +740,10 @@ public partial class OpenUUApplication : System.Windows.Application
     {
         _isShuttingDown = true;
         L10n.LanguageChanged -= OnAppLanguageChanged;
+        Microsoft.Win32.SystemEvents.SessionSwitch -= OnSystemSessionSwitch;
+        AgentMonitorEntryController.Shared.EntryStateChanged -= OnAgentMonitorEntryStateChanged;
+        TeardownGlobalAgentHotkey();
+        AgentMonitorEntryController.Shared.Dispose();
         if (_state != null)
             _state.PropertyChanged -= OnAppStatePropertyChanged;
         DisposeIpcListeners();
@@ -520,6 +753,10 @@ public partial class OpenUUApplication : System.Windows.Application
             _trayIcon.Dispose();
             _trayIcon = null;
         }
+        _badgedTrayIcon?.Dispose();
+        _badgedTrayIcon = null;
+        _baseTrayIcon?.Dispose();
+        _baseTrayIcon = null;
         _state?.Dispose();
         _state = null;
         base.OnExit(e);

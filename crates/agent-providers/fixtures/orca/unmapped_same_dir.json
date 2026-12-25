@@ -1,0 +1,31 @@
+{
+  "version": "1.4.0",
+  "observedAtMs": 1700000104000,
+  "runtime": "macos",
+  "listResponse": {
+    "agents": [
+      {
+        "orcaSessionId": "orca-unmapped-1",
+        "kind": "chat",
+        "state": "working",
+        "activeTurnId": "turn-unmapped-1",
+        "safeAlias": "unmapped task one",
+        "cwd": "/private/SECRET_SHARED_CWD",
+        "workingDirectory": "/private/SECRET_SHARED_CWD",
+        "updatedAtMs": 1700000104050,
+        "prompt": "SECRET_ORCA_UNMAPPED_PROMPT_ONE"
+      },
+      {
+        "orcaSessionId": "orca-unmapped-2",
+        "kind": "terminal",
+        "state": "working",
+        "activeTurnId": "turn-unmapped-2",
+        "safeAlias": "unmapped task two",
+        "cwd": "/private/SECRET_SHARED_CWD",
+        "workingDirectory": "/private/SECRET_SHARED_CWD",
+        "updatedAtMs": 1700000104050,
+        "command": "echo SECRET_ORCA_UNMAPPED_COMMAND_TWO"
+      }
+    ]
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "version": "2.1.0",
+  "observedAtMs": 1700000210000,
+  "runtime": "macos",
+  "agentsResponse": {
+    "agents": []
+  },
+  "hooks": [
+    {
+      "hook_event_name": "PermissionRequest",
+      "session_id": "claude-hook-session-1",
+      "turn_id": "turn-hook-approval-1",
+      "request_id": "req-claude-hook-1",
+      "safe_alias": "hook approval task",
+      "prompt": "SECRET_CLAUDE_HOOK_PROMPT",
+      "observed_at_ms": 1700000210001
+    },
+    {
+      "hook_event_name": "Stop",
+      "session_id": "claude-hook-session-2",
+      "turn_id": "turn-hook-stop-1",
+      "fullyIdle": true,
+      "safe_alias": "hook stop task",
+      "transcript": "SECRET_CLAUDE_HOOK_TRANSCRIPT",
+      "observed_at_ms": 1700000210002
+    },
+    {
+      "hook_event_name": "Interrupt",
+      "session_id": "claude-hook-session-3",
+      "turn_id": "turn-hook-interrupt-1",
+      "safe_alias": "hook interrupt task",
+      "command": "echo SECRET_CLAUDE_HOOK_COMMAND",
+      "observed_at_ms": 1700000210003
+    }
+  ]
+}

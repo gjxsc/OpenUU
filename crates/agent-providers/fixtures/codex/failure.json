@@ -1,0 +1,41 @@
+{
+  "version": "0.172.0",
+  "observedAtMs": 1700000003000,
+  "runtime": "macos",
+  "loadedListResponse": {
+    "data": [
+      {
+        "threadId": "codex-failure-1",
+        "safeAlias": "failing task"
+      }
+    ]
+  },
+  "threadReadResponses": [
+    {
+      "thread": {
+        "id": "codex-failure-1",
+        "status": "failed",
+        "activeTurnId": "turn-failure-1",
+        "safeAlias": "failing task",
+        "runtime": "macos",
+        "updatedAtMs": 1700000003001,
+        "errorText": "SECRET_CODEX_ERROR_TEXT"
+      }
+    }
+  ],
+  "turnsListResponses": [
+    {
+      "threadId": "codex-failure-1",
+      "response": {
+        "data": [
+          {
+            "id": "turn-failure-1",
+            "status": "failed",
+            "isActive": true,
+            "transcript": "SECRET_CODEX_TRANSCRIPT"
+          }
+        ]
+      }
+    }
+  ]
+}

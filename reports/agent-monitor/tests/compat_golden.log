@@ -1,0 +1,14 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.17s
+     Running tests/compat_golden.rs (target/debug/deps/compat_golden-3cf37cf38358a9d9)
+
+running 7 tests
+test golden_connection_identity_and_update_contract_remains_fixed ... ok
+test golden_video_and_audio_headers_keep_big_endian_layout ... ok
+test legacy_parser_ignores_new_top_level_agent_namespace_field ... ok
+test golden_agent_handshake_and_namespace_bytes_stay_fixed ... ok
+test legacy_parser_ignores_future_optional_handshake_fields ... ok
+test golden_text_clipboard_and_ping_frames_are_stable ... ok
+test golden_handshake_frames_and_old_parser_are_stable ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

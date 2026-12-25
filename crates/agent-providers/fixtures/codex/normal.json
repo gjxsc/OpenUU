@@ -1,0 +1,43 @@
+{
+  "version": "0.172.0",
+  "observedAtMs": 1700000000000,
+  "runtime": "macos",
+  "loadedListResponse": {
+    "data": [
+      {
+        "threadId": "codex-normal-1",
+        "safeAlias": "api refactor",
+        "cwd": "/private/SECRET_CODEX_CWD"
+      }
+    ]
+  },
+  "threadReadResponses": [
+    {
+      "thread": {
+        "id": "codex-normal-1",
+        "status": "running",
+        "activeTurnId": "turn-normal-1",
+        "safeAlias": "api refactor",
+        "runtime": "macos",
+        "updatedAtMs": 1700000000123,
+        "prompt": "SECRET_CODEX_PROMPT",
+        "cwd": "/private/SECRET_CODEX_CWD"
+      }
+    }
+  ],
+  "turnsListResponses": [
+    {
+      "threadId": "codex-normal-1",
+      "response": {
+        "data": [
+          {
+            "id": "turn-normal-1",
+            "status": "inProgress",
+            "isActive": true,
+            "command": "echo SECRET_CODEX_COMMAND"
+          }
+        ]
+      }
+    }
+  ]
+}

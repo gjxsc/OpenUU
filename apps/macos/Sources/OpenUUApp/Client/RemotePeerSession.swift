@@ -134,6 +134,7 @@ final class RemotePeerSession: ObservableObject, Identifiable {
     var onStatusLog: ((String) -> Void)?
     var onRemoteClipboard: ((_ hash: String, _ kind: Int32, _ text: String?, _ mime: String?, _ imgB64: String?) -> Void)?
     var onRemoteClipboardFile: ((URL) -> Void)?
+    var onAppsUpdated: ((_ remoteDeviceID: String, _ apps: [RemoteAppSummary]) -> Void)?
     var onBeforePasteShortcut: (() -> Void)?
     var onPresentNotification: ((_ session: RemotePeerSession, _ bundleID: String, _ appName: String, _ title: String, _ subtitle: String, _ body: String, _ icon: NSImage?) -> Void)?
     var onUpdateDockBadge: ((_ dockKey: String, _ badge: String) -> Void)?
@@ -212,6 +213,9 @@ final class RemotePeerSession: ObservableObject, Identifiable {
     }
 
     private(set) var connectedTailIP: String?
+    /// Authenticated device id of the remote Host for the current viewer
+    /// connection (from `IdentitySnapshot.active_peer_id`).
+    private(set) var remoteDeviceID: String = ""
 
     private func setupBridgeCallbacks() {
         bridge.onStatus = { [weak self] msg in
@@ -241,6 +245,7 @@ final class RemotePeerSession: ObservableObject, Identifiable {
                     let snapshot = self.bridge.getIdentitySnapshot()
                     self.connectedTailIP = snapshot?.active_tail_ip
                     let remoteDevID = snapshot?.active_peer_id ?? ""
+                    self.remoteDeviceID = remoteDevID
                     self.onConnected?(self, rawName, remoteDevID)
                     if self.autoOpenFullDesktopOnConnect {
                         self.autoOpenFullDesktopOnConnect = false
@@ -253,6 +258,7 @@ final class RemotePeerSession: ObservableObject, Identifiable {
                     self.cleanupSessionWindows()
                     self.connectingStartedAt = nil
                     self.phase = .error(reason)
+                    self.remoteDeviceID = ""
                     if isAuthReauthNeeded {
                         self.onReauthPinNeeded?(self)
                     }
@@ -261,6 +267,7 @@ final class RemotePeerSession: ObservableObject, Identifiable {
                     self.cleanupSessionWindows()
                     self.connectingStartedAt = nil
                     self.phase = .idle
+                    self.remoteDeviceID = ""
                     self.onStateMutated?()
                 } else if self.phase.isConnecting {
                     self.onStateMutated?()
@@ -321,8 +328,11 @@ final class RemotePeerSession: ObservableObject, Identifiable {
                         self.reconcileRemoteWindows(windows)
                     }
                 case "list_apps_resp":
-                    if let apps = evt.apps {
+                    if self.phase.isConnected,
+                       !self.remoteDeviceID.isEmpty,
+                       let apps = evt.apps {
                         self.remoteApps = apps
+                        self.onAppsUpdated?(self.remoteDeviceID, apps)
                         for app in apps {
                             let rawIcon = IconCompositor.decodeBase64PNG(app.icon_png_b64 ?? "")
                             self.compositedIcons[app.bundle_id] = IconCompositor.compositeWithOpenUUBadge(rawIcon)
@@ -750,6 +760,7 @@ final class RemotePeerSession: ObservableObject, Identifiable {
         isEphemeral = ephemeral ?? noTrust
         persistPasswordOnConnect = persistPassword ?? (!noTrust && !trimmedPassword.isEmpty)
         lastConnectPassword = trimmedPassword
+        remoteDeviceID = ""
         autoOpenFullDesktopOnConnect = autoOpenDesktop
         lastConnectUsedEmptyPassword = trimmedPassword.isEmpty
         connectingStartedAt = Date()
@@ -767,6 +778,7 @@ final class RemotePeerSession: ObservableObject, Identifiable {
         cleanupSessionWindows()
         connectingStartedAt = nil
         phase = .idle
+        remoteDeviceID = ""
         onStatusLog?(L10n.f("log.session_disconnected", alias))
     }
 

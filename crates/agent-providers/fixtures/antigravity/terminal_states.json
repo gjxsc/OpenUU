@@ -1,0 +1,46 @@
+{
+  "version": "2.38.0",
+  "observedAtMs": 1700000303000,
+  "runtime": "macos",
+  "conversationsResponse": {
+    "conversations": []
+  },
+  "hooks": [
+    {
+      "hook": "Stop",
+      "conversationId": "agy-failed-1",
+      "turnId": "turn-failed-1",
+      "terminationReason": "error",
+      "safeAlias": "failed task",
+      "transcript": "SECRET_AGY_FAILED_TRANSCRIPT",
+      "observedAtMs": 1700000303001
+    },
+    {
+      "hook": "Stop",
+      "conversationId": "agy-cancelled-1",
+      "turnId": "turn-cancelled-1",
+      "terminationReason": "cancelled",
+      "safeAlias": "cancelled task",
+      "prompt": "SECRET_AGY_CANCELLED_PROMPT",
+      "observedAtMs": 1700000303002
+    },
+    {
+      "hook": "Stop",
+      "conversationId": "agy-limited-1",
+      "turnId": "turn-limited-1",
+      "terminationReason": "rate_limit",
+      "safeAlias": "limited task",
+      "rawOutput": "SECRET_AGY_LIMITED_OUTPUT",
+      "observedAtMs": 1700000303003
+    },
+    {
+      "hook": "Stop",
+      "conversationId": "agy-unknown-reason-1",
+      "turnId": "turn-unknown-reason-1",
+      "terminationReason": "mystery_reason",
+      "safeAlias": "unknown task",
+      "command": "echo SECRET_AGY_UNKNOWN_COMMAND",
+      "observedAtMs": 1700000303004
+    }
+  ]
+}

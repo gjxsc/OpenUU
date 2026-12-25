@@ -17,6 +17,7 @@ public sealed class ClientNotificationManager : IDisposable
 {
     public bool IsEnabled { get; set; } = true;
     public Action<string>? OnNotificationClicked { get; set; }
+    public Action<string>? OnAgentMonitorNotificationClicked { get; set; }
     public System.Windows.Forms.NotifyIcon? TrayIcon { get; set; }
 
     private string _lastCompositeKey = "";
@@ -43,7 +44,22 @@ public sealed class ClientNotificationManager : IDisposable
 
         System.Windows.Application.Current?.Dispatcher.Invoke(() =>
         {
-            ShowDesktopToastBanner(compositeKey, finalTitle, finalSub, finalBody, icon);
+            ShowDesktopToastBanner(compositeKey, finalTitle, finalSub, finalBody, icon, isAgentMonitor: false);
+        });
+    }
+
+    public void PresentAgentMonitorNotification(
+        string taskId,
+        string title,
+        string subtitle,
+        string body,
+        ImageSource? icon
+    )
+    {
+        if (!IsEnabled || string.IsNullOrWhiteSpace(taskId)) return;
+        System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
+        {
+            ShowDesktopToastBanner(taskId, title, subtitle, body, icon, isAgentMonitor: true);
         });
     }
 
@@ -58,7 +74,8 @@ public sealed class ClientNotificationManager : IDisposable
         string title,
         string subtitle,
         string body,
-        ImageSource? icon
+        ImageSource? icon,
+        bool isAgentMonitor = false
     )
     {
         CloseBanner();
@@ -149,7 +166,10 @@ public sealed class ClientNotificationManager : IDisposable
         card.MouseLeftButtonUp += (_, _) =>
         {
             CloseBanner();
-            OnNotificationClicked?.Invoke(compositeKey);
+            if (isAgentMonitor)
+                OnAgentMonitorNotificationClicked?.Invoke(compositeKey);
+            else
+                OnNotificationClicked?.Invoke(compositeKey);
         };
 
         win.Content = card;

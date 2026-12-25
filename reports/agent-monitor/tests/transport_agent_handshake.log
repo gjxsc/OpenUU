@@ -1,0 +1,10 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.18s
+     Running unittests src/lib.rs (target/debug/deps/openuu_core-3d8aef5d66d80890)
+
+running 3 tests
+test transport::tests::agent_monitor_outbound_and_receive_gates_require_matching_negotiation ... ok
+test transport::tests::agent_monitor_handshake_is_opt_in_and_gates_agent_frames ... ok
+test transport::tests::agent_monitor_inbound_overflow_is_isolated_from_control_stream ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 200 filtered out; finished in 0.05s
+

@@ -392,6 +392,8 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
     // AppState callbacks
     public Action? OnStateMutated { get; set; }
     public Action<RemotePeerSession, string, string>? OnConnected { get; set; }
+    public Action<RemotePeerSession>? OnDisconnected { get; set; }
+    public Action<RemotePeerSession, IReadOnlyList<RemoteAppSummary>>? OnRemoteAppsUpdated { get; set; }
     public Action<string>? OnStatusLog { get; set; }
     public Action<string, int, string?, string?, string?>? OnRemoteClipboard { get; set; }
     public Action<string>? OnRemoteClipboardFile { get; set; }
@@ -527,6 +529,7 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
                     _lastLinkTier = null;
                     _lastLinkRttMs = 0;
                     Phase = RemoteSessionPhase.Idle;
+                    OnDisconnected?.Invoke(this);
                     OnStateMutated?.Invoke();
                 }
                 else if (IsConnecting)
@@ -631,6 +634,7 @@ public sealed class RemotePeerSession : ObservableBase, IDisposable
                                 app.DisplayIcon = comp;
                                 RemoteApps.Add(app);
                             }
+                            OnRemoteAppsUpdated?.Invoke(this, evt.Apps);
                             OnStateMutated?.Invoke();
                         }
                         break;

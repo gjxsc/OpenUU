@@ -52,6 +52,8 @@ final class AppState: ObservableObject {
     lazy var mobileViewportCoordinator = MobileViewportCoordinator(virtualDisplayManager: virtualDisplayManager)
     let appLibraryCatalog = HostAppLibraryCatalog()
     private var requestedRunningAppsSession: UInt64?
+    private var nextAppListPushToken: UInt64 = 0
+    private var latestAppListPushTokenBySession: [UInt64: UInt64] = [:]
     let clipboardSync = ClipboardSyncManager()
     let notificationMonitor = NotificationBadgeMonitor()
     let clientNotificationManager = ClientNotificationManager.shared
@@ -488,6 +490,7 @@ final class AppState: ObservableObject {
     }
 
     init() {
+        AgentMonitorBundleFreshness.captureProcessLaunchExecutable()
         UserDefaults.standard.set(hostPIN, forKey: PrefKey.hostPIN)
         UserDefaults.standard.removeObject(forKey: PrefKey.clientPIN)
 
@@ -498,7 +501,7 @@ final class AppState: ObservableObject {
                 self.logEntries.removeFirst(self.logEntries.count - 400)
             }
         }
-        OpenUULogger.shared.info("APP", "launched version=\(AppVersion.display) multiHost=true scheme=\(captureScheme.rawValue) fps=\(targetFPS)")
+        OpenUULogger.shared.info("APP", "launched version=\(AppVersion.display) build=\(AppVersion.build) multiHost=true scheme=\(captureScheme.rawValue) fps=\(targetFPS)")
 
         updater.coordURLProvider = { [weak self] in
             self?.wanCoordURL ?? "https://openuu.1kb.ren"
@@ -582,6 +585,28 @@ final class AppState: ObservableObject {
                 self.updateHostPowerAssertions()
                 if self.isHostRunning && self.hasActiveHostClient {
                     await self.captureManager.handleDisplayDidWake()
+                }
+            }
+        }
+
+        for notification in [
+            NSWorkspace.didLaunchApplicationNotification,
+            NSWorkspace.didTerminateApplicationNotification,
+        ] {
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: notification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.isHostRunning,
+                          self.hasActiveHostClient else {
+                        return
+                    }
+                    await self.pushHostAppListToClient(
+                        session: self.hostCaptureGeneration.current
+                    )
                 }
             }
         }
@@ -871,6 +896,19 @@ final class AppState: ObservableObject {
                     self.syncHostAudioPreferences()
                 }
             case "clipboard_sync":
+                let syncHash = evt.content_hash ?? ""
+                if syncHash.hasPrefix(AgentMonitorNoteSyncEnvelope.hashPrefix)
+                    || syncHash.hasPrefix(AgentMonitorNoteSyncEnvelope.ackHashPrefix) {
+                    let payloadText = evt.text
+                    Task { @MainActor in
+                        AgentMonitorEntryController.shared.handleIncomingSyncedNote(
+                            hash: syncHash,
+                            text: payloadText,
+                            fromHost: false
+                        )
+                    }
+                    break
+                }
                 let commitToken = self.inputInjector.beginPendingClipboardCommit()
                 Task { @MainActor in
                     defer { commitToken.complete() }
@@ -1159,6 +1197,180 @@ final class AppState: ObservableObject {
         )
     }
 
+    // MARK: - Agent Monitor Remote Window Actions
+
+    private func remoteSession(
+        hostKey: String,
+        hostDeviceID: String?
+    ) -> RemotePeerSession? {
+        let targetID = hostDeviceID?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !targetID.isEmpty {
+            let exact = sessions.values.filter {
+                $0.remoteDeviceID == targetID
+            }
+            if let connected = exact.first(where: { $0.phase.isConnected }) {
+                return connected
+            }
+            if let any = exact.first {
+                return any
+            }
+            let insensitive = sessions.values.filter {
+                !$0.remoteDeviceID.isEmpty
+                    && $0.remoteDeviceID.caseInsensitiveCompare(targetID) == .orderedSame
+            }
+            if let connected = insensitive.first(where: { $0.phase.isConnected }) {
+                return connected
+            }
+            if let any = insensitive.first {
+                return any
+            }
+        }
+        let candidateDeviceIDs = Set(deviceBook.devices.compactMap { device -> String? in
+            let savedRemoteID = device.remoteDeviceID
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !targetID.isEmpty, !savedRemoteID.isEmpty,
+               savedRemoteID.caseInsensitiveCompare(targetID) == .orderedSame {
+                return device.id
+            }
+            if !savedRemoteID.isEmpty,
+               AgentMonitorRuntimeAlias.host(savedRemoteID) == hostKey {
+                return device.id
+            }
+            return nil
+        })
+        let mappedSessions = sessions.values.filter {
+            candidateDeviceIDs.contains($0.id)
+        }
+        if let connected = mappedSessions.first(where: { $0.phase.isConnected }) {
+            return connected
+        }
+        if let any = mappedSessions.first {
+            return any
+        }
+        let aliased = sessions.values.filter {
+            !$0.remoteDeviceID.isEmpty
+                && AgentMonitorRuntimeAlias.host($0.remoteDeviceID) == hostKey
+        }
+        return aliased.first(where: { $0.phase.isConnected }) ?? aliased.first
+    }
+
+    private func managedDevice(
+        matching hostKey: String,
+        hostDeviceID: String?,
+        session: RemotePeerSession?
+    ) -> ManagedRemoteDevice? {
+        if let session,
+           let saved = deviceBook.devices.first(where: { $0.id == session.id }) {
+            return saved
+        }
+        let targetID = hostDeviceID?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !targetID.isEmpty {
+            if let exact = deviceBook.devices.first(where: {
+                $0.remoteDeviceID == targetID
+            }) {
+                return exact
+            }
+            if let insensitive = deviceBook.devices.first(where: {
+                !$0.remoteDeviceID.isEmpty
+                    && $0.remoteDeviceID.caseInsensitiveCompare(targetID) == .orderedSame
+            }) {
+                return insensitive
+            }
+        }
+        if let aliased = deviceBook.devices.first(where: {
+            !$0.remoteDeviceID.isEmpty
+                && AgentMonitorRuntimeAlias.host($0.remoteDeviceID) == hostKey
+        }) {
+            return aliased
+        }
+        guard let session else {
+            return nil
+        }
+        let sessionPassword = session.lastConnectPassword
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return ManagedRemoteDevice(
+            id: session.id,
+            alias: session.alias,
+            target: session.target,
+            port: session.port,
+            savedPassword: sessionPassword,
+            groupTag: "常用",
+            isFavorite: false,
+            remoteDeviceID: session.remoteDeviceID.isEmpty
+                ? targetID
+                : session.remoteDeviceID,
+            deviceCode: "",
+            notes: "",
+            lastConnectedMs: 0
+        )
+    }
+
+    @discardableResult
+    func openRemoteDesktop(
+        hostKey: String,
+        hostDeviceID: String?
+    ) -> AgentMonitorRuntimeActionResult {
+        let session = remoteSession(hostKey: hostKey, hostDeviceID: hostDeviceID)
+        if let session, session.phase.isConnected {
+            session.openFullDesktop()
+            return .success("已在远端打开整台桌面。")
+        }
+        if let session, session.phase.isConnecting {
+            return .failure("远端连接正在建立，请稍候再点击连接整台桌面。")
+        }
+        guard let device = managedDevice(
+            matching: hostKey,
+            hostDeviceID: hostDeviceID,
+            session: session
+        ) else {
+            return .failure("未找到该被控端的设备记录，无法连接整台桌面。")
+        }
+        connectDevice(device, autoOpenDesktop: true)
+        if let prompt = pendingPasswordPrompt, prompt.device.id == device.id {
+            MainPanelCoordinator.shared.showMainPanel(isAutoTriggered: false)
+            return .success("已打开主窗口，请输入访问密码；连接成功后将自动打开整台桌面。")
+        }
+        let alias = device.alias.trimmingCharacters(in: .whitespacesAndNewlines)
+        return .success("正在连接 \(alias.isEmpty ? "远端" : alias)，连接成功后将自动打开整台桌面。")
+    }
+
+    @discardableResult
+    func openRemoteApp(
+        hostKey: String,
+        hostDeviceID: String?,
+        source: AgentMonitorSource,
+        bundleID: String,
+        appName: String
+    ) -> AgentMonitorRuntimeActionResult {
+        let cleanBundleID = bundleID
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanBundleID.isEmpty else {
+            return .failure("未找到该 Coding Agent 的运行应用标识。")
+        }
+        guard let session = remoteSession(
+            hostKey: hostKey,
+            hostDeviceID: hostDeviceID
+        ) else {
+            return .failure("远端连接尚未建立，请先连接整台电脑后再打开 \(source.displayName)。")
+        }
+        guard session.phase.isConnected else {
+            return .failure("远端连接尚未就绪，暂时无法打开 \(source.displayName)。")
+        }
+        if let existing = session.findRemoteApp(bundleID: cleanBundleID) {
+            if existing.is_installed_only {
+                return .failure("该应用当前未在远端运行，未执行打开。")
+            }
+            session.openApp(existing)
+        } else {
+            session.openAppByBundleID(cleanBundleID, fallbackName: appName)
+        }
+        let cleanName = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = cleanName.isEmpty ? source.displayName : cleanName
+        return .success("已请求在远端打开 \(displayName)。")
+    }
+
     func submitPasswordPrompt(password: String, savePassword: Bool) {
         guard let prompt = pendingPasswordPrompt else { return }
         pendingPasswordPrompt = nil
@@ -1319,6 +1531,7 @@ final class AppState: ObservableObject {
     func disconnectSession(id: String) {
         guard let sess = sessions[id] else { return }
         sess.disconnect()
+        AgentMonitorEntryController.shared.remoteSessionDidDisconnect(deviceID: id)
         if selectedSessionID == id {
             selectedSessionID = connectedSessions.first?.id
         }
@@ -1329,6 +1542,7 @@ final class AppState: ObservableObject {
     func disconnectAllClientSessions() {
         for sess in sessions.values where sess.phase.isConnected || sess.phase.isConnecting {
             sess.disconnect()
+            AgentMonitorEntryController.shared.remoteSessionDidDisconnect(deviceID: sess.id)
         }
         selectedSessionID = nil
         reconcileClipboardSyncState()
@@ -1339,6 +1553,7 @@ final class AppState: ObservableObject {
     func deleteManagedDevice(_ device: ManagedRemoteDevice) {
         if let sess = sessions.removeValue(forKey: device.id) {
             sess.disconnect()
+            AgentMonitorEntryController.shared.remoteSessionDidDisconnect(deviceID: device.id)
         }
         activeSessionOrder.removeAll { $0 == device.id }
         if !device.remoteDeviceID.isEmpty {
@@ -1374,9 +1589,19 @@ final class AppState: ObservableObject {
         sess.lanUnlimitedQualityEnabled = lanUnlimitedQualityEnabled
         sess.qualityMode = defaultQualityMode
         sess.bridge.invertRemoteScroll = invertRemoteScroll
-        sess.onStateMutated = { [weak self] in
+        sess.onAppsUpdated = { remoteDeviceID, apps in
+            AgentMonitorEntryController.shared.remoteSessionDidUpdateApps(
+                sessionID: device.id,
+                remoteDeviceID: remoteDeviceID,
+                apps: apps
+            )
+        }
+        sess.onStateMutated = { [weak self, weak sess] in
             guard let self else { return }
             self.reconcileClipboardSyncState()
+            if let sess, !sess.phase.isConnected {
+                AgentMonitorEntryController.shared.remoteSessionDidDisconnect(deviceID: sess.id)
+            }
             self.objectWillChange.send()
         }
         sess.onStatusLog = { [weak self] msg in
@@ -1410,11 +1635,25 @@ final class AppState: ObservableObject {
             if let ip = connectedSess.connectedTailIP {
                 self.tailscale.remember(ip: ip, device: remoteDevID)
             }
+            AgentMonitorEntryController.shared.remoteSessionDidConnect(
+                sessionID: connectedSess.id,
+                remoteDeviceID: remoteDevID,
+                alias: connectedSess.alias
+            )
             self.selectedSessionID = connectedSess.id
             self.refreshIdentitySnapshot()
             self.objectWillChange.send()
         }
         sess.onRemoteClipboard = { [weak self, weak sess] hash, kind, text, mime, imgB64 in
+            if hash.hasPrefix(AgentMonitorNoteSyncEnvelope.hashPrefix)
+                || hash.hasPrefix(AgentMonitorNoteSyncEnvelope.ackHashPrefix) {
+                AgentMonitorEntryController.shared.handleIncomingSyncedNote(
+                    hash: hash,
+                    text: text,
+                    fromHost: true
+                )
+                return
+            }
             self?.clipboardSync.applyRemoteClipboard(
                 hash: hash,
                 clipKind: kind,
@@ -2556,6 +2795,9 @@ final class AppState: ObservableObject {
         let greeting = compact && unsolicited
         guard hostCaptureGeneration.current == session,
               !greeting || requestedRunningAppsSession != session else { return }
+        nextAppListPushToken &+= 1
+        let pushToken = nextAppListPushToken
+        latestAppListPushTokenBySession[session] = pushToken
         let apps = await appLibraryCatalog.buildAppList(
             includeInstalled: includeInstalled,
             compactIcons: compact,
@@ -2563,6 +2805,7 @@ final class AppState: ObservableObject {
             virtualDisplayID: virtualDisplayManager.displayID
         )
         guard hostCaptureGeneration.current == session,
+              latestAppListPushTokenBySession[session] == pushToken,
               !greeting || requestedRunningAppsSession != session else { return }
         notificationMonitor.updateWatchedApps(
             apps.filter { !$0.is_installed_only && $0.bundle_id != MultiWindowCaptureManager.fullDesktopBundleID }
@@ -2640,6 +2883,7 @@ final class MainPanelCoordinator {
     var onApplicationBecameActiveForPendingTransfer: (() -> Bool)?
     var onExplicitMainPanelRequested: (() -> Void)?
     var onApplicationResignedActive: (() -> Void)?
+    var isAgentMonitorPanelVisible: (() -> Bool)?
 
     private var lastRemoteFocusRequestAt: CFAbsoluteTime = 0
     private var lastBecameActiveAt: CFAbsoluteTime = 0
@@ -2669,6 +2913,11 @@ final class MainPanelCoordinator {
 
     func markRemoteWindowFocusRequested() {
         lastRemoteFocusRequestAt = CFAbsoluteTimeGetCurrent()
+        pendingAutoShowTask?.cancel()
+        pendingAutoShowTask = nil
+    }
+
+    func noteAgentMonitorPanelPresented() {
         pendingAutoShowTask?.cancel()
         pendingAutoShowTask = nil
     }
@@ -2813,6 +3062,9 @@ final class MainPanelCoordinator {
             guard let self, !Task.isCancelled else { return }
             self.pendingAutoShowTask = nil
             guard NSApp.isActive else { return }
+            if self.isAgentMonitorPanelVisible?() == true {
+                return
+            }
             if self.onApplicationBecameActiveForPendingTransfer?() == true {
                 self.cancelPendingAutoShowAndSuppressMainPanel(forNotificationClick: true)
                 return
@@ -2844,6 +3096,9 @@ final class MainPanelCoordinator {
             || isUserClickingRemoteProxyWindow() {
             return
         }
+        if isAgentMonitorPanelVisible?() == true {
+            return
+        }
         // Respect macOS native Cmd+Tab window restoration: if any OpenUU window (remote proxy
         // or main panel) is already visible, let macOS surface the most recently used one.
         // Clicking the OpenUU Dock icon still explicitly opens/surfaces the main panel via
@@ -2851,6 +3106,7 @@ final class MainPanelCoordinator {
         let hasVisibleWindow = NSApp.windows.contains { win in
             win.isVisible && !win.isMiniaturized && (
                 (win is RemoteProxyNSWindow) ||
+                (win is AgentMonitorPanel) ||
                 win.identifier == Self.mainPanelWindowIdentifier
             )
         }
@@ -2877,6 +3133,9 @@ final class MainPanelCoordinator {
             showMainPanel(isAutoTriggered: false)
             return
         }
+        if isAgentMonitorPanelVisible?() == true {
+            return
+        }
         scheduleDeferredAutoShowMainPanel(delayMilliseconds: 180)
     }
 
@@ -2893,6 +3152,11 @@ final class MainPanelCoordinator {
     }
 
     func showMainPanel(isAutoTriggered: Bool = false) {
+        if isAutoTriggered, isAgentMonitorPanelVisible?() == true {
+            pendingAutoShowTask?.cancel()
+            pendingAutoShowTask = nil
+            return
+        }
         pendingAutoShowTask?.cancel()
         pendingAutoShowTask = nil
         showMainPanelGeneration &+= 1
@@ -2987,6 +3251,55 @@ final class OpenUUAppDelegate: NSObject, NSApplicationDelegate {
 
         MainPanelCoordinator.shared.configure(state: state)
         MenuBarAndDockCoordinator.shared.configure(state: state)
+        AgentMonitorEntryController.shared.configure(
+            hostBridge: state.hostBridge,
+            onOpenMainWindow: {
+                MainPanelCoordinator.shared.showMainPanel(isAutoTriggered: false)
+            },
+            openRemoteDesktop: { [weak state] hostKey, hostDeviceID in
+                guard let state else {
+                    return .failure("OpenUU 主状态尚未就绪，无法连接整台桌面。")
+                }
+                return state.openRemoteDesktop(
+                    hostKey: hostKey,
+                    hostDeviceID: hostDeviceID
+                )
+            },
+            openRemoteApp: { [weak state] hostKey, hostDeviceID, source, bundleID, appName in
+                guard let state else {
+                    return .failure("OpenUU 主状态尚未就绪，无法打开远端应用。")
+                }
+                return state.openRemoteApp(
+                    hostKey: hostKey,
+                    hostDeviceID: hostDeviceID,
+                    source: source,
+                    bundleID: bundleID,
+                    appName: appName
+                )
+            },
+            syncAgentNote: { [weak state] hash, payloadJSON, hostKey, hostDeviceID in
+                guard let state else { return false }
+                let connected = state.sessions.values.filter { $0.phase.isConnected }
+                let target: RemotePeerSession?
+                if let hostDeviceID, !hostDeviceID.isEmpty,
+                   let direct = connected.first(where: { $0.remoteDeviceID == hostDeviceID }) {
+                    target = direct
+                } else if !hostKey.isEmpty,
+                          let matched = connected.first(where: {
+                              AgentMonitorRuntimeAlias.host($0.remoteDeviceID) == hostKey
+                          }) {
+                    target = matched
+                } else {
+                    target = nil
+                }
+                guard let target else { return false }
+                target.bridge.sendClipboardText(hash: hash, text: payloadJSON)
+                return true
+            }
+        )
+        MainPanelCoordinator.shared.isAgentMonitorPanelVisible = {
+            AgentMonitorEntryController.shared.isPanelVisible
+        }
         state.startBackgroundServicesIfNeeded()
 
         let startSilently = LaunchOriginDetector.shouldStartSilentlyInBackground(
@@ -2997,6 +3310,15 @@ final class OpenUUAppDelegate: NSObject, NSApplicationDelegate {
             MenuBarAndDockCoordinator.shared.reconcileActivationPolicy()
         } else {
             MainPanelCoordinator.shared.showMainPanel(isAutoTriggered: false)
+        }
+
+        if AgentMonitorEntryController.shared.isMonitoringEnabled,
+           AgentMonitorEntryPreferences.launchRequestsOpenPanel() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(450)) {
+                MainActor.assumeIsolated {
+                    AgentMonitorEntryController.shared.presentPanelForLaunchVerification()
+                }
+            }
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300)) {

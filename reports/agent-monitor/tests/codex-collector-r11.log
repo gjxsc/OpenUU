@@ -1,0 +1,11 @@
+PASS: initial snapshot shape, privacy, and idempotence
+PASS: completion, abort, and multi-turn isolation
+PASS: partial, oversized, and truncated lines
+PASS: oversized lifecycle line degrades source
+PASS: oversized non-lifecycle event_msg stays healthy
+PASS: stale transition, forced snapshot, and late completion
+PASS: degraded directory and recovery
+PASS: terminal retention and 64-record cap
+PASS: recent-file selection and path shape
+PASS: safe metadata enrichment gating and refresh
+SUMMARY: 10 passed, 0 failed

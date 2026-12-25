@@ -1,3 +1,6 @@
+pub mod agent_auth;
+pub mod agent_wire;
+pub mod agent_transport;
 pub mod discovery;
 pub mod error;
 pub mod ffi;

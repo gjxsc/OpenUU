@@ -1,0 +1,6 @@
+owner=OpenUU number=6429 layer=0 name=OpenUU bounds={
+    Height = 660;
+    Width = 980;
+    X = 470;
+    Y = 96;
+}

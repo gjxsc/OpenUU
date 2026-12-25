@@ -1,0 +1,40 @@
+=== build binary ===
+build/OpenUU.app/Contents/MacOS/OpenUU: Mach-O 64-bit executable arm64
+72e7eaaa431dcc35547ab49fbcdbd52a43104a0c3fc4620ea94db8751b599525  build/OpenUU.app/Contents/MacOS/OpenUU
+build/OpenUU.app: valid on disk
+build/OpenUU.app: satisfies its Designated Requirement
+=== staticlib agent symbols ===
+_openuu_agent_accept_hello
+_openuu_agent_approve_grant
+_openuu_agent_configure_host
+_openuu_agent_connect_client
+_openuu_agent_disconnect
+_openuu_agent_grants_json
+_openuu_agent_pending_subscription_json
+_openuu_agent_reject_grant
+_openuu_agent_request_subscription
+_openuu_agent_revoke_grant
+_openuu_agent_send_frame
+_openuu_agent_status_json
+staticlib count:       12
+=== executable defined agent symbols ===
+_openuu_agent_accept_hello
+_openuu_agent_approve_grant
+_openuu_agent_configure_host
+_openuu_agent_connect_client
+_openuu_agent_disconnect
+_openuu_agent_grants_json
+_openuu_agent_pending_subscription_json
+_openuu_agent_reject_grant
+_openuu_agent_request_subscription
+_openuu_agent_revoke_grant
+_openuu_agent_status_json
+executable count:       11
+ (openuu_agent_send_frame remains in staticlib only, unreferenced by Swift)
+=== glass symbols ===
+_$s7SwiftUI4ViewPAAE11glassEffect_2inQrAA5GlassV_qd__tAA5ShapeRd__lF
+_$s7SwiftUI4ViewPAAE11glassEffect_2inQrAA5GlassV_qd__tAA5ShapeRd__lFQOMQ
+_$s7SwiftUI5GlassV11interactiveyACSbF
+_$s7SwiftUI5GlassV4tintyAcA5ColorVSgF
+_$s7SwiftUI5GlassV7regularACvgZ
+_$s7SwiftUI5GlassVMa

@@ -1,0 +1,16 @@
+=== r8 final build install verification 2026-12-24T08:36:02Z ===
+build binary:
+74ecbfd50f199b9b0ba9b72adc06d54ba1e9f8fcd986cbdf884b7ee1de0fc1e0  build/OpenUU.app/Contents/MacOS/OpenUU
+installed binary:
+74ecbfd50f199b9b0ba9b72adc06d54ba1e9f8fcd986cbdf884b7ee1de0fc1e0  /Applications/OpenUU.app/Contents/MacOS/OpenUU
+0.12.5
+1208
+/Applications/OpenUU.app: valid on disk
+/Applications/OpenUU.app: satisfies its Designated Requirement
+0000000100517460 T _openuu_agent_approve_approval_grant
+0000000100517fe4 T _openuu_agent_approve_coding_grant
+00000001005185fc T _openuu_agent_decode_approval_frame_json
+0000000100519978 T _openuu_agent_pending_approval_grant_json
+000000010051b6f0 T _openuu_agent_reject_approval_grant
+000000010051d500 T _openuu_agent_resolve_approval_decision_json
+000000010051f208 T _openuu_agent_send_approval_decision_json

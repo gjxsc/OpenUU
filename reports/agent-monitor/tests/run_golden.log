@@ -1,0 +1,56 @@
+==> Protocol golden vectors and legacy parser compatibility
+   Compiling openuu-core v0.12.5 (/Volumes/wjyp/yc/OpenUU/crates/openuu-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.13s
+     Running tests/compat_golden.rs (target/debug/deps/compat_golden-4851dd3a5aaa4427)
+
+running 7 tests
+test golden_connection_identity_and_update_contract_remains_fixed ... ok
+test golden_video_and_audio_headers_keep_big_endian_layout ... ok
+test legacy_parser_ignores_future_optional_handshake_fields ... ok
+test golden_text_clipboard_and_ping_frames_are_stable ... ok
+test legacy_parser_ignores_new_top_level_agent_namespace_field ... ok
+test golden_handshake_frames_and_old_parser_are_stable ... ok
+test golden_agent_handshake_and_namespace_bytes_stay_fixed ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+==> Existing protocol unit tests
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.18s
+     Running unittests src/lib.rs (target/debug/deps/openuu_core-3d8aef5d66d80890)
+
+running 5 tests
+test protocol::tests::legacy_relay_feedback_and_new_echoes_are_wire_compatible ... ok
+test protocol::tests::roundtrip_video_frame ... ok
+test protocol::tests::roundtrip_audio_frame ... ok
+test protocol::tests::roundtrip_control_envelope ... ok
+test protocol::tests::agent_control_field_raw_size_and_duplicates_are_rejected_before_decode ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 198 filtered out; finished in 0.03s
+
+==> Menu bar, Dock and background presence characterization
+MenuBarAndDockTests: all assertions passed!
+==> Existing pure Swift baseline checks
+Session link labels, colors, RTT and language changes passed
+2026-12-24 02:16:30.039 test-injected-key-flags[40039:15689897] TISFileInterrogator updateSystemInputSources false but old data invalid: currentCacheHeaderPtr nonNULL? 0, ->cacheFormatVersion 0, ->magicCookie 00000000, inputSourceTableCountSys 0
+2026-12-24 02:16:30.042 test-injected-key-flags[40039:15689906] Connection Invalid error for service com.apple.hiservices-xpcservice.
+2026-12-24 02:16:30.042 test-injected-key-flags[40039:15689897] Error received in message reply handler: Connection invalid
+2026-12-24 02:16:30.043 test-injected-key-flags[40039:15689897] Error received in message reply handler: Connection invalid
+Keyboard Layouts: duplicate keyboard layout identifier -17410.
+Keyboard Layouts: keyboard layout identifier -17410 has been replaced with -28673.
+2026-12-24 02:16:30.054 test-injected-key-flags[40039:15689897] Error received in message reply handler: Connection invalid
+2026-12-24 02:16:30.055 test-injected-key-flags[40039:15689897] Error received in message reply handler: Connection invalid
+2026-12-24 02:16:30.063 test-injected-key-flags[40039:15689897] Error received in message reply handler: Connection invalid
+2026-12-24 02:16:30.068 test-injected-key-flags[40039:15689897] Error received in message reply handler: Connection invalid
+2026-12-24 02:16:30.069 test-injected-key-flags[40039:15689897] Error received in message reply handler: Connection invalid
+2026-12-24 02:16:30.073 test-injected-key-flags[40039:15689897] Error received in message reply handler: Connection invalid
+2026-12-24 02:16:30.075 test-injected-key-flags[40039:15689897] Error received in message reply handler: Connection invalid
+2026-12-24 02:16:30.081 test-injected-key-flags[40039:15689897] Error received in message reply handler: Connection invalid
+Keyboard Layouts: duplicate keyboard layout identifier -30769.
+Keyboard Layouts: keyboard layout identifier -30769 has been replaced with -28674.
+Keyboard Layouts: duplicate keyboard layout identifier -14934.
+Keyboard Layouts: keyboard layout identifier -14934 has been replaced with -28675.
+2026-12-24 02:16:30.094 test-injected-key-flags[40039:15689897] Error received in message reply handler: Connection invalid
+2026-12-24 02:16:30.094 test-injected-key-flags[40039:15689897] Error received in message reply handler: Connection invalid
+2026-12-24 02:16:30.095 test-injected-key-flags[40039:15689897] Error received in message reply handler: Connection invalid
+2026-12-24 02:16:30.096 test-injected-key-flags[40039:15689897] Error received in message reply handler: Connection invalid
+PASS InjectedKeyFlagsTests

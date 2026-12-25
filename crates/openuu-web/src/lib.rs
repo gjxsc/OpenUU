@@ -1367,6 +1367,7 @@ impl OpenUUIrohSession {
                 public_key: public_key_proof,
                 diagnostic_only: false,
                 no_trust: false,
+                agent_monitor_capabilities: None,
             })),
         };
         let hello_bytes = encode_framed_control(&hello).map_err(js_err)?;
@@ -1846,6 +1847,7 @@ mod interop_tests {
                     supports_terminal: true,
                     files_enabled: true,
                     terminal_enabled: true,
+                    agent_monitor_capabilities: None,
                 })),
             };
             let ack_bytes = encode_framed_control(&ack).unwrap();
@@ -1887,6 +1889,7 @@ mod interop_tests {
                 public_key: String::new(),
                 diagnostic_only: false,
                 no_trust: false,
+                agent_monitor_capabilities: None,
             })),
         };
         ctrl_send

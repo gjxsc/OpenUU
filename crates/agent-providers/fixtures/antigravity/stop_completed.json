@@ -1,0 +1,22 @@
+{
+  "version": "2.38.0",
+  "observedAtMs": 1700000302000,
+  "runtime": "macos",
+  "conversationsResponse": {
+    "conversations": []
+  },
+  "hooks": [
+    {
+      "hook": "Stop",
+      "conversationId": "agy-stop-1",
+      "rootConversationId": "agy-stop-root-1",
+      "turnId": "turn-stop-1",
+      "terminationReason": "completed",
+      "fullyIdle": true,
+      "safeAlias": "completed task",
+      "transcript": "SECRET_AGY_STOP_TRANSCRIPT",
+      "output": "SECRET_AGY_STOP_OUTPUT",
+      "observedAtMs": 1700000302001
+    }
+  ]
+}

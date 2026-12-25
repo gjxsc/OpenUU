@@ -1,0 +1,12 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.18s
+     Running unittests src/lib.rs (target/debug/deps/openuu_core-3d8aef5d66d80890)
+
+running 5 tests
+test agent_transport::tests::hello_ack_state_commits_only_after_outbound_send_succeeds ... ok
+test agent_transport::tests::failed_envelope_validation_does_not_consume_sequence ... ok
+test agent_transport::tests::subscription_grant_requires_pending_request_and_bound_identities ... ok
+test agent_transport::tests::hello_ack_and_subscribe_request_enforce_order_and_identity ... ok
+test agent_transport::tests::grant_authorization_enforces_scope_expiry_and_revocation ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 198 filtered out; finished in 0.00s
+

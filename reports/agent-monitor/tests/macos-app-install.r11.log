@@ -1,0 +1,13 @@
+== installed app ==
+built_binary_sha256=04f2df172ca7f9086296db466b07d2bea064f6f31ae33ec9bcdbbea8ce7a1c92
+installed_binary_sha256=04f2df172ca7f9086296db466b07d2bea064f6f31ae33ec9bcdbbea8ce7a1c92
+ren.onekb.openuu
+0.12.5
+1211
+14.0
+archs=arm64
+== symbols ==
+24
+00000001005a5468 T _openuu_agent_accept_hello
+00000001005a5bd0 T _openuu_agent_approve_approval_grant
+00000001005a6754 T _openuu_agent_approve_coding_grant

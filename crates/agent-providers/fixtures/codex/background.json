@@ -1,0 +1,44 @@
+{
+  "version": "0.172.0",
+  "observedAtMs": 1700000002000,
+  "runtime": "macos",
+  "loadedListResponse": {
+    "data": [
+      {
+        "threadId": "codex-background-1",
+        "safeAlias": "background task"
+      }
+    ]
+  },
+  "threadReadResponses": [
+    {
+      "thread": {
+        "id": "codex-background-1",
+        "status": "running",
+        "activeTurnId": "turn-background-1",
+        "safeAlias": "background task",
+        "runtime": "macos",
+        "updatedAtMs": 1700000002001,
+        "reply": "SECRET_CODEX_REPLY"
+      }
+    }
+  ],
+  "turnsListResponses": [
+    {
+      "threadId": "codex-background-1",
+      "response": {
+        "data": [
+          {
+            "id": "turn-background-1",
+            "status": "completed",
+            "isActive": true,
+            "backgroundPending": true,
+            "backgroundCount": 1,
+            "fullyIdle": false,
+            "rawOutput": "SECRET_CODEX_RAW_OUTPUT"
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -9,6 +9,7 @@ name = "openuu_core"
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
+agent-monitor = { path = "../agent-monitor" }
 base64 = "0.22"
 bytes = "1"
 dirs = "5"

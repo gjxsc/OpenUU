@@ -1,0 +1,15 @@
+{
+  "version": "0.172.0",
+  "appServerVisible": false,
+  "observedAtMs": 1700000005000,
+  "runtime": "macos",
+  "loadedListResponse": {
+    "data": [
+      {
+        "threadId": "codex-hidden-1",
+        "safeAlias": "hidden task",
+        "prompt": "SECRET_CODEX_HIDDEN_PROMPT"
+      }
+    ]
+  }
+}

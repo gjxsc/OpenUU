@@ -1,0 +1,27 @@
+=== DMG 2026-12-24T02:31:26Z ===
+sha256: cc8a576e4c1a7e01817eaa6ae28a6514b6017544a22759764e3acafc0e019119
+hdiutil: WARNING: 'hdiutil attach -readonly -nobrowse -mountpoint ...' is deprecated. Please use 'diskutil image attach --readOnly --mountOptions nobrowse --mountPoint ...' instead.
+=== DMG contents ===
+total 0
+drwxr-xr-x    4 gjxsc  staff   128 Dec 24 02:30 .
+drwxrwxrwt  305 root   wheel  9760 Dec 24 02:31 ..
+lrwxr-xr-x    1 gjxsc  staff    13 Dec 24 02:30 Applications -> /Applications
+drwxr-xr-x    3 gjxsc  staff    96 Dec 24 02:16 OpenUU.app
+=== DMG app binary ===
+337de6f0f111d7ecbbd8e3be30f4d8e0646f9fee9827b6aa80222246fb5f195c  /private/tmp/openuu-r5-dmg-mount/OpenUU.app/Contents/MacOS/OpenUU
+/private/tmp/openuu-r5-dmg-mount/OpenUU.app: valid on disk
+/private/tmp/openuu-r5-dmg-mount/OpenUU.app: satisfies its Designated Requirement
+=== arch ===
+arm64
+=== symbol ===
+0000000100521600 T _openuu_agent_approve_coding_grant
+hdiutil: WARNING: 'hdiutil detach ...' is deprecated. Please use 'diskutil eject ...' instead.
+=== DMG image verify ===
+GPT Partition Data（Backup GPT Table：：已验证CRC32 $494971DA
+正在检查“GPT Header（Backup GPT Header：7）”的校验和…
+     GPT Header（Backup GPT Header：7）：已验证CRC32 $9041F2D8
+已验证CRC32 $07DDC0DB
+hdiutil: verify: checksum of "build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r5.dmg" is VALID
+=== checksum file ===
+OpenUU-AgentMonitor-LiquidGlass-arm64-r5.dmg: OK
+OpenUU-AgentMonitor-LiquidGlass-arm64-r5.zip: OK

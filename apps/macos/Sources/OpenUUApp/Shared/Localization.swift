@@ -905,6 +905,22 @@ enum L10n {
         "devices.pick_apps_count": Entry(zhHans: "挑应用 (%d)", zhHant: "選應用程式 (%d)", en: "Apps (%d)"),
         "devices.remote_desktop": Entry(zhHans: "远程桌面", zhHant: "遠端桌面", en: "Desktop"),
         "devices.one_click_connect": Entry(zhHans: "一键连接", zhHant: "一鍵連線", en: "Connect"),
+        "devices.coding_mode": Entry(zhHans: "Coding 模式", zhHant: "Coding 模式", en: "Coding Mode"),
+        "devices.coding_connecting": Entry(zhHans: "Coding 连接中…", zhHant: "Coding 連線中…", en: "Connecting Coding…"),
+        "devices.coding_awaiting_approval": Entry(zhHans: "正在自动启用 Coding…", zhHant: "正在自動啟用 Coding…", en: "Activating Coding…"),
+        "devices.coding_active": Entry(zhHans: "Coding 监控中", zhHant: "Coding 監控中", en: "Coding Monitoring"),
+        "devices.coding_retry": Entry(zhHans: "重试 Coding 模式", zhHant: "重試 Coding 模式", en: "Retry Coding Mode"),
+        "devices.coding_revoked": Entry(zhHans: "Coding 授权已撤销", zhHant: "Coding 授權已撤銷", en: "Coding Authorization Revoked"),
+        "devices.coding_help": Entry(
+            zhHans: "自动完成 Agent 监控授权并启动监控（使用已连接设备的访问密码）",
+            zhHant: "自動完成 Agent 監控授權並啟動監控（使用已連線裝置的存取密碼）",
+            en: "Authorize and start Agent monitoring for the connected device"
+        ),
+        "devices.coding_active_help": Entry(
+            zhHans: "Agent 监控授权已生效；点击打开监控面板",
+            zhHant: "Agent 監控授權已生效；點擊開啟監控面板",
+            en: "Agent monitoring is authorized; click to open the monitor panel"
+        ),
         "drawer.resize_help": Entry(
             zhHans: "上下拖拽自由调节并行操控工作台高度（双击恢复默认高度）",
             zhHant: "上下拖曳自由調整並行操控工作台高度（雙擊恢復預設高度）",

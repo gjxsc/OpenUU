@@ -1,0 +1,15 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.17s
+     Running unittests src/lib.rs (target/debug/deps/openuu_core-7ac24633c8d37935)
+
+running 8 tests
+test agent_wire::tests::capability_negotiation_requires_both_sides_and_common_version ... ok
+test agent_wire::tests::host_ack_only_advertises_agreed_read_only_capabilities ... ok
+test agent_wire::tests::rejects_unsafe_projection_labels_and_bad_wait_semantics ... ok
+test agent_wire::tests::subscription_charset_and_feature_gates_are_shared ... ok
+test agent_wire::tests::rejects_invalid_versions_frames_and_sequences ... ok
+test agent_wire::tests::subscription_grant_revoke_ack_and_control_validate ... ok
+test agent_wire::tests::envelope_roundtrip_and_outer_wrapper_are_stable ... ok
+test agent_wire::tests::rejects_truncated_invalid_and_oversize_frames ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 188 filtered out; finished in 0.01s
+

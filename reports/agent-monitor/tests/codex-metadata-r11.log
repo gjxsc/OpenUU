@@ -1,0 +1,7 @@
+PASS: explicit name only, lookup keys, and no prompt/title fallback
+PASS: path rejection, sanitization, and UTF-8 byte truncation
+PASS: project longest-prefix matching and basename fallback
+PASS: explicit project association and subagent label fallbacks
+PASS: missing, corrupt, legacy schema, and read-only behavior
+PASS: projection label validation rejects unsafe values
+SUMMARY: 6 passed, 0 failed

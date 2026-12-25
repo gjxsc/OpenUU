@@ -1,0 +1,8 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.63s
+     Running unittests src/lib.rs (target/debug/deps/openuu_core-3d8aef5d66d80890)
+
+running 1 test
+test ffi::tests::ffi_background_idle_suspends_unused_discovery_and_prewarm_while_preserving_active_host ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 200 filtered out; finished in 0.32s
+

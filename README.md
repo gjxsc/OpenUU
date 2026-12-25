@@ -22,6 +22,7 @@
   <b><a href="https://github.com/onekb/OpenUU/releases/latest">Download</a></b> ·
   <b><a href="https://openuu.1kb.ren/web/">Open in Browser →</a></b> ·
   <a href="#single-app-window-mode">Single-App Windows</a> ·
+  <a href="#agent-monitor-coding-mode">Agent Monitor</a> ·
   <a href="#mobile-snug-style-touch-workspace">Mobile</a> ·
   <a href="#desktop-app">Desktop App</a> ·
   <a href="#quick-start">Quick Start</a> ·
@@ -70,6 +71,43 @@ What that looks like day to day:
 - **Clipboard and files cross machines.** Text and images sync both ways, and you can drag a file from Finder on your office Mac straight into a chat app on your home Mac.
 - **Per-app audio.** 48 kHz stereo from just that app, with optional automatic host mute.
 - **Several hosts side by side.** Connect to multiple Macs, Windows PCs, Linux PCs and Android devices at once, including multi-window Android apps, and arrange all of their windows on one display.
+
+---
+
+## Agent Monitor & Coding Mode
+
+When you run AI coding agents across another Mac or Windows PC, keeping a full remote desktop window open just to watch whether a task finished or paused for approval wastes screen space and attention.
+
+OpenUU includes a built-in **Agent Monitor** (macOS & Windows, both controller and host) that projects live coding-agent status into a compact floating panel over your existing trusted connection. Click **Coding Mode** on any connected device to start monitoring immediately.
+
+- **Native desktop entry on macOS and Windows.** Open from the macOS menu bar or from the Windows system tray (left-click to toggle, right-click keeps the original tray menu, plus a dynamic red badge count and `Ctrl+Shift+A` global hotkey). Both platforms use a clean, fixed-size native panel with automatic Light/Dark theme tracking, Chinese IME composition protection, and an opaque lock-screen privacy shield.
+- **13 supported Coding Agents (read-only).** Collects local session lifecycle metadata across **Codex**, **Orca**, **Claude Code**, **Antigravity**, **ZCode**, **MiniMax Code**, **Kimi Code**, **Cursor**, **DeepSeek Harness**, **WorkBuddy**, **CodeBuddy**, **TRAE**, and **T3 Code** on both macOS and Windows hosts. Seven Hook-capable tools also support one-click read-only Hook install/uninstall with automatic config backup.
+- **Remote approval & native notifications.** Waiting-for-approval and task-completion transitions push native OS notifications with the remote app's real icon; clicking a notification jumps straight to the task. After opting in per device under **Authorizations**, you can submit single-use approve/deny decisions (including tool-declared option buttons) directly from the panel, or click **Open This App** to pull the remote tool into a Single-App Window.
+- **Bidirectional synced notepad.** Capture quick notes or follow-up prompts inside the panel and sync them both ways between macOS and Windows (writing Markdown mirrors on the host). Choose which controlled host to sync to when creating a note (auto-selected when one host is connected), optionally link `Coding Agent → Project → Session`, and copy note body text in one click without the title.
+- **Privacy-first, read-only by default.** Adapters open local files and SQLite databases strictly read-only (`SQLITE_OPEN_READONLY` / `PRAGMA query_only = ON`) and never read prompts, assistant replies, source code, or credentials. Remote approval is off by default, scoped per trusted device with guarded confirmations and one-click revocation, and turning off Agent Monitor completely restores the original tray/menu behavior.
+
+<details>
+<summary><b>Supported Coding Agents (macOS &amp; Windows Host)</b></summary>
+
+<br />
+
+| Coding Agent | Collection Method (Read-Only) | Read-Only Hook Installer | macOS / Windows |
+| :--- | :--- | :---: | :---: |
+| **Codex** | Local JSONL lifecycle + session index | — | macOS & Windows |
+| **Orca** | `orca list --json` read-only CLI | — | macOS & Windows |
+| **Claude Code** | Local JSONL session metadata | — | macOS & Windows |
+| **Antigravity** | Local SQLite metadata + steps inspection | Yes | macOS & Windows |
+| **Cursor** | Local SQLite metadata (`state.vscdb`) | Yes | macOS & Windows |
+| **ZCode** | Local SQLite session metadata | Yes | macOS & Windows |
+| **MiniMax Code** | Local SQLite runtime state | Yes | macOS & Windows |
+| **Kimi Code** | Local JSON session state | Yes | macOS & Windows |
+| **CodeBuddy** | Local JSONL header metadata | Yes | macOS & Windows |
+| **TRAE** | App/config probe + Hook events | Yes | macOS & Windows |
+| **DeepSeek Harness** | Local v2 projection cache JSON | — | macOS & Windows |
+| **WorkBuddy** | Local SQLite session metadata | — | macOS & Windows |
+| **T3 Code** | Local SQLite projection state | — | macOS & Windows |
+
+</details>
 
 ---
 
@@ -242,6 +280,7 @@ Install `OpenUU-*-iOS-unsigned.ipa` with **AltStore**, **SideStore**, **Sideload
 - **Direct connections and relay fallback.** Native clients race LAN QUIC, public IPv6 and IPv4, and UDP hole punching. They use the configured relay when needed and can switch to a direct path during the session. Public relay fallback depends on your settings. If the browser is still gathering WebRTC candidates, video can start over the existing connection while negotiation continues.
 - **No server of your own required.** There is no account to create, and connections work out of the box through the default public coordination and relay nodes. The Web Client reuses those nodes and needs no extra TURN or signaling server. If you'd rather keep everything on your own infrastructure, both services are [self-hostable](#self-hosting).
 - **Mobile workspace.** Snug-style touch workspace on iOS, Android and mobile browsers, with in-place window fitting on the host. See [Mobile](#mobile-snug-style-touch-workspace).
+- **Agent Monitor & Coding Mode.** Monitor 13 AI coding agents across macOS and Windows hosts with read-only status projection, opt-in per-device remote approvals, native notifications, and bidirectional synced notes. See [Agent Monitor](#agent-monitor-coding-mode).
 - **Cross-OS shortcuts.** `Ctrl` and `⌘ Command` map automatically between macOS, Windows and Linux.
 - **10 languages, Stable and Beta channels.** All five native clients (macOS, Windows, Linux, Android and iOS) and the website speak Simplified Chinese, Traditional Chinese, English, Japanese, Korean, German, Spanish, French, Portuguese (Brazil) and Russian, switchable without a restart. The Web Client is in Simplified Chinese and English. Pick the **Stable** or **Beta** update channel in Settings.
 - **End-to-end security.** TLS 1.3 with Ed25519 channel-bound authentication, a zero-knowledge PIN proof (WebRTC DTLS in the browser), lockout after repeated wrong passwords, trusted-device lists, and optional virtual display isolation.

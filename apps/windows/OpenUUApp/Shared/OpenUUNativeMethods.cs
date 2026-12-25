@@ -14,6 +14,9 @@ internal static unsafe class OpenUUNativeMethods
     internal delegate void ControlCallback(IntPtr userCtx, IntPtr eventJsonUtf8);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate void AgentFrameCallback(IntPtr userCtx, IntPtr frameJsonUtf8);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     internal delegate void VideoCallback(
         IntPtr userCtx,
         byte codec,
@@ -130,6 +133,135 @@ internal static unsafe class OpenUUNativeMethods
 
     [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
     internal static extern void openuu_disconnect(IntPtr rt);
+
+    // ========================================================================
+    // 1b. openuu_core.dll (Agent Monitor FFI)
+    // ========================================================================
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_agent_configure_host(
+        IntPtr rt,
+        [MarshalAs(UnmanagedType.I1)] bool enabled,
+        AgentFrameCallback? onFrame,
+        IntPtr userCtx
+    );
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_agent_connect_client(
+        IntPtr rt,
+        byte* targetUtf8,
+        ushort defaultPort,
+        byte* pinUtf8,
+        byte* subscriptionIdUtf8,
+        uint hostGeneration,
+        uint supportedSourcesMask,
+        AgentFrameCallback? onFrame,
+        StatusCallback? onStatus,
+        IntPtr userCtx
+    );
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_agent_accept_hello(
+        IntPtr rt,
+        [MarshalAs(UnmanagedType.I1)] bool accepted,
+        uint supportedSourcesMask,
+        byte* reasonCodeUtf8
+    );
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_agent_request_subscription(
+        IntPtr rt,
+        uint supportedSourcesMask,
+        ulong ttlMs
+    );
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr openuu_agent_pending_subscription_json(IntPtr rt);
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_agent_approve_grant(IntPtr rt);
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_agent_approve_coding_grant(IntPtr rt);
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_agent_reject_grant(IntPtr rt, byte* reasonCodeUtf8);
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr openuu_agent_pending_approval_grant_json(IntPtr rt);
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_agent_request_approval_grant(IntPtr rt, ulong ttlMs);
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_agent_approve_approval_grant(IntPtr rt);
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_agent_approve_coding_approval_grant(IntPtr rt);
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_agent_reject_approval_grant(IntPtr rt, byte* reasonCodeUtf8);
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_agent_revoke_grant(
+        IntPtr rt,
+        byte* grantIdUtf8,
+        uint expectedRevision,
+        byte* reasonCodeUtf8
+    );
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr openuu_agent_grants_json(IntPtr rt);
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_agent_send_approval_request_json(IntPtr rt, byte* requestJsonUtf8);
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_agent_withdraw_approval_json(
+        IntPtr rt,
+        byte* approvalIdUtf8,
+        byte* reasonCodeUtf8
+    );
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_agent_send_approval_decision_json(IntPtr rt, byte* decisionJsonUtf8);
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr openuu_agent_decode_approval_frame_json(
+        uint frameTag,
+        byte* frameBytes,
+        nuint frameBytesLen
+    );
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr openuu_agent_resolve_approval_decision_json(
+        IntPtr rt,
+        byte* decodedDecisionJsonUtf8
+    );
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_agent_send_frame(
+        IntPtr rt,
+        uint frameTag,
+        byte* frameBytes,
+        nuint frameBytesLen
+    );
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int openuu_agent_send_projection_snapshot_json(IntPtr rt, byte* snapshotJsonUtf8);
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr openuu_agent_decode_projection_frame_json(
+        uint frameTag,
+        byte* frameBytes,
+        nuint frameBytesLen
+    );
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void openuu_agent_disconnect(IntPtr rt);
+
+    [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr openuu_agent_status_json(IntPtr rt);
 
     [DllImport(CoreDll, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int openuu_update_host_diag_state(

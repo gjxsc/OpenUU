@@ -1,0 +1,18 @@
+{
+  "version": "1.4.0",
+  "observedAtMs": 1700000102000,
+  "runtime": "macos",
+  "listResponse": {
+    "agents": [
+      {
+        "orcaSessionId": "orca-done-unconfirmed-1",
+        "kind": "chat",
+        "state": "done",
+        "activeTurnId": "turn-done-unconfirmed-1",
+        "safeAlias": "done task",
+        "reply": "SECRET_ORCA_REPLY",
+        "transcript": "SECRET_ORCA_TRANSCRIPT"
+      }
+    ]
+  }
+}

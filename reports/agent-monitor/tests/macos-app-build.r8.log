@@ -1,0 +1,16 @@
+==> 1/3 Building openuu-core (Rust release staticlib)...
+    Finished `release` profile [optimized] target(s) in 0.63s
+==> 2/3 Building OpenUUApp (macOS Swift release, arch=arm64)...
+Building for production...
+[1 / 1]
+/Volumes/wjyp/yc/OpenUU/apps/macos/Package.swift: OpenUUApp-product: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/usr/lib' not found
+/Volumes/wjyp/yc/OpenUU/apps/macos/Package.swift: OpenUUApp-product: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/Library/Frameworks' not found
+[2 / 3] OpenUUApp-product
+[3 / 3] OpenUUApp-product
+[4 / 6] OpenUUApp-product
+Build complete! (50.17秒)
+==> 3/3 Packaging standalone /Volumes/wjyp/yc/OpenUU/build/OpenUU.app (arch=arm64)...
+==> WARNING: No persistent code-signing certificate found; falling back to ad-hoc signing (TCC permissions will reset on rebuild).
+/Volumes/wjyp/yc/OpenUU/build/OpenUU.app: replacing existing signature
+==> Done! Standalone app created at:
+    /Volumes/wjyp/yc/OpenUU/build/OpenUU.app (arm64)

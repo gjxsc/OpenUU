@@ -11,6 +11,17 @@ public static class Win32Interop
     internal const int DWMWA_CLOAKED = 14;
     internal const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
     internal const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+    internal const int DWMWA_SYSTEMBACKDROP_TYPE = 38;
+    internal const int DWMWCP_ROUND = 2;
+    internal const int DWMSBT_NONE = 1;
+    internal const int DWMSBT_MAINWINDOW = 2;
+    internal const int DWMSBT_TRANSIENTWINDOW = 3; // Acrylic glass flyout backdrop (Win11 22H2+)
+    internal const int WM_HOTKEY = 0x0312;
+    internal const uint MOD_ALT = 0x0001;
+    internal const uint MOD_CONTROL = 0x0002;
+    internal const uint MOD_SHIFT = 0x0004;
+    internal const uint MOD_WIN = 0x0008;
+    internal const uint MOD_NOREPEAT = 0x4000;
     internal const int DWMWCP_ROUND = 2;
 
     internal const int GWL_STYLE = -16;
@@ -994,6 +1005,147 @@ public static class Win32Interop
 
     internal static bool IsProcessOwnedBySystem(uint pid)
         => TryIsProcessOwnedBySystem(pid) == true;
+
+    // ========================================================================
+    // Agent Monitor Flyout: Global Hotkey, Win11 Acrylic Backdrop & Theme
+    // ========================================================================
+
+    [DllImport("user32.dll", SetLastError = true)]
+    internal static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    internal static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ACCENT_POLICY
+    {
+        public int AccentState;
+        public int AccentFlags;
+        public uint GradientColor;
+        public int AnimationId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WINDOWCOMPOSITIONATTRIBDATA
+    {
+        public int Attribute;
+        public IntPtr Data;
+        public int SizeOfData;
+    }
+
+    private const int WCA_ACCENT_POLICY = 19;
+    private const int ACCENT_DISABLED = 0;
+    private const int ACCENT_ENABLE_ACRYLICBLURBEHIND = 4;
+
+    [DllImport("user32.dll")]
+    private static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WINDOWCOMPOSITIONATTRIBDATA data);
+
+    internal static bool IsSystemAppsDarkTheme()
+    {
+        try
+        {
+            using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+            );
+            object? val = key?.GetValue("AppsUseLightTheme");
+            if (val is int i) return i == 0;
+        }
+        catch
+        {
+        }
+        return false;
+    }
+
+    internal static bool IsSystemTransparencyEnabled()
+    {
+        if (System.Windows.SystemParameters.HighContrast) return false;
+        try
+        {
+            using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+            );
+            object? val = key?.GetValue("EnableTransparency");
+            if (val is int i) return i != 0;
+        }
+        catch
+        {
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Applies Windows 11 native Acrylic transient-window glass backdrop (<c>DWMSBT_TRANSIENTWINDOW</c>)
+    /// and rounded corners, with a Windows 10 <c>SetWindowCompositionAttribute</c> fallback and clean
+    /// disable path when transparency is turned off or the screen is locked.
+    /// </summary>
+    internal static bool ApplyFlyoutGlassBackdrop(IntPtr hwnd, bool darkMode, bool reduceTransparency)
+    {
+        if (hwnd == IntPtr.Zero) return false;
+        try
+        {
+            int dark = darkMode ? 1 : 0;
+            DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
+
+            int corner = DWMWCP_ROUND;
+            DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref corner, sizeof(int));
+
+            if (reduceTransparency)
+            {
+                int none = DWMSBT_NONE;
+                DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, ref none, sizeof(int));
+                ApplyWin10AccentPolicy(hwnd, ACCENT_DISABLED, 0);
+                return false;
+            }
+
+            // Windows 11 22H2+ (Build 22621+) native DWM Acrylic glass
+            if (Environment.OSVersion.Version.Build >= 22621)
+            {
+                int backdrop = DWMSBT_TRANSIENTWINDOW;
+                int hr = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, ref backdrop, sizeof(int));
+                if (hr == 0) return true;
+            }
+
+            // Windows 10 1809+ Acrylic blur behind fallback (AABBGGRR tint)
+            uint tint = darkMode ? 0x991C1F26u : 0xB8F8FAFCu;
+            return ApplyWin10AccentPolicy(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, tint);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool ApplyWin10AccentPolicy(IntPtr hwnd, int accentState, uint gradientColor)
+    {
+        var accent = new ACCENT_POLICY
+        {
+            AccentState = accentState,
+            AccentFlags = 2,
+            GradientColor = gradientColor,
+            AnimationId = 0
+        };
+        int size = Marshal.SizeOf<ACCENT_POLICY>();
+        IntPtr ptr = Marshal.AllocHGlobal(size);
+        try
+        {
+            Marshal.StructureToPtr(accent, ptr, false);
+            var data = new WINDOWCOMPOSITIONATTRIBDATA
+            {
+                Attribute = WCA_ACCENT_POLICY,
+                Data = ptr,
+                SizeOfData = size
+            };
+            return SetWindowCompositionAttribute(hwnd, ref data) != 0;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(ptr);
+        }
+    }
 
     private static unsafe string ReadNullTerminatedUtf8(byte* buf, int maxLen)
     {

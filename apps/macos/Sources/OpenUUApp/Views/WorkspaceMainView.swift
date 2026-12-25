@@ -67,6 +67,7 @@ private struct WorkspaceBodyView: View {
                         DeviceBookListView(
                             state: state,
                             deviceBook: deviceBook,
+                            agentMonitor: AgentMonitorEntryController.shared,
                             onAddDevice: { showingAddDeviceSheet = true },
                             onEditDevice: { dev in editingDevice = dev }
                         )
@@ -1118,6 +1119,7 @@ struct DeviceBookListView: View {
 
     @ObservedObject var state: AppState
     @ObservedObject var deviceBook: DeviceBookStore
+    @ObservedObject var agentMonitor: AgentMonitorEntryController
     var onAddDevice: () -> Void
     var onEditDevice: (ManagedRemoteDevice) -> Void
 
@@ -1268,6 +1270,7 @@ struct DeviceBookListView: View {
                                             session: state.sessions[dev.id],
                                             onlineState: deviceBook.presenceByID[dev.id] ?? .offline,
                                             isSelectedSession: state.selectedSessionID == dev.id,
+                                            codingModePhase: agentMonitor.codingModePhase(for: dev.id),
                                             onConnectApps: {
                                                 state.connectDevice(dev, autoOpenDesktop: false)
                                             },
@@ -1301,6 +1304,16 @@ struct DeviceBookListView: View {
                                             },
                                             onDelete: {
                                                 state.deleteManagedDevice(dev)
+                                            },
+                                            onStartCodingMode: {
+                                                if agentMonitor.codingModePhase(for: dev.id).isActive {
+                                                    agentMonitor.presentMonitoringPanel()
+                                                } else {
+                                                    _ = agentMonitor.startCodingMode(
+                                                        for: dev,
+                                                        session: state.sessions[dev.id]
+                                                    )
+                                                }
                                             }
                                         )
                                     }
@@ -1391,6 +1404,7 @@ private struct ManagedDeviceCardView: View {
     var session: RemotePeerSession?
     let onlineState: DeviceOnlineState
     let isSelectedSession: Bool
+    var codingModePhase: AgentMonitorCodingModePhase = .idle
     var onConnectApps: () -> Void
     var onConnectDesktop: () -> Void
     var onOpenFiles: () -> Void
@@ -1401,6 +1415,7 @@ private struct ManagedDeviceCardView: View {
     var onDiagnose: () -> Void
     var onEdit: () -> Void
     var onDelete: () -> Void
+    var onStartCodingMode: () -> Void = {}
 
     private var isConnected: Bool { session?.phase.isConnected == true }
     private var isConnecting: Bool { session?.phase.isConnecting == true }
@@ -1536,91 +1551,101 @@ private struct ManagedDeviceCardView: View {
             }
 
             // Action Buttons
-            HStack(spacing: 8) {
-                if isConnected {
-                    Button {
-                        onSelectSession()
-                    } label: {
-                        Label(L10n.f("devices.pick_apps_count", session?.remoteApps.count ?? 0), systemImage: "square.grid.2x2")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-
-                    Button(L10n.t("devices.remote_desktop"), action: onConnectDesktop)
-                        .buttonStyle(.bordered)
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    if isConnected {
+                        Button {
+                            onSelectSession()
+                        } label: {
+                            Label(L10n.f("devices.pick_apps_count", session?.remoteApps.count ?? 0), systemImage: "square.grid.2x2")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
                         .controlSize(.small)
 
-                    Button(action: onOpenFiles) {
-                        Image(systemName: "folder")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("打开文件管理")
+                        Button(action: onOpenFiles) {
+                            Image(systemName: "folder")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("打开文件管理")
 
-                    Button(action: onOpenTerminal) {
-                        Image(systemName: "terminal")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("打开远程终端")
+                        Button(action: onOpenTerminal) {
+                            Image(systemName: "terminal")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("打开远程终端")
 
-                    Button(L10n.t("btn.disconnect"), action: onDisconnect)
+                        Button(L10n.t("devices.remote_desktop"), action: onConnectDesktop)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                        Button(L10n.t("btn.disconnect"), action: onDisconnect)
+                            .buttonStyle(.bordered)
+                            .tint(.red)
+                            .controlSize(.small)
+                    } else if isConnecting {
+                        Button(action: onDisconnect) {
+                            Label(L10n.t("btn.cancel_connect"), systemImage: "xmark.circle")
+                                .frame(maxWidth: .infinity)
+                        }
                         .buttonStyle(.bordered)
                         .tint(.red)
                         .controlSize(.small)
-                } else if isConnecting {
-                    Button(action: onDisconnect) {
-                        Label(L10n.t("btn.cancel_connect"), systemImage: "xmark.circle")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.red)
-                    .controlSize(.small)
 
-                    Button(L10n.t("btn.edit"), action: onEdit)
+                        Button(L10n.t("btn.edit"), action: onEdit)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    } else {
+                        Button {
+                            onConnectApps()
+                        } label: {
+                            Label(L10n.t("devices.one_click_connect"), systemImage: "bolt.fill")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+
+                        Button {
+                            onConnectDesktop()
+                        } label: {
+                            Label(L10n.t("devices.remote_desktop"), systemImage: "display")
+                        }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                } else {
-                    Button {
-                        onConnectApps()
-                    } label: {
-                        Label(L10n.t("devices.one_click_connect"), systemImage: "bolt.fill")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
 
-                    Button {
-                        onConnectDesktop()
-                    } label: {
-                        Label(L10n.t("devices.remote_desktop"), systemImage: "display")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                        Button(action: onOpenFiles) {
+                            Image(systemName: "folder")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("无头直连：打开文件管理")
 
-                    Button(action: onOpenFiles) {
-                        Image(systemName: "folder")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("无头直连：打开文件管理")
+                        Button(action: onOpenTerminal) {
+                            Image(systemName: "terminal")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("无头直连：打开远程终端")
 
-                    Button(action: onOpenTerminal) {
-                        Image(systemName: "terminal")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("无头直连：打开远程终端")
+                        Button {
+                            onDiagnose()
+                        } label: {
+                            Image(systemName: "waveform.path.ecg")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help(L10n.t("devices.menu_diagnose"))
 
-                    Button {
-                        onDiagnose()
-                    } label: {
-                        Image(systemName: "waveform.path.ecg")
+                        Button(L10n.t("btn.edit"), action: onEdit)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help(L10n.t("devices.menu_diagnose"))
+                }
+
+                if isConnected {
+                    codingModeRow
                 }
             }
         }
@@ -1638,6 +1663,83 @@ private struct ManagedDeviceCardView: View {
                     lineWidth: isSelectedSession && isConnected ? 1.8 : 1
                 )
         )
+    }
+
+    @ViewBuilder
+    private var codingModeRow: some View {
+        switch codingModePhase {
+        case .active:
+            Button(action: onStartCodingMode) {
+                Label(L10n.t("devices.coding_active"), systemImage: "checkmark.circle.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.green)
+            .controlSize(.small)
+            .help(L10n.t("devices.coding_active_help"))
+            .accessibilityLabel(L10n.t("devices.coding_active"))
+            .accessibilityHint(L10n.t("devices.coding_active_help"))
+        case .connecting, .awaitingApproval:
+            Button(action: {}) {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text(
+                        codingModePhase == .connecting
+                            ? L10n.t("devices.coding_connecting")
+                            : L10n.t("devices.coding_awaiting_approval")
+                    )
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(true)
+            .help(L10n.t("devices.coding_help"))
+        case .failed(let message):
+            VStack(alignment: .leading, spacing: 5) {
+                Button(action: onStartCodingMode) {
+                    Label(L10n.t("devices.coding_retry"), systemImage: "arrow.clockwise")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help(message)
+
+                Text(message)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        case .revoked(let message):
+            VStack(alignment: .leading, spacing: 5) {
+                Label(L10n.t("devices.coding_revoked"), systemImage: "xmark.shield.fill")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.red)
+                    .frame(maxWidth: .infinity)
+                    .accessibilityLabel(L10n.t("devices.coding_revoked"))
+                Text(message)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .help(message)
+        case .idle:
+            Button(action: onStartCodingMode) {
+                Label(
+                    L10n.t("devices.coding_mode"),
+                    systemImage: "chevron.left.forwardslash.chevron.right"
+                )
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help(L10n.t("devices.coding_help"))
+            .accessibilityLabel(L10n.t("devices.coding_mode"))
+            .accessibilityHint(L10n.t("devices.coding_help"))
+        }
     }
 }
 

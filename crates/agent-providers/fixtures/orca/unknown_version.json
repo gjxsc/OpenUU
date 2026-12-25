@@ -1,0 +1,18 @@
+{
+  "version": "9.0.0",
+  "supported": false,
+  "observedAtMs": 1700000105000,
+  "runtime": "macos",
+  "listResponse": {
+    "agents": [
+      {
+        "orcaSessionId": "orca-unknown-version-1",
+        "kind": "chat",
+        "state": "working",
+        "activeTurnId": "turn-unknown-version-1",
+        "safeAlias": "unknown version task",
+        "reply": "SECRET_ORCA_VERSION_REPLY"
+      }
+    ]
+  }
+}

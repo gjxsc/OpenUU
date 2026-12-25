@@ -1,0 +1,21 @@
+== build artifact ==
+2026-12-24 15:06:45 +0000 96 build/OpenUU.app
+2026-12-24 15:06:45 +0000 49218256 build/OpenUU.app/Contents/MacOS/OpenUU
+ren.onekb.openuu
+0.12.5
+1211
+14.0
+archs=arm64
+binary_sha256=04f2df172ca7f9086296db466b07d2bea064f6f31ae33ec9bcdbbea8ce7a1c92
+Executable=/Volumes/wjyp/yc/OpenUU/build/OpenUU.app/Contents/MacOS/OpenUU
+Identifier=ren.onekb.openuu
+Format=app bundle with Mach-O thin (arm64)
+CodeDirectory v=20400 size=96169 flags=0x2(adhoc) hashes=2999+3 location=embedded
+Executable Segment base=0
+Executable Segment limit=29097984
+Executable Segment flags=0x1
+Signature=adhoc
+TeamIdentifier=not set
+Sealed Resources version=2 rules=13 files=13
+== agent symbols ==
+24

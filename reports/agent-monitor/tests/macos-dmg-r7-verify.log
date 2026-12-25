@@ -1,0 +1,43 @@
+=== DMG 2026-12-24T06:21:54Z ===
+ce959a4d1a2bee71716574d65c95b42552765e3d7c20a6cf4cc41ce80bc1fa78  /Volumes/wjyp/yc/OpenUU/build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r7.dmg
+hdiutil: WARNING: 'hdiutil attach -readonly -nobrowse -mountpoint ...' is deprecated. Please use 'diskutil image attach --readOnly --mountOptions nobrowse --mountPoint ...' instead.
+=== DMG contents ===
+total 0
+drwxr-xr-x    4 gjxsc  staff    128 Dec 24 06:21 .
+drwxrwxrwt  347 root   wheel  11104 Dec 24 06:21 ..
+lrwxr-xr-x    1 gjxsc  staff     13 Dec 24 06:21 Applications -> /Applications
+drwxr-xr-x    3 gjxsc  staff     96 Dec 24 06:20 OpenUU.app
+=== DMG app binary ===
+3119c58debc4a9c80b0cdbfe41f18033a445ef63bd4e92400198a40d14447782  /private/tmp/openuu-r7-dmg-mount/OpenUU.app/Contents/MacOS/OpenUU
+/private/tmp/openuu-r7-dmg-mount/OpenUU.app: valid on disk
+/private/tmp/openuu-r7-dmg-mount/OpenUU.app: satisfies its Designated Requirement
+/private/tmp/openuu-r7-dmg-mount/OpenUU.app: valid on disk
+/private/tmp/openuu-r7-dmg-mount/OpenUU.app: satisfies its Designated Requirement
+=== arch ===
+/private/tmp/openuu-r7-dmg-mount/OpenUU.app/Contents/MacOS/OpenUU: Mach-O 64-bit executable arm64
+=== symbols ===
+00000001004b28d4 T _openuu_agent_approve_coding_grant
+00000001004b2eec T _openuu_agent_decode_projection_frame_json
+00000001004b651c T _openuu_agent_send_projection_snapshot_json
+=== DMG image verify ===
+正在检查“Protective Master Boot Record（MBR：0）”的校验和…
+Protective Master Boot Record（MBR：0）：已验证CRC32 $82FE4892
+正在检查“GPT Header（Primary GPT Header：1）”的校验和…
+    GPT Header（Primary GPT Header：1）：已验证CRC32 $E7443971
+正在检查“GPT Partition Data（Primary GPT Table：2）”的校验和…
+GPT Partition Data（Primary GPT Table：已验证CRC32 $4139D901
+正在检查“（Apple_Free：3）”的校验和…
+                      （Apple_Free：3）：已验证CRC32 $00000000
+正在检查“disk image（Apple_APFS：4）”的校验和…
+            disk image（Apple_APFS：4）：已验证CRC32 $1169E434
+正在检查“（Apple_Free：5）”的校验和…
+                      （Apple_Free：5）：已验证CRC32 $00000000
+正在检查“GPT Partition Data（Backup GPT Table：6）”的校验和…
+GPT Partition Data（Backup GPT Table：：已验证CRC32 $4139D901
+正在检查“GPT Header（Backup GPT Header：7）”的校验和…
+     GPT Header（Backup GPT Header：7）：已验证CRC32 $A77608CF
+已验证CRC32 $D485D45D
+hdiutil: verify: checksum of "/Volumes/wjyp/yc/OpenUU/build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r7.dmg" is VALID
+=== checksum file ===
+/Volumes/wjyp/yc/OpenUU/build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r7.dmg: OK
+/Volumes/wjyp/yc/OpenUU/build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r7.zip: OK

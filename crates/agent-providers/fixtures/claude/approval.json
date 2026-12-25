@@ -1,0 +1,22 @@
+{
+  "version": "2.1.0",
+  "observedAtMs": 1700000201000,
+  "runtime": "macos",
+  "agentsResponse": {
+    "agents": [
+      {
+        "sessionId": "claude-approval-1",
+        "state": "working",
+        "activeTurnId": "turn-claude-approval-1",
+        "waitingFor": "approval",
+        "background": {
+          "known": true,
+          "active": false
+        },
+        "safeAlias": "approval task",
+        "permissionPrompt": "SECRET_CLAUDE_APPROVAL_PROMPT",
+        "requestId": "req-claude-approval-1"
+      }
+    ]
+  }
+}

@@ -1,0 +1,7 @@
+=== install 2026-12-24T01:27:13Z ===
+/Applications/OpenUU.app: valid on disk
+/Applications/OpenUU.app: satisfies its Designated Requirement
+build:     72e7eaaa431dcc35547ab49fbcdbd52a43104a0c3fc4620ea94db8751b599525
+installed: 72e7eaaa431dcc35547ab49fbcdbd52a43104a0c3fc4620ea94db8751b599525
+arch:      arm64
+/Applications/OpenUU.app/Contents/MacOS/OpenUU: Mach-O 64-bit executable arm64

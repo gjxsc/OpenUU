@@ -1,0 +1,51 @@
+== release ==
+{
+  "tagName": "agent-monitor-r10",
+  "name": "OpenUU Agent Monitor r10 — All-task filter and metadata readiness / 全部任务与安全元数据就绪提示",
+  "url": "https://github.com/gjxsc/OpenUU/releases/tag/agent-monitor-r10",
+  "isPrerelease": true,
+  "isDraft": false,
+  "targetCommitish": "853f55e98041994ef31f92b9ac371db37bfcc370",
+  "publishedAt": "2026-12-24T10:36:15Z",
+  "assets": [
+    {
+      "name": "OpenUU-AgentMonitor-LiquidGlass-arm64-r10.dmg",
+      "size": 20852430,
+      "state": "uploaded",
+      "digest": "sha256:5aa0659a55e764f1bdec7bbc036f8faa878a41e67a28682b8dfe233b563d709b",
+      "url": "https://github.com/gjxsc/OpenUU/releases/download/agent-monitor-r10/OpenUU-AgentMonitor-LiquidGlass-arm64-r10.dmg"
+    },
+    {
+      "name": "OpenUU-AgentMonitor-LiquidGlass-arm64-r10.zip",
+      "size": 18150219,
+      "state": "uploaded",
+      "digest": "sha256:a7d9970293e19203c5009b43f66053c2cd70d5d8a3eb873f18cb4ec889a80963",
+      "url": "https://github.com/gjxsc/OpenUU/releases/download/agent-monitor-r10/OpenUU-AgentMonitor-LiquidGlass-arm64-r10.zip"
+    },
+    {
+      "name": "SHA256SUMS.r10",
+      "size": 224,
+      "state": "uploaded",
+      "digest": "sha256:0e46e6b171a9bf19c2b1dc1b28af39d423984f16af31bee3c44a1d9d6c9f7aa6",
+      "url": "https://github.com/gjxsc/OpenUU/releases/download/agent-monitor-r10/SHA256SUMS.r10"
+    }
+  ]
+}
+== tag ref ==
+{
+  "ref": "refs/tags/agent-monitor-r10",
+  "object": {
+    "sha": "853f55e98041994ef31f92b9ac371db37bfcc370",
+    "type": "commit",
+    "url": "https://api.github.com/repos/gjxsc/OpenUU/git/commits/853f55e98041994ef31f92b9ac371db37bfcc370"
+  }
+}
+== branch head ==
+{
+  "name": "feat/agent-monitor-v0.6",
+  "commit": "853f55e98041994ef31f92b9ac371db37bfcc370"
+}
+== asset checks ==
+{
+  "verified": true
+}

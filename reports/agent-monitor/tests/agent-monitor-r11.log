@@ -1,0 +1,35 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.25s
+     Running unittests src/lib.rs (target/debug/deps/agent_monitor-7e4b5075ddc96f7d)
+
+running 28 tests
+test auth::tests::rejects_unpaired_old_peer_wrong_direction_and_purpose ... ok
+test auth::tests::subject_authorization_enforces_identity_revision_scope_and_expiry ... ok
+test auth::tests::records_roundtrip_and_reject_malformed_revisions ... ok
+test auth::tests::native_action_grant_requires_r8_bridge_and_exact_scopes ... ok
+test auth::tests::metadata_scope_is_explicit_and_requires_r8_feature ... ok
+test auth::tests::revocation_and_expiry_are_terminal_until_new_identity_review ... ok
+test auth::tests::grant_revision_and_scope_enforcement_are_monotonic ... ok
+test auth::tests::received_grant_validation_rejects_forgery_roles_revocation_and_generation_change ... ok
+test model::tests::projection_rejects_paths_and_bad_wait_semantics ... ok
+test model::tests::snapshot_and_delta_reject_duplicates_stale_timestamps_and_oversize ... ok
+test model::tests::source_kind_catalog_and_scope_budget_match_thirteen_sources ... ok
+test store::tests::database_uses_wal_and_contains_no_body_columns ... ok
+test store::tests::outbox_roundtrip_and_event_purge_advance_earliest_replayable ... ok
+test store::tests::late_old_turn_updates_history_without_overwriting_current_session ... ok
+test store::tests::reconcile_suppresses_terminal_notifications_but_keeps_waiting ... ok
+test sync::tests::direct_only_stops_on_path_downgrade_and_requires_reconcile_on_recovery ... ok
+test sync::tests::follow_openuu_allows_relay_while_direct_only_pauses_immediately ... ok
+test sync::tests::heartbeat_is_fifteen_seconds_and_offline_latches_after_forty_five ... ok
+test sync::tests::watchdog_prompts_review_once_without_marking_terminal ... ok
+test store::tests::delta_is_idempotent_detects_gaps_and_suppresses_resolved_notifications ... ok
+test harness::tests::direct_only_gate_pauses_on_relay_and_recovers_with_reconcile_snapshot ... ok
+test harness::tests::fake_network_duplicates_and_reorders_frames_into_gap_detection ... ok
+test harness::tests::clock_offline_and_network_disconnect_do_not_fabricate_completion ... ok
+test harness::tests::scheduled_host_events_drive_run_wait_done_with_single_notifications ... ok
+test store::tests::snapshot_deduplicates_waiting_and_suppresses_historical_completion ... ok
+test harness::tests::crash_reopen_preserves_cursor_grant_and_pending_notifications ... ok
+test store::tests::revocation_persists_across_reopen_and_blocks_old_revision ... ok
+test sync::tests::snapshot_and_reconnect_reconcile_do_not_replay_terminal_notifications ... ok
+
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+

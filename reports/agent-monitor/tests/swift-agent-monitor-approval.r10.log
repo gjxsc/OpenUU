@@ -1,0 +1,8 @@
+  ok  hook sanitizer drops command text, secrets and private fields
+  ok  labels, tokens and approval frames validate strictly
+  ok  pending approval grant lifecycle fails closed
+  ok  approval model requires explicit confirmation and applied result
+  ok  host broker resolves only an applied decision
+  ok  approval socket server rejects invalid input and returns decision
+  ok  hook config install/uninstall preserves third-party hooks
+AgentMonitorApprovalTests: all assertions passed!

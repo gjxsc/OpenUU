@@ -1,0 +1,45 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.07s
+     Running unittests src/lib.rs (target/debug/deps/agent_hook-f6c8f487530c0f1b)
+
+running 11 tests
+test diff::tests::identical_content_has_no_diff_and_empty_before_is_supported ... ok
+test diff::tests::trailing_newline_change_is_visible_in_unified_diff ... ok
+test diff::tests::unified_diff_shows_headers_context_and_both_sides ... ok
+test model::tests::opaque_refs_are_domain_separated ... ok
+test paths::tests::relative_paths_reject_absolute_parent_and_empty_forms ... ok
+test model::tests::raw_identifiers_and_non_allowlisted_fields_are_rejected ... ok
+test model::tests::safe_event_round_trips_and_deduplicates_stably ... ok
+test model::tests::body_command_path_and_decision_fields_are_rejected_without_echoing_values ... ok
+test delivery::tests::exact_storage_receipt_delivers_without_spooling ... ok
+test delivery::tests::receipt_with_approval_field_is_rejected_as_protocol_and_spooled ... ok
+test delivery::tests::hung_socket_times_out_fast_spools_and_keeps_exit_zero ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+     Running tests/hook_contracts.rs (target/debug/deps/hook_contracts-aebab5515d2a7ffc)
+
+running 15 tests
+test malformed_observation_via_invoke_is_rejected_and_failure_still_exits_zero ... ok
+test explicit_controlled_root_rejects_symlink_escape_and_bad_roots ... ok
+test apply_install_refuses_a_stale_preview_without_writing ... ok
+test install_rejects_malformed_duplicate_and_conflicting_configurations ... ok
+test preview_install_is_read_only_and_reports_diff_hashes_and_backup_plan ... ok
+test preview_for_missing_file_creates_nothing_until_apply ... ok
+test apply_install_backs_up_the_full_original_and_is_idempotent ... ok
+test uninstall_is_safe_for_missing_unmanaged_or_damaged_configurations ... ok
+test offline_socket_delivery_spools_without_blocking_or_writing_host_output ... ok
+test hook_path_has_no_approval_return_fields_and_budget_counts_only_observations ... ok
+test spool_append_is_idempotent_and_recovery_skips_damaged_lines_without_echoing_body ... ok
+test event_map_install_and_uninstall_preserve_third_party_hooks_and_are_idempotent ... ok
+test concurrent_first_spool_appends_are_serialized_without_loss ... ok
+test operations_use_only_the_explicit_root_and_never_touch_fake_home ... ok
+test spool_index_restart_preserves_dedup_and_line_accounting ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+   Doc-tests agent_hook
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

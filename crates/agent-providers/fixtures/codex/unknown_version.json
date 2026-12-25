@@ -1,0 +1,26 @@
+{
+  "version": "0.900.0",
+  "supported": false,
+  "observedAtMs": 1700000004000,
+  "runtime": "macos",
+  "loadedListResponse": {
+    "data": [
+      {
+        "threadId": "codex-unknown-version-1",
+        "safeAlias": "version task"
+      }
+    ]
+  },
+  "threadReadResponses": [
+    {
+      "thread": {
+        "id": "codex-unknown-version-1",
+        "status": "running",
+        "activeTurnId": "turn-unknown-version-1",
+        "safeAlias": "version task",
+        "runtime": "macos",
+        "prompt": "SECRET_CODEX_VERSION_PROMPT"
+      }
+    }
+  ]
+}

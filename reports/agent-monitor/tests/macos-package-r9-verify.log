@@ -1,0 +1,87 @@
+== package digests ==
+OpenUU-AgentMonitor-LiquidGlass-arm64-r9.dmg: OK
+OpenUU-AgentMonitor-LiquidGlass-arm64-r9.zip: OK
+20851603 /Volumes/wjyp/yc/OpenUU/build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r9.dmg
+18148463 /Volumes/wjyp/yc/OpenUU/build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r9.zip
+222 /Volumes/wjyp/yc/OpenUU/build/dist/SHA256SUMS.r9
+== DMG integrity ==
+正在检查“Protective Master Boot Record（MBR：0）”的校验和…
+Protective Master Boot Record（MBR：0）：已验证CRC32 $FFC53E15
+正在检查“GPT Header（Primary GPT Header：1）”的校验和…
+    GPT Header（Primary GPT Header：1）：已验证CRC32 $4DF3D349
+正在检查“GPT Partition Data（Primary GPT Table：2）”的校验和…
+GPT Partition Data（Primary GPT Table：已验证CRC32 $00DFD1DC
+正在检查“（Apple_Free：3）”的校验和…
+                      （Apple_Free：3）：已验证CRC32 $00000000
+正在检查“disk image（Apple_APFS：4）”的校验和…
+            disk image（Apple_APFS：4）：已验证CRC32 $918A2BE0
+正在检查“（Apple_Free：5）”的校验和…
+                      （Apple_Free：5）：已验证CRC32 $00000000
+正在检查“GPT Partition Data（Backup GPT Table：6）”的校验和…
+GPT Partition Data（Backup GPT Table：：已验证CRC32 $00DFD1DC
+正在检查“GPT Header（Backup GPT Header：7）”的校验和…
+     GPT Header（Backup GPT Header：7）：已验证CRC32 $AD7FFEE4
+已验证CRC32 $56AC8815
+hdiutil: verify: checksum of "/Volumes/wjyp/yc/OpenUU/build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r9.dmg" is VALID
+预计CRC32 $56AC8815
+hdiutil: WARNING: 'hdiutil attach -nobrowse -readonly -mountpoint ...' is deprecated. Please use 'diskutil image attach --mountOptions nobrowse --readOnly --mountPoint ...' instead.
+/dev/disk8          	GUID_partition_scheme
+/dev/disk8s1        	Apple_APFS
+/dev/disk9          	EF57347C-0000-11AA-AA11-0030654
+/dev/disk9s1        	41504653-0000-11AA-AA11-0030654	/private/tmp/openuu-r9-dmg-mount
+== DMG app ==
+  "CFBundleIdentifier" => "ren.onekb.openuu"
+  "CFBundleShortVersionString" => "0.12.5"
+  "CFBundleVersion" => "1209"
+dmg_binary_sha256=944843336a609b6d46c4eb91a44afa2a82d681a51855dd1c2c5da3c90dca48f7
+build_binary_sha256=944843336a609b6d46c4eb91a44afa2a82d681a51855dd1c2c5da3c90dca48f7
+dmg_binary_matches_build=yes
+dmg_archs=arm64
+/private/tmp/openuu-r9-dmg-mount/OpenUU.app: valid on disk
+/private/tmp/openuu-r9-dmg-mount/OpenUU.app: satisfies its Designated Requirement
+dmg_symbols=14
+== ZIP integrity ==
+Archive:  /Volumes/wjyp/yc/OpenUU/build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r9.zip
+    testing: OpenUU.app/              OK
+    testing: OpenUU.app/Contents/     OK
+    testing: OpenUU.app/Contents/_CodeSignature/   OK
+    testing: OpenUU.app/Contents/_CodeSignature/CodeResources   OK
+    testing: OpenUU.app/Contents/MacOS/   OK
+    testing: OpenUU.app/Contents/MacOS/OpenUU   OK
+    testing: OpenUU.app/Contents/Resources/   OK
+    testing: OpenUU.app/Contents/Resources/de.lproj/   OK
+    testing: OpenUU.app/Contents/Resources/de.lproj/InfoPlist.strings   OK
+    testing: OpenUU.app/Contents/Resources/zh-Hans.lproj/   OK
+    testing: OpenUU.app/Contents/Resources/zh-Hans.lproj/InfoPlist.strings   OK
+    testing: OpenUU.app/Contents/Resources/ja.lproj/   OK
+    testing: OpenUU.app/Contents/Resources/ja.lproj/InfoPlist.strings   OK
+    testing: OpenUU.app/Contents/Resources/en.lproj/   OK
+    testing: OpenUU.app/Contents/Resources/en.lproj/InfoPlist.strings   OK
+    testing: OpenUU.app/Contents/Resources/es.lproj/   OK
+    testing: OpenUU.app/Contents/Resources/es.lproj/InfoPlist.strings   OK
+    testing: OpenUU.app/Contents/Resources/BrandMark.png   OK
+    testing: OpenUU.app/Contents/Resources/AppIcon.icns   OK
+    testing: OpenUU.app/Contents/Resources/ko.lproj/   OK
+    testing: OpenUU.app/Contents/Resources/ko.lproj/InfoPlist.strings   OK
+    testing: OpenUU.app/Contents/Resources/zh-Hant.lproj/   OK
+    testing: OpenUU.app/Contents/Resources/zh-Hant.lproj/InfoPlist.strings   OK
+    testing: OpenUU.app/Contents/Resources/pt-BR.lproj/   OK
+    testing: OpenUU.app/Contents/Resources/pt-BR.lproj/InfoPlist.strings   OK
+    testing: OpenUU.app/Contents/Resources/ru.lproj/   OK
+    testing: OpenUU.app/Contents/Resources/ru.lproj/InfoPlist.strings   OK
+    testing: OpenUU.app/Contents/Resources/AppIcon.png   OK
+    testing: OpenUU.app/Contents/Resources/fr.lproj/   OK
+    testing: OpenUU.app/Contents/Resources/fr.lproj/InfoPlist.strings   OK
+    testing: OpenUU.app/Contents/Info.plist   OK
+No errors detected in compressed data of /Volumes/wjyp/yc/OpenUU/build/dist/OpenUU-AgentMonitor-LiquidGlass-arm64-r9.zip.
+== ZIP app ==
+  "CFBundleIdentifier" => "ren.onekb.openuu"
+  "CFBundleShortVersionString" => "0.12.5"
+  "CFBundleVersion" => "1209"
+zip_binary_sha256=944843336a609b6d46c4eb91a44afa2a82d681a51855dd1c2c5da3c90dca48f7
+zip_binary_matches_build=yes
+zip_archs=arm64
+/private/tmp/openuu-r9-zip-extract/OpenUU.app: valid on disk
+/private/tmp/openuu-r9-zip-extract/OpenUU.app: satisfies its Designated Requirement
+zip_symbols=14
+VERIFY_OK

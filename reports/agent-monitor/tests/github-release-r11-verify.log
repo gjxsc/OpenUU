@@ -1,0 +1,57 @@
+== repo ==
+{
+  "full_name": "gjxsc/OpenUU",
+  "private": true,
+  "default_branch": "main"
+}
+== release ==
+{
+  "tagName": "agent-monitor-r11",
+  "name": "OpenUU Agent Monitor r11 — 13 sources, authorized hooks & titles / 13 来源、授权 Hook 与标题",
+  "url": "https://github.com/gjxsc/OpenUU/releases/tag/agent-monitor-r11",
+  "isPrerelease": true,
+  "isDraft": false,
+  "targetCommitish": "86b2afbc1787a80adb80b320169ae09fc598d105",
+  "publishedAt": "2026-12-24T15:18:40Z",
+  "assets": [
+    {
+      "name": "OpenUU-AgentMonitor-LiquidGlass-arm64-r11.dmg",
+      "size": 21245729,
+      "state": "uploaded",
+      "digest": "sha256:dd633e6bc3c9f2863767aa66c7efdf67654a047981d6a2702a1622afa4854ab7",
+      "url": "https://github.com/gjxsc/OpenUU/releases/download/agent-monitor-r11/OpenUU-AgentMonitor-LiquidGlass-arm64-r11.dmg"
+    },
+    {
+      "name": "OpenUU-AgentMonitor-LiquidGlass-arm64-r11.zip",
+      "size": 18483589,
+      "state": "uploaded",
+      "digest": "sha256:03a9caea491d90ce9daaa7a37418c4ff127416e3443101d1fa8bdc718ac62fa6",
+      "url": "https://github.com/gjxsc/OpenUU/releases/download/agent-monitor-r11/OpenUU-AgentMonitor-LiquidGlass-arm64-r11.zip"
+    },
+    {
+      "name": "SHA256SUMS.r11",
+      "size": 224,
+      "state": "uploaded",
+      "digest": "sha256:a0374e429cc6af576d30e23bc2e5377067fbad85746713aad097d1a1519c6688",
+      "url": "https://github.com/gjxsc/OpenUU/releases/download/agent-monitor-r11/SHA256SUMS.r11"
+    }
+  ]
+}
+== tag ref ==
+{
+  "ref": "refs/tags/agent-monitor-r11",
+  "object": {
+    "sha": "86b2afbc1787a80adb80b320169ae09fc598d105",
+    "type": "commit",
+    "url": "https://api.github.com/repos/gjxsc/OpenUU/git/commits/86b2afbc1787a80adb80b320169ae09fc598d105"
+  }
+}
+== branch head ==
+{
+  "name": "feat/agent-monitor-v0.6",
+  "commit": "86b2afbc1787a80adb80b320169ae09fc598d105"
+}
+== asset checks ==
+{
+  "verified": true
+}

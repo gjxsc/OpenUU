@@ -22,6 +22,10 @@ xcuserdata/
 node_modules/
 **/node_modules/
 **/.wrangler/
+# Local visual evidence can contain private desktop content.
+reports/**/*.png
+reports/**/*.jpg
+reports/**/*.jpeg
 .env
 .env.*
 !.env.example

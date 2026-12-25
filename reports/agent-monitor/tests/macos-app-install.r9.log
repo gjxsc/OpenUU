@@ -1,0 +1,27 @@
+== before install ==
+25154 /Applications/OpenUU.app/Contents/MacOS/OpenUU
+== installed ==
+  "CFBundleIdentifier" => "ren.onekb.openuu"
+  "CFBundleShortVersionString" => "0.12.5"
+  "CFBundleVersion" => "1209"
+  "LSMinimumSystemVersion" => "14.0"
+installed_binary_sha256=944843336a609b6d46c4eb91a44afa2a82d681a51855dd1c2c5da3c90dca48f7
+built_binary_sha256=944843336a609b6d46c4eb91a44afa2a82d681a51855dd1c2c5da3c90dca48f7
+archs=arm64
+/Applications/OpenUU.app: valid on disk
+/Applications/OpenUU.app: satisfies its Designated Requirement
+== symbols ==
+000000010052c424 T _openuu_agent_approve_approval_grant
+000000010052cfa8 T _openuu_agent_approve_coding_grant
+000000010052d028 T _openuu_agent_approve_grant
+000000010052d5c0 T _openuu_agent_decode_approval_frame_json
+000000010052ddb0 T _openuu_agent_decode_projection_frame_json
+000000010052e93c T _openuu_agent_pending_approval_grant_json
+000000010052f6cc T _openuu_agent_pending_subscription_json
+00000001005306b4 T _openuu_agent_reject_approval_grant
+0000000100530cb0 T _openuu_agent_reject_grant
+00000001005324c4 T _openuu_agent_resolve_approval_decision_json
+00000001005341cc T _openuu_agent_send_approval_decision_json
+00000001005349a4 T _openuu_agent_send_approval_request_json
+00000001005353ac T _openuu_agent_send_frame
+0000000100535964 T _openuu_agent_send_projection_snapshot_json

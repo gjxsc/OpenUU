@@ -1,0 +1,16 @@
+{
+  "version": "2.38.0",
+  "observedAtMs": 1700000300000,
+  "runtime": "macos",
+  "conversationsResponse": {
+    "conversations": [
+      {
+        "conversationId": "agy-active-1",
+        "active": true,
+        "safeAlias": "active task",
+        "prompt": "SECRET_AGY_PROMPT",
+        "cwd": "/private/SECRET_AGY_CWD"
+      }
+    ]
+  }
+}

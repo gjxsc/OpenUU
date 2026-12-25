@@ -2,6 +2,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use prost::Message;
 
 use crate::error::{OpenUUError, Result};
+pub use crate::agent_wire;
 
 pub mod pb {
     include!(concat!(env!("OUT_DIR"), "/openuu.v1.rs"));
@@ -199,7 +200,209 @@ pub fn encode_control(env: &pb::ControlEnvelope) -> Result<Bytes> {
 }
 
 pub fn decode_control_payload(bytes: &[u8]) -> Result<pb::ControlEnvelope> {
+    precheck_agent_wire_bounds(bytes)?;
     Ok(pb::ControlEnvelope::decode(bytes)?)
+}
+
+fn read_protobuf_varint(bytes: &[u8], mut cursor: usize) -> Result<(u64, usize)> {
+    let mut value = 0u64;
+    for shift in (0..64).step_by(7) {
+        let byte = *bytes.get(cursor).ok_or_else(|| {
+            OpenUUError::Protocol("truncated varint in control frame".into())
+        })?;
+        cursor += 1;
+        if shift == 63 && byte > 1 {
+            return Err(OpenUUError::Protocol(
+                "varint overflows u64 in control frame".into(),
+            ));
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok((value, cursor));
+        }
+    }
+    Err(OpenUUError::Protocol(
+        "varint exceeds ten bytes in control frame".into(),
+    ))
+}
+
+/// Bound the raw field-80 payload before prost allocates/decodes it and reject
+/// duplicate Agent namespace fields so unknown-field padding cannot bypass the
+/// 64 KiB Agent frame limit.
+const MAX_PROTOBUF_GROUP_DEPTH: usize = 100;
+
+fn skip_protobuf_group(
+    bytes: &[u8],
+    cursor: &mut usize,
+    group_field: u64,
+    depth: usize,
+) -> Result<()> {
+    if depth > MAX_PROTOBUF_GROUP_DEPTH {
+        return Err(OpenUUError::Protocol(
+            "protobuf group nesting exceeds limit in control frame".into(),
+        ));
+    }
+    loop {
+        if *cursor >= bytes.len() {
+            return Err(OpenUUError::Protocol(
+                "unterminated protobuf group in control frame".into(),
+            ));
+        }
+        let (tag, next) = read_protobuf_varint(bytes, *cursor)?;
+        *cursor = next;
+        if tag == 0 {
+            return Err(OpenUUError::Protocol(
+                "invalid zero tag in control frame".into(),
+            ));
+        }
+        let field_number = tag >> 3;
+        let wire_type = tag & 0x07;
+        if field_number == 0 {
+            return Err(OpenUUError::Protocol(
+                "invalid zero field number in control frame".into(),
+            ));
+        }
+        match wire_type {
+            0 => {
+                let (_, next) = read_protobuf_varint(bytes, *cursor)?;
+                *cursor = next;
+            }
+            1 => {
+                *cursor = cursor
+                    .checked_add(8)
+                    .filter(|&end| end <= bytes.len())
+                    .ok_or_else(|| {
+                        OpenUUError::Protocol("truncated fixed64 in control frame".into())
+                    })?;
+            }
+            2 => {
+                let (len, next) = read_protobuf_varint(bytes, *cursor)?;
+                *cursor = next;
+                let len = usize::try_from(len).map_err(|_| {
+                    OpenUUError::Protocol("control field length exceeds usize".into())
+                })?;
+                *cursor = cursor
+                    .checked_add(len)
+                    .filter(|&end| end <= bytes.len())
+                    .ok_or_else(|| {
+                        OpenUUError::Protocol("truncated length-delimited field".into())
+                    })?;
+            }
+            3 => skip_protobuf_group(bytes, cursor, field_number, depth + 1)?,
+            4 => {
+                if field_number == group_field {
+                    return Ok(());
+                }
+                return Err(OpenUUError::Protocol(
+                    "mismatched protobuf end group in control frame".into(),
+                ));
+            }
+            5 => {
+                *cursor = cursor
+                    .checked_add(4)
+                    .filter(|&end| end <= bytes.len())
+                    .ok_or_else(|| {
+                        OpenUUError::Protocol("truncated fixed32 in control frame".into())
+                    })?;
+            }
+            _ => {
+                return Err(OpenUUError::Protocol(
+                    "unsupported protobuf wire type in control frame".into(),
+                ))
+            }
+        }
+    }
+}
+
+fn precheck_agent_wire_bounds(bytes: &[u8]) -> Result<()> {
+    let mut cursor = 0usize;
+    let mut agent_field_seen = false;
+    while cursor < bytes.len() {
+        let (tag, next) = read_protobuf_varint(bytes, cursor)?;
+        cursor = next;
+        if tag == 0 {
+            return Err(OpenUUError::Protocol(
+                "invalid zero tag in control frame".into(),
+            ));
+        }
+        let field_number = tag >> 3;
+        let wire_type = tag & 0x07;
+        if field_number == 0 {
+            return Err(OpenUUError::Protocol(
+                "invalid zero field number in control frame".into(),
+            ));
+        }
+        if field_number == 80 {
+            if agent_field_seen {
+                return Err(OpenUUError::Protocol(
+                    "duplicate Agent Monitor field in control frame".into(),
+                ));
+            }
+            agent_field_seen = true;
+            if wire_type != 2 {
+                return Err(OpenUUError::Protocol(
+                    "Agent Monitor control field must be length-delimited".into(),
+                ));
+            }
+        }
+        match wire_type {
+            0 => {
+                let (_, next) = read_protobuf_varint(bytes, cursor)?;
+                cursor = next;
+            }
+            1 => {
+                cursor = cursor
+                    .checked_add(8)
+                    .filter(|&end| end <= bytes.len())
+                    .ok_or_else(|| {
+                        OpenUUError::Protocol("truncated fixed64 in control frame".into())
+                    })?;
+            }
+            2 => {
+                let (len, next) = read_protobuf_varint(bytes, cursor)?;
+                cursor = next;
+                let len = usize::try_from(len).map_err(|_| {
+                    OpenUUError::Protocol("control field length exceeds usize".into())
+                })?;
+                let end = cursor
+                    .checked_add(len)
+                    .filter(|&end| end <= bytes.len())
+                    .ok_or_else(|| {
+                        OpenUUError::Protocol("truncated length-delimited field".into())
+                    })?;
+                if field_number == 80 {
+                    if len == 0 || len > crate::agent_wire::MAX_AGENT_FRAME_LEN {
+                        return Err(OpenUUError::Protocol(
+                            "Agent Monitor control wrapper exceeds 64 KiB".into(),
+                        ));
+                    }
+                }
+                cursor = end;
+            }
+            5 => {
+                cursor = cursor
+                    .checked_add(4)
+                    .filter(|&end| end <= bytes.len())
+                    .ok_or_else(|| {
+                        OpenUUError::Protocol("truncated fixed32 in control frame".into())
+                    })?;
+            }
+            3 => {
+                skip_protobuf_group(bytes, &mut cursor, field_number, 1)?;
+            }
+            4 => {
+                return Err(OpenUUError::Protocol(
+                    "unexpected protobuf end group in control frame".into(),
+                ))
+            }
+            _ => {
+                return Err(OpenUUError::Protocol(
+                    "unsupported protobuf wire type in control frame".into(),
+                ))
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -290,5 +493,100 @@ mod tests {
         assert_eq!(len, framed.len() - 4);
         let decoded = decode_control_payload(&framed[4..]).unwrap();
         assert_eq!(decoded, env);
+    }
+
+    #[test]
+    fn agent_control_field_raw_size_and_duplicates_are_rejected_before_decode() {
+        fn varint(mut value: u64) -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let mut byte = (value & 0x7f) as u8;
+                value >>= 7;
+                if value != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if value == 0 {
+                    return out;
+                }
+            }
+        }
+
+        let mut oversized = varint((80u64 << 3) | 2);
+        oversized.extend(varint((crate::agent_wire::MAX_AGENT_FRAME_LEN as u64) + 1));
+        oversized.extend(vec![0u8; crate::agent_wire::MAX_AGENT_FRAME_LEN + 1]);
+        assert!(matches!(
+            decode_control_payload(&oversized),
+            Err(OpenUUError::Protocol(_))
+        ));
+
+        let mut duplicate = varint((80u64 << 3) | 2);
+        duplicate.extend(varint(2));
+        duplicate.extend([0x08, 0x01]);
+        duplicate.extend(varint((80u64 << 3) | 2));
+        duplicate.extend(varint(2));
+        duplicate.extend([0x08, 0x01]);
+        assert!(matches!(
+            decode_control_payload(&duplicate),
+            Err(OpenUUError::Protocol(_))
+        ));
+
+        for wire_type in [0u64, 1, 5, 3] {
+            let mut invalid_wire_type = varint((80u64 << 3) | wire_type);
+            match wire_type {
+                0 => invalid_wire_type.push(0),
+                1 => invalid_wire_type.extend([0u8; 8]),
+                5 => invalid_wire_type.extend([0u8; 4]),
+                _ => {}
+            }
+            assert!(
+                matches!(
+                    decode_control_payload(&invalid_wire_type),
+                    Err(OpenUUError::Protocol(_))
+                ),
+                "field 80 with wire type {wire_type} must be rejected"
+            );
+        }
+
+        let valid_agent = crate::agent_wire::encode_agent_envelope(
+            &crate::protocol::pb::AgentMonitorEnvelope {
+                protocol_version: 1,
+                frame_id: "frame-1".into(),
+                sequence: 1,
+                subscription_id: "sub-1".into(),
+                frame: Some(pb::agent_monitor_envelope::Frame::Hello(
+                    pb::AgentMonitorHello {
+                        device_id: "observer-1".into(),
+                        host_generation: 1,
+                        supported_sources: vec![pb::AgentSourceKind::AgentSourceCodex as i32],
+                        read_only: true,
+                    },
+                )),
+            },
+        )
+        .unwrap();
+        let valid = encode_control(&pb::ControlEnvelope {
+            seq: 1,
+            payload: Some(pb::control_envelope::Payload::AgentMonitor(
+                pb::AgentMonitorEnvelope::decode(valid_agent.as_ref()).unwrap(),
+            )),
+        })
+        .unwrap();
+        assert!(decode_control_payload(&valid[4..]).is_ok());
+
+        let mut unknown_group = varint((1000u64 << 3) | 3);
+        unknown_group.extend(varint((1u64 << 3) | 0));
+        unknown_group.push(7);
+        unknown_group.extend(varint((1000u64 << 3) | 4));
+        let grouped = decode_control_payload(&unknown_group)
+            .expect("unknown group fields remain forward-compatible");
+        assert_eq!(grouped.seq, 0);
+
+        let mut mismatched_group = varint((1000u64 << 3) | 3);
+        mismatched_group.extend(varint((1001u64 << 3) | 4));
+        assert!(matches!(
+            decode_control_payload(&mismatched_group),
+            Err(OpenUUError::Protocol(_))
+        ));
     }
 }

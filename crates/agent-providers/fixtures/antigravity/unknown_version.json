@@ -1,0 +1,16 @@
+{
+  "version": "9.0.0",
+  "supported": false,
+  "observedAtMs": 1700000304000,
+  "runtime": "macos",
+  "conversationsResponse": {
+    "conversations": [
+      {
+        "conversationId": "agy-unknown-version-1",
+        "active": true,
+        "safeAlias": "unknown version task",
+        "prompt": "SECRET_AGY_VERSION_PROMPT"
+      }
+    ]
+  }
+}

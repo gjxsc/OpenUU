@@ -8,6 +8,7 @@ using System.Windows.Media;
 
 namespace OpenUU.Views;
 
+using OpenUU.AgentMonitor;
 using OpenUU.App;
 using OpenUU.Client;
 using OpenUU.Shared;
@@ -1572,6 +1573,30 @@ public partial class MainWindow : Window
         }
 
         col.Children.Add(actions);
+        if (isConn)
+        {
+            bool codingActive = AgentMonitorEntryController.Shared.IsCodingModeActiveForDevice(devId);
+            var btnCoding = new System.Windows.Controls.Button
+            {
+                Content = codingActive ? "● Coding 监控中（打开面板）" : "✦ 开启 Coding 模式监控",
+                Padding = new Thickness(10, 5, 10, 5),
+                Margin = new Thickness(0, 6, 0, 0),
+                FontSize = 11.5,
+                HorizontalAlignment = System.Windows.HorizontalAlignment.Stretch,
+                Style = (Style)FindResource("SecondaryButtonStyle")
+            };
+            btnCoding.Click += (_, _) =>
+            {
+                var dev = CurrentDev();
+                var res = AgentMonitorEntryController.Shared.StartCodingMode(dev, _state.GetSession(devId));
+                if (res.Succeeded)
+                    AgentMonitorEntryController.Shared.ShowPanel();
+                else
+                    _state.StatusLog = res.Message;
+                RebuildDeviceBookPage();
+            };
+            col.Children.Add(btnCoding);
+        }
         card.Child = col;
         return new ManagedDeviceCardRefs
         {

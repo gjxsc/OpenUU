@@ -1,0 +1,13 @@
+   Compiling openuu-core v0.12.5 (/Volumes/wjyp/yc/OpenUU/crates/openuu-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.25s
+     Running unittests src/lib.rs (target/debug/deps/openuu_core-7ac24633c8d37935)
+
+running 5 tests
+test protocol::tests::legacy_relay_feedback_and_new_echoes_are_wire_compatible ... ok
+test protocol::tests::roundtrip_video_frame ... ok
+test protocol::tests::roundtrip_audio_frame ... ok
+test protocol::tests::roundtrip_control_envelope ... ok
+test protocol::tests::agent_control_field_raw_size_and_duplicates_are_rejected_before_decode ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 191 filtered out; finished in 0.00s
+

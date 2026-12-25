@@ -22,6 +22,7 @@
   <b><a href="https://github.com/onekb/OpenUU/releases/latest">下载客户端</a></b> ·
   <b><a href="https://openuu.1kb.ren/web/">在浏览器中打开 →</a></b> ·
   <a href="#窗口独立远程">窗口独立远程</a> ·
+  <a href="#agent-监控与-coding-模式">Agent 监控</a> ·
   <a href="#手机端snug-风格触控工作台">手机端</a> ·
   <a href="#桌面端">桌面端</a> ·
   <a href="#快速上手">快速上手</a> ·
@@ -70,6 +71,43 @@ OpenUU 可以只传一个软件窗口。它按原尺寸出现在你的桌面上�
 - **剪贴板和文件跨机器互通。** 文字和图片双向同步；从公司 Mac 的访达里拖一个文件，可以直接丢进家里 Mac 上的聊天软件。
 - **单个软件的声音。** 只传这个软件的 48 kHz 立体声，可选远控期间被控端自动静音。
 - **多台设备并排。** 同时连接多台 Mac、Windows 电脑、Linux 电脑和安卓设备（含安卓多窗口应用），把它们的窗口摆在同一块屏幕上。
+
+---
+
+## Agent 监控与 Coding 模式
+
+在另一台 Mac 或 Windows 电脑上跑 AI Coding Agent 时，只为了盯任务有没有跑完、有没有卡在等待批准，一直开着整屏远控既占地方又分散注意力。
+
+OpenUU 在 macOS 与 Windows 桌面端内置了 **Agent 监控**（两端均同时支持控制端与被控端），复用已有加密信任连接，把远端编码工具的任务状态、多轮次进展和审批请求实时投影到轻量悬浮面板中。在任意已连接设备上点击 **「Coding 模式」** 即可一键开启监控。
+
+- **macOS 与 Windows 原生悬浮入口。** macOS 驻留顶部菜单栏；Windows 集成在右下角系统托盘（左键单击展开/收起面板，右键完整保留原有菜单，带待处理数字红点角标，并支持全局快捷键 `Ctrl+Shift+A`）。双端采用固定尺寸的纯净原生界面，支持浅色/深色系统主题跟随、中文输入法组词防误关与锁屏隐私遮罩。
+- **支持 13 款主流 Coding Agent（只读采集）。** macOS 与 Windows 被控端均内置 **Codex**、**Orca**、**Claude Code**、**Antigravity**、**ZCode**、**MiniMax Code**、**Kimi Code**、**Cursor**、**DeepSeek Harness**、**WorkBuddy**、**CodeBuddy**、**TRAE** 与 **T3 Code** 的本地只读采集器；其中 7 款支持在面板「来源」页一键安装/卸载只读 Hook（修改前自动备份原配置文件）。
+- **远程审批闭环与原生通知直达。** 任务进入「等待批准 / 等待回复」或「已完成」时，推送携带远端应用真实图标的系统桌面通知，点击直达对应会话。默认仅只读投影；在「授权」页按设备显式开启远程审批后，可在面板内直接提交单次批准/拒绝决定（自动解析工具选项按钮），也可点击 **「打开此应用」** 一键拉起单窗口远程接管。
+- **跨平台双向同步记事本。** 面板内置记事本，支持 macOS ↔ Windows 双向实时同步（被控端自动落盘 Markdown 镜像）；创建时可选择同步至指定被控端（仅连接一台时自动默认选中），支持 `Coding Agent → 项目 → 会话` 三级可选级联关联（允许全部不关联），一键复制仅复制正文不含标题。
+- **隐私优先，默认只读且可完全关闭。** 采集器严格以只读方式访问本地文件与 SQLite 数据库（`SQLITE_OPEN_READONLY` / `PRAGMA query_only = ON`），绝不读取提示词、回复正文、代码内容或凭证密钥。逐设备授权与远程审批均配二次确认弹窗与一键撤销，关闭 Agent 监控后即可完全恢复原有托盘/菜单栏行为。
+
+<details>
+<summary><b>支持的 13 款 Coding Agent 一览（macOS &amp; Windows 被控端）</b></summary>
+
+<br />
+
+| Coding Agent | 只读采集方式 | 一键只读 Hook 安装 | macOS / Windows |
+| :--- | :--- | :---: | :---: |
+| **Codex** | 本地 JSONL 生命周期 + 会话索引 | — | macOS & Windows |
+| **Orca** | `orca list --json` 只读 CLI | — | macOS & Windows |
+| **Claude Code** | 本地 JSONL 会话元数据 | — | macOS & Windows |
+| **Antigravity** | 本地 SQLite 元数据 + 步骤等待态检查 | 支持 | macOS & Windows |
+| **Cursor** | 本地 SQLite 元数据（`state.vscdb`） | 支持 | macOS & Windows |
+| **ZCode** | 本地 SQLite 会话元数据 | 支持 | macOS & Windows |
+| **MiniMax Code** | 本地 SQLite 运行时状态 | 支持 | macOS & Windows |
+| **Kimi Code** | 本地 JSON 会话状态 | 支持 | macOS & Windows |
+| **CodeBuddy** | 本地 JSONL 头部元数据 | 支持 | macOS & Windows |
+| **TRAE** | 本地安装/配置检测 + Hook 事件 | 支持 | macOS & Windows |
+| **DeepSeek Harness** | 本地 v2 投影缓存 JSON | — | macOS & Windows |
+| **WorkBuddy** | 本地 SQLite 会话元数据 | — | macOS & Windows |
+| **T3 Code** | 本地 SQLite 投影状态 | — | macOS & Windows |
+
+</details>
 
 ---
 
@@ -242,6 +280,7 @@ APK 通过 GitHub Releases 分发而不是应用商店，系统询问时请允�
 - **直连与中继回退。** 原生客户端并发尝试局域网 QUIC、公网 IPv6 和 IPv4 直连以及 UDP 打洞。必要时先走配置的中继，连接期间仍可切换到直连。是否允许回退到公共中继取决于用户设置。浏览器仍在收集 WebRTC 候选地址时，可以先通过已有连接接收画面，后台继续协商直连。
 - **不需要自己的服务器。** 无需注册账号，默认通过公共寻址与中继节点即可跨网连接；网页版复用同一套节点，不需要额外的 TURN 或信令服务器。如果希望全部跑在自己的基础设施上，两项服务都可以[自建](#自建私有节点)。
 - **手机端触控工作台。** iOS、Android 与手机浏览器上的 Snug 风格触控工作台，被控端在原物理屏就地适配窗口。详见[手机端](#手机端snug-风格触控工作台)。
+- **Agent 监控与 Coding 模式。** 跨 macOS / Windows 实时监控 13 款 AI Coding Agent 的任务状态与轮次，支持逐设备远程审批、原生通知直达与跨平台双向同步记事本。详见[Agent 监控](#agent-监控与-coding-模式)。
 - **跨系统快捷键。** macOS、Windows 与 Linux 之间自动映射 `Ctrl` 与 `⌘ Command`。
 - **10 种语言，稳定版与测试版通道。** 五个原生客户端（macOS、Windows、Linux、Android 与 iOS）和官网支持简体中文、繁体中文、英语、日语、韩语、德语、西班牙语、法语、葡萄牙语（巴西）和俄语，切换无需重启。网页版支持简体中文和英语。可在设置中选择 **稳定版** 或 **测试版（Beta）** 更新通道。
 - **端到端安全。** TLS 1.3 + Ed25519 信道绑定鉴权、零知识密码证明（浏览器里走 WebRTC DTLS）、连续输错密码自动封禁、信任设备白名单，以及可选的虚拟副屏隔离。

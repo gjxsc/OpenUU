@@ -7,6 +7,7 @@ using System.Windows.Threading;
 
 namespace OpenUU.App;
 
+using OpenUU.AgentMonitor;
 using OpenUU.Client;
 using OpenUU.Host;
 using OpenUU.Service;
@@ -1176,6 +1177,10 @@ public sealed class AppState : ObservableBase, IDisposable
                 }
                 case "clipboard_sync":
                 {
+                    string clipHash = evt.ContentHash ?? "";
+                    if (AgentMonitorEntryController.Shared.TryHandleIncomingSyncedNote(clipHash, evt.Text, fromHost: false))
+                        break;
+
                     var disp = System.Windows.Application.Current?.Dispatcher;
                     if (disp != null)
                     {
@@ -1185,7 +1190,7 @@ public sealed class AppState : ObservableBase, IDisposable
                             try
                             {
                                 ClipboardSync.ApplyRemoteClipboard(
-                                    evt.ContentHash ?? "",
+                                    clipHash,
                                     evt.ClipKind ?? 0,
                                     evt.Text,
                                     evt.MimeType,
@@ -1493,6 +1498,7 @@ public sealed class AppState : ObservableBase, IDisposable
     {
         if (!_sessions.TryGetValue(id, out var sess)) return;
         sess.Disconnect();
+        AgentMonitorEntryController.Shared.RemoteSessionDidDisconnect(id);
         RefreshConnectedSessionsList();
         if (SelectedSessionId == id)
             SelectedSessionId = ConnectedSessions.FirstOrDefault()?.Id;
@@ -1504,7 +1510,10 @@ public sealed class AppState : ObservableBase, IDisposable
     public void DisconnectAllClientSessions()
     {
         foreach (var s in _sessions.Values.Where(s => s.IsConnected || s.IsConnecting))
+        {
             s.Disconnect();
+            AgentMonitorEntryController.Shared.RemoteSessionDidDisconnect(s.Id);
+        }
         SelectedSessionId = null;
         RefreshConnectedSessionsList();
         if (!IsHostRunning)
@@ -1602,10 +1611,23 @@ public sealed class AppState : ObservableBase, IDisposable
             SelectedSessionId = connectedSess.Id;
             RefreshIdentitySnapshot();
             RefreshConnectedSessionsList();
+            AgentMonitorEntryController.Shared.RemoteSessionDidConnect(connectedSess.Id, remoteDevId, connectedSess.Alias);
             OnSessionStatsChanged();
+        };
+        sess.OnDisconnected = disconnectedSess =>
+        {
+            AgentMonitorEntryController.Shared.RemoteSessionDidDisconnect(disconnectedSess.Id);
+        };
+        sess.OnRemoteAppsUpdated = (srcSess, apps) =>
+        {
+            string remoteId = srcSess.Bridge.GetIdentitySnapshot()?.ActivePeerId ?? "";
+            if (!string.IsNullOrEmpty(remoteId))
+                AgentMonitorEntryController.Shared.RemoteSessionDidUpdateApps(srcSess.Id, remoteId, apps);
         };
         sess.OnRemoteClipboard = (hash, kind, text, mime, imgB64) =>
         {
+            if (AgentMonitorEntryController.Shared.TryHandleIncomingSyncedNote(hash, text, fromHost: true))
+                return;
             ClipboardSync.ApplyRemoteClipboard(hash, kind, text, mime, imgB64, sourceBridge: sess.Bridge);
         };
         sess.OnRemoteClipboardFile = EnqueueClipboardFile;
@@ -1653,6 +1675,78 @@ public sealed class AppState : ObservableBase, IDisposable
         OnPropertyChanged(nameof(IsAnyActive));
         OnPropertyChanged(nameof(SidebarSummaryText));
         StateMutated?.Invoke();
+    }
+
+    // MARK: - Agent Monitor Integration Helpers
+
+    public WanConfigModel GetCurrentWanConfigSnapshot() => CurrentWanConfigModel();
+
+    public bool SyncAgentNoteToHost(string hash, string payloadJson, string hostKey, string? hostDeviceId)
+    {
+        var connected = _sessions.Values.Where(s => s.IsConnected).ToList();
+        RemotePeerSession? target = null;
+        if (!string.IsNullOrWhiteSpace(hostDeviceId))
+        {
+            target = connected.FirstOrDefault(s =>
+                string.Equals(s.Bridge.GetIdentitySnapshot()?.ActivePeerId, hostDeviceId, StringComparison.Ordinal));
+        }
+        if (target == null && !string.IsNullOrWhiteSpace(hostKey))
+        {
+            target = connected.FirstOrDefault(s =>
+            {
+                string? pid = s.Bridge.GetIdentitySnapshot()?.ActivePeerId;
+                return !string.IsNullOrEmpty(pid) && AgentMonitorRuntimeAlias.Host(pid) == hostKey;
+            });
+        }
+        if (target == null) return false;
+        target.Bridge.SendClipboardText(hash, payloadJson);
+        return true;
+    }
+
+    public AgentMonitorRuntimeActionResult OpenRemoteDesktopForAgentMonitor(string hostKey, string? hostDeviceId)
+    {
+        var sess = FindConnectedSessionForHost(hostKey, hostDeviceId);
+        if (sess == null)
+            return AgentMonitorRuntimeActionResult.Fail("该主机当前没有已建立的远控会话，请先在设备列表连接。");
+        sess.OpenFullDesktop();
+        return AgentMonitorRuntimeActionResult.Ok("已打开远端整台桌面。");
+    }
+
+    public AgentMonitorRuntimeActionResult OpenRemoteAppForAgentMonitor(
+        string hostKey,
+        string? hostDeviceId,
+        AgentMonitorSource source,
+        string bundleId,
+        string appName
+    )
+    {
+        var sess = FindConnectedSessionForHost(hostKey, hostDeviceId);
+        if (sess == null)
+            return AgentMonitorRuntimeActionResult.Fail("该主机当前没有已建立的远控会话，请先在设备列表连接。");
+        var app = sess.RemoteApps.FirstOrDefault(a => string.Equals(a.BundleId, bundleId, StringComparison.OrdinalIgnoreCase))
+            ?? new RemoteAppSummary { BundleId = bundleId, Name = appName };
+        sess.OpenApp(app);
+        return AgentMonitorRuntimeActionResult.Ok($"已打开远端应用：{app.Name}");
+    }
+
+    private RemotePeerSession? FindConnectedSessionForHost(string hostKey, string? hostDeviceId)
+    {
+        var connected = _sessions.Values.Where(s => s.IsConnected).ToList();
+        if (!string.IsNullOrWhiteSpace(hostDeviceId))
+        {
+            var direct = connected.FirstOrDefault(s =>
+                string.Equals(s.Bridge.GetIdentitySnapshot()?.ActivePeerId, hostDeviceId, StringComparison.Ordinal));
+            if (direct != null) return direct;
+        }
+        if (!string.IsNullOrWhiteSpace(hostKey))
+        {
+            return connected.FirstOrDefault(s =>
+            {
+                string? pid = s.Bridge.GetIdentitySnapshot()?.ActivePeerId;
+                return !string.IsNullOrEmpty(pid) && AgentMonitorRuntimeAlias.Host(pid) == hostKey;
+            });
+        }
+        return null;
     }
 
     private void HandleNotificationFocus(string compositeKey)

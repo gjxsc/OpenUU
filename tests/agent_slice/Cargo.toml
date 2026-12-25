@@ -1,0 +1,12 @@
+[package]
+name = "agent-slice-tests"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+agent-monitor = { path = "../../crates/agent-monitor" }
+agent-providers = { path = "../../crates/agent-providers" }
+openuu-core = { path = "../../crates/openuu-core" }
+serde_json = "1"
+tempfile = "3"
