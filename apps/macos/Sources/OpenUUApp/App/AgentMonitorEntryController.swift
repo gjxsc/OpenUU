@@ -185,7 +185,45 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
                 appName: appName
             )
         }
+        model.onSystemNotificationEvents = { [weak self] events in
+            self?.deliverSystemNotifications(events)
+        }
         return model
+    }
+
+    private func deliverSystemNotifications(
+        _ events: [AgentMonitorSystemNotificationEvent]
+    ) {
+        guard isMonitoringEnabled else {
+            return
+        }
+        for event in events {
+            let runningApp = panelModelStorage?.runningApp(
+                for: event.source,
+                preferredHostKey: event.hostKey
+            )
+            let icon = AgentMonitorAppIconResolver.resolveIcon(
+                for: event.source,
+                remoteIconBase64: runningApp?.iconPNGBase64,
+                bundleID: runningApp?.bundleID
+            )
+            ClientNotificationManager.shared.presentAgentMonitorNotification(
+                identifier: "openuu-agent-\(event.dedupeKey)",
+                taskID: event.taskID,
+                title: event.notificationTitle,
+                subtitle: event.notificationSubtitle,
+                body: event.notificationBody,
+                icon: icon
+            )
+        }
+    }
+
+    private func handleClickedAgentMonitorNotification(taskID: String) {
+        guard isMonitoringEnabled else {
+            return
+        }
+        presentMonitoringPanel()
+        _ = panelModel.focusTaskByID(taskID)
     }
 
     private func installReadOnlyHook(
@@ -359,6 +397,10 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
 
     private func activateMonitoringIfNeeded() {
         let model = panelModel
+        ClientNotificationManager.shared.requestPermissionIfNeeded()
+        ClientNotificationManager.shared.onAgentMonitorNotificationClicked = { [weak self] taskID in
+            self?.handleClickedAgentMonitorNotification(taskID: taskID)
+        }
         startProjectionObservationIfNeeded()
         if runtimeCoordinator == nil {
             guard let hostBridge else {
@@ -735,7 +777,8 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
             AgentMonitorRunningApp(
                 bundleID: $0.bundle_id,
                 name: $0.name,
-                isInstalledOnly: $0.is_installed_only
+                isInstalledOnly: $0.is_installed_only,
+                iconPNGBase64: $0.icon_png_b64
             )
         }
         runningAppsByRemoteDeviceID[remote] = descriptors

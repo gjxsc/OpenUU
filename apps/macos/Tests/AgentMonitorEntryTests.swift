@@ -4283,6 +4283,238 @@ struct AgentMonitorEntryTests {
         }
     }
 
+    static func testAppIconsAndNativeSystemNotifications() {
+        let now = Date(timeIntervalSince1970: 1_776_000_000)
+        let baseSample = AgentMonitorSnapshot.waitingForRuntime(now: now)
+        let model = AgentMonitorPanelModel(
+            snapshot: baseSample,
+            now: now
+        )
+
+        // 1. Running app icon base64 preservation & lookup
+        let hostDeviceID = "device-macmini-01"
+        let hostKey = AgentMonitorRuntimeAlias.host(hostDeviceID)
+        model.registerHostDisplayAlias(deviceID: hostDeviceID, alias: "家里 mac mini")
+        let fakeIconB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        model.updateRunningApps(
+            deviceID: hostDeviceID,
+            apps: [
+                AgentMonitorRunningApp(
+                    bundleID: "com.google.antigravity",
+                    name: "Antigravity",
+                    isInstalledOnly: false,
+                    iconPNGBase64: fakeIconB64
+                ),
+                AgentMonitorRunningApp(
+                    bundleID: "com.stablyai.orca",
+                    name: "Orca",
+                    isInstalledOnly: false,
+                    iconPNGBase64: nil
+                ),
+            ]
+        )
+        require(
+            model.runningApp(hostKey: hostKey, source: .antigravity)?.iconPNGBase64 == fakeIconB64,
+            "runningApp must preserve remote iconPNGBase64"
+        )
+        require(
+            model.runningApp(for: .antigravity)?.iconPNGBase64 == fakeIconB64,
+            "cross-host runningApp(for:) must resolve iconPNGBase64"
+        )
+        require(
+            AgentMonitorRunningAppClassifier.canonicalBundleIDs(for: .antigravity) == ["com.google.antigravity"],
+            "canonical bundle ID for Antigravity must match"
+        )
+        require(
+            AgentMonitorRunningAppClassifier.canonicalBundleIDs(for: .orca) == ["com.stablyai.orca"],
+            "canonical bundle ID for Orca must match"
+        )
+
+        // 2. Native system notifications: suppress historical completed on initial snapshot,
+        // notify active transitions to waitingApproval & completed with explicit Agent/Project/Session.
+        var received: [AgentMonitorSystemNotificationEvent] = []
+        model.onSystemNotificationEvents = { events in
+            received.append(contentsOf: events)
+        }
+
+        let validAuth = AgentMonitorAuthorization(
+            id: "auth-notif-01",
+            deviceAlias: "家里 mac mini",
+            hostAlias: hostKey,
+            direction: .hostToObserver,
+            purpose: .statusProjection,
+            revision: 1,
+            issuedAt: now.addingTimeInterval(-300),
+            expiresAt: now.addingTimeInterval(3600),
+            scopes: ["status.read"],
+            isMuted: false,
+            revokedAt: nil,
+            revokedReason: nil,
+            runtimeRole: .observer,
+            hostDeviceID: hostDeviceID
+        )
+
+        func makeNotifTask(
+            id: String,
+            source: AgentMonitorSource,
+            project: String,
+            session: String,
+            phase: AgentMonitorPhase,
+            coverage: String = "SQLite metadata (read-only)",
+            updatedAt: Date
+        ) -> AgentMonitorTask {
+            AgentMonitorTask(
+                id: id,
+                source: source,
+                hostAlias: hostKey,
+                projectAlias: project,
+                sessionAlias: session,
+                phase: phase,
+                waitReason: phase == .waitingApproval ? .approval : nil,
+                confidence: .reported,
+                coverage: coverage,
+                observedAt: updatedAt,
+                updatedAt: updatedAt,
+                lastProgressAt: updatedAt,
+                actionable: phase == .waitingApproval,
+                stale: false,
+                resolution: .active,
+                authorizationID: validAuth.id,
+                authorizationRevision: validAuth.revision,
+                turns: [],
+                timeline: [],
+                projectLabel: project,
+                taskLabel: session
+            )
+        }
+
+        let initialCompleted = makeNotifTask(
+            id: "task-old-done",
+            source: .antigravity,
+            project: "yc",
+            session: "历史任务",
+            phase: .completed,
+            updatedAt: now.addingTimeInterval(-30)
+        )
+        let runningAgy = makeNotifTask(
+            id: "task-agy-1",
+            source: .antigravity,
+            project: "OpenUU",
+            session: "修复远程审批",
+            phase: .running,
+            updatedAt: now
+        )
+        let runningCodex = makeNotifTask(
+            id: "task-codex-1",
+            source: .codex,
+            project: "OpenUU",
+            session: "实现系统通知",
+            phase: .running,
+            updatedAt: now
+        )
+
+        let snap1 = snapshot(
+            baseSample,
+            tasks: [initialCompleted, runningAgy, runningCodex],
+            authorizations: [validAuth],
+            watermark: 10,
+            streamID: "stream-notif-1"
+        )
+        require(model.apply(snapshot: snap1, now: now))
+        require(
+            received.isEmpty,
+            "initial snapshot must NOT spam historical completed tasks"
+        )
+
+        // Transition: runningAgy -> waitingApproval, runningCodex -> completed
+        let t2 = now.addingTimeInterval(5)
+        let waitingAgy = makeNotifTask(
+            id: "task-agy-1",
+            source: .antigravity,
+            project: "OpenUU",
+            session: "修复远程审批",
+            phase: .waitingApproval,
+            coverage: "SQLite metadata (read-only) · 等待审批（执行命令）",
+            updatedAt: t2
+        )
+        let completedCodex = makeNotifTask(
+            id: "task-codex-1",
+            source: .codex,
+            project: "OpenUU",
+            session: "实现系统通知",
+            phase: .completed,
+            updatedAt: t2
+        )
+        let snap2 = snapshot(
+            baseSample,
+            tasks: [initialCompleted, waitingAgy, completedCodex],
+            authorizations: [validAuth],
+            watermark: 11,
+            streamID: "stream-notif-1"
+        )
+        require(model.apply(snapshot: snap2, now: t2))
+        require(received.count == 2, "expected 2 notifications (waitingApproval + completed), got \(received.count)")
+
+        let approvalEvent = received.first(where: { $0.kind == .waitingApproval })
+        let completedEvent = received.first(where: { $0.kind == .completed })
+        require(approvalEvent != nil, "must emit waitingApproval notification")
+        require(completedEvent != nil, "must emit completed notification")
+        require(approvalEvent?.notificationTitle == "Antigravity · 待审核")
+        require(approvalEvent?.notificationSubtitle.contains("OpenUU") == true)
+        require(approvalEvent?.notificationSubtitle.contains("家里 mac mini") == true)
+        require(approvalEvent?.notificationBody.contains("Antigravity") == true)
+        require(approvalEvent?.notificationBody.contains("OpenUU") == true)
+        require(approvalEvent?.notificationBody.contains("修复远程审批") == true)
+        require(approvalEvent?.notificationBody.contains("待审核") == true)
+        require(approvalEvent?.notificationBody.contains("等待审批（执行命令）") == true)
+
+        require(completedEvent?.notificationTitle == "Codex · 已完成")
+        require(completedEvent?.notificationBody.contains("Codex") == true)
+        require(completedEvent?.notificationBody.contains("OpenUU") == true)
+        require(completedEvent?.notificationBody.contains("实现系统通知") == true)
+        require(completedEvent?.notificationBody.contains("已完成") == true)
+
+        // Identical poll must NOT duplicate notifications
+        let t3 = now.addingTimeInterval(7)
+        let snap3 = snapshot(
+            baseSample,
+            tasks: [initialCompleted, waitingAgy, completedCodex],
+            authorizations: [validAuth],
+            watermark: 12,
+            streamID: "stream-notif-1"
+        )
+        require(model.apply(snapshot: snap3, now: t3))
+        require(received.count == 2, "repeated snapshot must not duplicate notifications")
+
+        // Muting suppresses notifications
+        model.toggleAllMuted()
+        let t4 = now.addingTimeInterval(10)
+        let completedAgy = makeNotifTask(
+            id: "task-agy-1",
+            source: .antigravity,
+            project: "OpenUU",
+            session: "修复远程审批",
+            phase: .completed,
+            updatedAt: t4
+        )
+        let snap4 = snapshot(
+            baseSample,
+            tasks: [initialCompleted, completedAgy, completedCodex],
+            authorizations: [validAuth],
+            watermark: 13,
+            streamID: "stream-notif-1"
+        )
+        require(model.apply(snapshot: snap4, now: t4))
+        require(received.count == 2, "isAllMuted must suppress system notifications")
+
+        // Unmute and test focusTaskByID
+        model.toggleAllMuted()
+        require(model.focusTaskByID("task-agy-1"), "focusTaskByID must find existing task")
+        require(model.selectedHostKey == hostKey)
+        require(model.selectedAgentSource == .antigravity)
+        require(model.selectedTaskID == "task-agy-1")
+    }
+
     static func main() {
         run("entry preferences", testEntryPreferences)
         run("menu bar routing", testMenuBarRouting)
@@ -4318,6 +4550,10 @@ struct AgentMonitorEntryTests {
         run(
             "r11 13-source wire & CLI active sessions",
             testThirteenSourceWireAndCLIActiveSessions
+        )
+        run(
+            "app icons & macOS native system notifications",
+            testAppIconsAndNativeSystemNotifications
         )
         do {
             try testSampleSanitizationAndReadOnlyActions()

@@ -14,10 +14,16 @@ final class ClientNotificationManager: NSObject, UNUserNotificationCenterDelegat
             flushPendingClickIfNeeded()
         }
     }
+    var onAgentMonitorNotificationClicked: ((_ taskID: String) -> Void)? {
+        didSet {
+            flushPendingAgentMonitorClickIfNeeded()
+        }
+    }
 
     private var hasConfiguredCenter = false
     private var hasRequestedAuthorization = false
     private var pendingClick: (compositeKey: String, fallbackAppName: String)?
+    private var pendingAgentMonitorTaskID: String?
     private let iconCacheDir: URL = {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("openuu-notif-icons", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -91,10 +97,53 @@ final class ClientNotificationManager: NSObject, UNUserNotificationCenterDelegat
         }
     }
 
+    func presentAgentMonitorNotification(
+        identifier: String,
+        taskID: String,
+        title: String,
+        subtitle: String,
+        body: String,
+        icon: NSImage?
+    ) {
+        guard isEnabled, isBundledApp else { return }
+        requestPermissionIfNeeded()
+
+        let content = UNMutableNotificationContent()
+        content.title = title
+        if !subtitle.isEmpty {
+            content.subtitle = subtitle
+        }
+        content.body = body
+        content.sound = .default
+        content.userInfo = [
+            "agent_monitor_task_id": taskID,
+        ]
+
+        if let icon, let attachment = makeIconAttachment(icon: icon, bundleID: "agent-monitor") {
+            content.attachments = [attachment]
+        }
+
+        let safeID = identifier.replacingOccurrences(of: "/", with: "_")
+        let request = UNNotificationRequest(identifier: safeID, content: content, trigger: nil)
+        OpenUULogger.shared.info("NOTIF", "presenting agent monitor notification id=\(safeID) task=\(taskID)")
+        UNUserNotificationCenter.current().add(request) { error in
+            if let error {
+                OpenUULogger.shared.warn("NOTIF", "failed to schedule agent monitor notification id=\(safeID) err=\(error.localizedDescription)")
+            }
+        }
+    }
+
     private func flushPendingClickIfNeeded() {
         guard let handler = onNotificationClicked, let pending = pendingClick else { return }
         pendingClick = nil
         handler(pending.compositeKey, pending.fallbackAppName)
+    }
+
+    private func flushPendingAgentMonitorClickIfNeeded() {
+        guard let handler = onAgentMonitorNotificationClicked,
+              let taskID = pendingAgentMonitorTaskID else { return }
+        pendingAgentMonitorTaskID = nil
+        handler(taskID)
     }
 
     private func handleClickedNotification(compositeKey: String, fallbackAppName: String) {
@@ -104,6 +153,16 @@ final class ClientNotificationManager: NSObject, UNUserNotificationCenterDelegat
             handler(compositeKey, fallbackAppName)
         } else {
             pendingClick = (compositeKey, fallbackAppName)
+        }
+    }
+
+    private func handleClickedAgentMonitorNotification(taskID: String) {
+        guard !taskID.isEmpty else { return }
+        OpenUULogger.shared.info("NOTIF", "agent monitor notification clicked task=\(taskID)")
+        if let handler = onAgentMonitorNotificationClicked {
+            handler(taskID)
+        } else {
+            pendingAgentMonitorTaskID = taskID
         }
     }
 
@@ -143,9 +202,10 @@ final class ClientNotificationManager: NSObject, UNUserNotificationCenterDelegat
             return
         }
         let userInfo = response.notification.request.content.userInfo
+        let agentMonitorTaskID = userInfo["agent_monitor_task_id"] as? String ?? ""
         let compositeKey = userInfo["bundle_id"] as? String ?? ""
         let fallbackAppName = userInfo["app_name"] as? String ?? ""
-        if !compositeKey.isEmpty {
+        if !agentMonitorTaskID.isEmpty || !compositeKey.isEmpty {
             // Synchronously mark the click on the XPC callback thread so `applicationDidBecomeActive`
             // / `applicationShouldHandleReopen` on the main thread immediately suppress OpenUU's main window.
             MainPanelCoordinator.noteNotificationClickReceivedNonisolated()
@@ -153,7 +213,9 @@ final class ClientNotificationManager: NSObject, UNUserNotificationCenterDelegat
         nonisolated(unsafe) let finish = completionHandler
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated {
-                if !compositeKey.isEmpty {
+                if !agentMonitorTaskID.isEmpty {
+                    self?.handleClickedAgentMonitorNotification(taskID: agentMonitorTaskID)
+                } else if !compositeKey.isEmpty {
                     self?.handleClickedNotification(compositeKey: compositeKey, fallbackAppName: fallbackAppName)
                 }
                 finish()

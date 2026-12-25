@@ -178,10 +178,14 @@ final class AgentMonitorPanelModel: ObservableObject {
     var sendApprovalDecisionHandler: ((AgentMonitorApprovalDecisionPayload) -> AgentMonitorRuntimeActionResult)?
     var openRemoteDesktopHandler: ((String, String?) -> AgentMonitorRuntimeActionResult)?
     var openRemoteAppHandler: ((String, String?, AgentMonitorSource, String, String) -> AgentMonitorRuntimeActionResult)?
+    var onSystemNotificationEvents: (([AgentMonitorSystemNotificationEvent]) -> Void)?
 
     private var hasAppliedDelta = false
     private var hostAuthorizationIDs: Set<String> = []
     private var observerAuthorizationIDs: Set<String> = []
+    private var establishedNotificationStreamID: String?
+    private var emittedSystemNotificationKeys: Set<String> = []
+    private var recentlyNotifiedApprovalTaskIDs: [String: Date] = [:]
 
     init(snapshot: AgentMonitorSnapshot, now: Date = Date()) {
         self.snapshot = snapshot
@@ -768,6 +772,41 @@ final class AgentMonitorPanelModel: ObservableObject {
         source: AgentMonitorSource
     ) -> AgentMonitorRunningApp? {
         runningAppsByHostSource[hostKey]?[source]
+    }
+
+    func runningApp(
+        for source: AgentMonitorSource,
+        preferredHostKey: String? = nil
+    ) -> AgentMonitorRunningApp? {
+        if let preferredHostKey,
+           let direct = runningAppsByHostSource[preferredHostKey]?[source] {
+            if let icon = direct.iconPNGBase64,
+               !icon.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return direct
+            }
+            if let withIcon = runningAppsByHostSource.values
+                .compactMap({ $0[source] })
+                .first(where: {
+                    if let icon = $0.iconPNGBase64 {
+                        return !icon.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    }
+                    return false
+                }) {
+                return withIcon
+            }
+            return direct
+        }
+        if let withIcon = runningAppsByHostSource.values
+            .compactMap({ $0[source] })
+            .first(where: {
+                if let icon = $0.iconPNGBase64 {
+                    return !icon.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }
+                return false
+            }) {
+            return withIcon
+        }
+        return runningAppsByHostSource.values.compactMap({ $0[source] }).first
     }
 
     /// CLI-only tools are considered started when they have an active session
@@ -1469,6 +1508,7 @@ final class AgentMonitorPanelModel: ObservableObject {
         if approvalItems.count > 24 {
             approvalItems.removeLast(approvalItems.count - 24)
         }
+        emitSystemNotificationIfNeeded(for: request, now: referenceTime)
         return true
     }
 
@@ -2027,6 +2067,16 @@ final class AgentMonitorPanelModel: ObservableObject {
         }
     }
 
+    @discardableResult
+    func focusTaskByID(_ taskID: String) -> Bool {
+        guard let task = snapshot.tasks.first(where: { $0.id == taskID }) else {
+            selectedSection = .tasks
+            return false
+        }
+        focusTask(task)
+        return true
+    }
+
     private func focusTask(_ task: AgentMonitorTask) {
         selectedSection = .tasks
         selectedGroup = task.group
@@ -2076,6 +2126,9 @@ final class AgentMonitorPanelModel: ObservableObject {
         observerConnectionRequestedAt = nil
         hostAuthorizationIDs.removeAll()
         observerAuthorizationIDs.removeAll()
+        establishedNotificationStreamID = nil
+        emittedSystemNotificationKeys.removeAll()
+        recentlyNotifiedApprovalTaskIDs.removeAll()
         var updated = snapshot
         updated.authorizations.removeAll { $0.runtimeRole != nil }
         updated.connection = AgentMonitorSnapshot.waitingForRuntime(now: now).connection
@@ -2680,6 +2733,9 @@ final class AgentMonitorPanelModel: ObservableObject {
         }
 
         let previousStreamID = snapshot.streamID
+        let previousTasksByID = Dictionary(
+            uniqueKeysWithValues: snapshot.tasks.map { ($0.id, $0) }
+        )
         let previousTaskIDs = Set(snapshot.tasks.map(\.id))
         let previousSelectedGroupHadTasks = snapshot.tasks.contains {
             selectedGroup.includes($0.group)
@@ -2774,6 +2830,13 @@ final class AgentMonitorPanelModel: ObservableObject {
                 || previousSelectedGroupHadTasks
         )
         ensureSelectionAvailable(clearUnread: false)
+        emitSystemNotificationsForTaskUpdate(
+            streamID: incoming.streamID,
+            previousTasksByID: previousTasksByID,
+            currentTasks: mergedTasks,
+            authorizations: mergedAuthorizations,
+            now: now
+        )
         return true
     }
 
@@ -2801,6 +2864,9 @@ final class AgentMonitorPanelModel: ObservableObject {
             }
         }
 
+        let previousTasksByID = Dictionary(
+            uniqueKeysWithValues: snapshot.tasks.map { ($0.id, $0) }
+        )
         let previousActionableIDs = Set(
             AgentMonitorActionableBadge.actionableTasks(
                 tasks: snapshot.tasks,
@@ -2918,7 +2984,235 @@ final class AgentMonitorPanelModel: ObservableObject {
             shouldSwitchWhenCurrentGroupEmpty: previousSelectedGroupHadTasks
         )
         ensureSelectionAvailable(clearUnread: false)
+        emitSystemNotificationsForTaskUpdate(
+            streamID: delta.streamID,
+            previousTasksByID: previousTasksByID,
+            currentTasks: updated.tasks,
+            authorizations: updated.authorizations,
+            now: now
+        )
         return true
+    }
+
+    // MARK: - Native System Notification Detection
+
+    private func emitSystemNotificationsForTaskUpdate(
+        streamID: String,
+        previousTasksByID: [String: AgentMonitorTask],
+        currentTasks: [AgentMonitorTask],
+        authorizations: [AgentMonitorAuthorization],
+        now: Date
+    ) {
+        guard streamID != "runtime-waiting" else {
+            return
+        }
+        let isInitialStreamSnapshot = establishedNotificationStreamID != streamID
+        establishedNotificationStreamID = streamID
+
+        guard !isAllMuted, !isScreenLocked else {
+            return
+        }
+
+        let authByID = Dictionary(
+            uniqueKeysWithValues: authorizations.map { ($0.id, $0) }
+        )
+        var events: [AgentMonitorSystemNotificationEvent] = []
+
+        for task in currentTasks {
+            guard task.resolution == .active,
+                  !mutedTaskIDs.contains(task.id) else {
+                continue
+            }
+            if let auth = authByID[task.authorizationID] {
+                guard auth.isValid(at: now), !auth.isMuted else {
+                    continue
+                }
+            }
+            let previous = previousTasksByID[task.id]
+
+            switch task.phase {
+            case .waitingApproval, .waitingInput:
+                let kind: AgentMonitorSystemNotificationKind = task.phase == .waitingApproval
+                    ? .waitingApproval
+                    : .waitingInput
+                let shouldEmit: Bool
+                if isInitialStreamSnapshot {
+                    let age = now.timeIntervalSince(task.updatedAt)
+                    shouldEmit = !task.stale && age >= -60 && age <= 15 * 60
+                } else if let previous {
+                    shouldEmit = previous.phase != task.phase
+                        || waitingNotificationFingerprint(for: task) != waitingNotificationFingerprint(for: previous)
+                } else {
+                    shouldEmit = !task.stale
+                }
+                guard shouldEmit else { continue }
+                if let lastApprovalNotifiedAt = recentlyNotifiedApprovalTaskIDs[task.id],
+                   now.timeIntervalSince(lastApprovalNotifiedAt) <= 30 {
+                    continue
+                }
+                let fingerprint = waitingNotificationFingerprint(for: task)
+                let dedupeKey = "task|\(kind.rawValue)|\(task.id)|\(fingerprint)"
+                guard recordSystemNotificationDedupeKey(dedupeKey) else {
+                    continue
+                }
+                events.append(
+                    AgentMonitorSystemNotificationEvent(
+                        dedupeKey: dedupeKey,
+                        kind: kind,
+                        taskID: task.id,
+                        hostKey: task.hostAlias,
+                        hostDisplayName: displayHostName(forHostAlias: task.hostAlias),
+                        source: task.source,
+                        projectName: task.displayProjectName,
+                        sessionName: task.displayTaskName,
+                        detailSummary: cleanedWaitingDetailSummary(task.coverage),
+                        observedAt: task.updatedAt
+                    )
+                )
+
+            case .completed:
+                guard !isInitialStreamSnapshot else {
+                    continue
+                }
+                let transitionedFromActive: Bool
+                if let previous {
+                    transitionedFromActive = previous.phase.isInProgressForCompletionNotification
+                } else {
+                    let age = now.timeIntervalSince(task.updatedAt)
+                    transitionedFromActive = age >= -60 && age <= 120
+                }
+                guard transitionedFromActive else {
+                    continue
+                }
+                let dedupeKey = "task|completed|\(task.id)|\(Int(task.updatedAt.timeIntervalSince1970))"
+                guard recordSystemNotificationDedupeKey(dedupeKey) else {
+                    continue
+                }
+                events.append(
+                    AgentMonitorSystemNotificationEvent(
+                        dedupeKey: dedupeKey,
+                        kind: .completed,
+                        taskID: task.id,
+                        hostKey: task.hostAlias,
+                        hostDisplayName: displayHostName(forHostAlias: task.hostAlias),
+                        source: task.source,
+                        projectName: task.displayProjectName,
+                        sessionName: task.displayTaskName,
+                        detailSummary: nil,
+                        observedAt: task.updatedAt
+                    )
+                )
+
+            default:
+                continue
+            }
+        }
+
+        if !events.isEmpty {
+            onSystemNotificationEvents?(events)
+        }
+    }
+
+    private func emitSystemNotificationIfNeeded(
+        for request: AgentMonitorApprovalRequest,
+        now: Date
+    ) {
+        guard !isAllMuted, !isScreenLocked else {
+            return
+        }
+        guard !isTaskMuted(request.taskID) else {
+            return
+        }
+        let dedupeKey = "approval|\(request.approvalID)"
+        guard recordSystemNotificationDedupeKey(dedupeKey) else {
+            return
+        }
+        recentlyNotifiedApprovalTaskIDs[request.taskID] = now
+
+        let matchingTask = snapshot.tasks.first(where: { $0.id == request.taskID })
+        let source = matchingTask?.source ?? .codex
+        let hostKey = matchingTask?.hostAlias ?? request.hostAlias ?? ""
+        let hostDisplayName = hostKey.isEmpty ? "" : displayHostName(forHostAlias: hostKey)
+        let projectName = matchingTask?.displayProjectName
+            ?? nonEmptyTrimmed(request.projectLabel)
+            ?? "未命名项目"
+        let sessionName = matchingTask?.displayTaskName
+            ?? nonEmptyTrimmed(request.taskLabel)
+            ?? "当前会话"
+        let detail = cleanedWaitingDetailSummary(
+            nonEmptyTrimmed(request.title) ?? nonEmptyTrimmed(request.detail) ?? request.kind.displayName
+        )
+
+        let event = AgentMonitorSystemNotificationEvent(
+            dedupeKey: dedupeKey,
+            kind: .waitingApproval,
+            taskID: request.taskID,
+            hostKey: hostKey,
+            hostDisplayName: hostDisplayName,
+            source: source,
+            projectName: projectName,
+            sessionName: sessionName,
+            detailSummary: detail,
+            observedAt: request.createdAt
+        )
+        onSystemNotificationEvents?([event])
+    }
+
+    private func waitingNotificationFingerprint(for task: AgentMonitorTask) -> String {
+        if let lastTurnID = task.turns.last?.id, !lastTurnID.isEmpty {
+            return "turn:\(lastTurnID)"
+        }
+        if let waitEventID = task.timeline.last(where: {
+            $0.kind == .waitStarted || $0.phase == .waitingApproval || $0.phase == .waitingInput
+        })?.id, !waitEventID.isEmpty {
+            return "event:\(waitEventID)"
+        }
+        if let detail = cleanedWaitingDetailSummary(task.coverage), !detail.isEmpty {
+            return "detail:\(detail)"
+        }
+        return "ts:\(Int(task.updatedAt.timeIntervalSince1970))"
+    }
+
+    private func cleanedWaitingDetailSummary(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        var text = raw
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        for separator in [" · ", " - "] {
+            if let range = text.range(of: separator),
+               text[..<range.lowerBound].lowercased().contains("read-only")
+                || text[..<range.lowerBound].lowercased().contains("sqlite") {
+                let tail = text[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !tail.isEmpty {
+                    text = tail
+                }
+            }
+        }
+        if text.lowercased() == "sqlite metadata (read-only)" {
+            return nil
+        }
+        if text.count > 80 {
+            return String(text.prefix(79)) + "…"
+        }
+        return text
+    }
+
+    private func nonEmptyTrimmed(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private func recordSystemNotificationDedupeKey(_ key: String) -> Bool {
+        if emittedSystemNotificationKeys.count >= 512 {
+            emittedSystemNotificationKeys.removeAll(keepingCapacity: true)
+        }
+        return emittedSystemNotificationKeys.insert(key).inserted
     }
 
     // MARK: - Private Reconciliation

@@ -594,12 +594,16 @@ struct AgentMonitorAgentRow: View {
                     model.openAgent(hostKey: agent.hostKey, source: agent.source)
                 }
             } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: agent.source.symbolName)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(palette.accent)
-                        .frame(width: 16)
-                        .accessibilityHidden(true)
+                let runningApp = model.runningApp(for: agent.source, preferredHostKey: agent.hostKey)
+                HStack(spacing: 8) {
+                    AgentMonitorSourceIconView(
+                        source: agent.source,
+                        iconPNGBase64: runningApp?.iconPNGBase64,
+                        bundleID: runningApp?.bundleID,
+                        size: 24,
+                        fallbackFontSize: 13,
+                        accentColor: palette.accent
+                    )
                     VStack(alignment: .leading, spacing: 2) {
                         Text(agent.displayName)
                             .font(.system(size: 12.5, weight: .semibold))
@@ -1061,12 +1065,16 @@ struct AgentMonitorHostOverview: View {
                             palette: palette
                         )
                         ForEach(host.agents) { agent in
+                            let runningApp = model.runningApp(for: agent.source, preferredHostKey: host.hostKey)
                             HStack(spacing: 7) {
-                                Image(systemName: agent.source.symbolName)
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(palette.accent)
-                                    .frame(width: 15)
-                                    .accessibilityHidden(true)
+                                AgentMonitorSourceIconView(
+                                    source: agent.source,
+                                    iconPNGBase64: runningApp?.iconPNGBase64,
+                                    bundleID: runningApp?.bundleID,
+                                    size: 18,
+                                    fallbackFontSize: 11,
+                                    accentColor: palette.accent
+                                )
                                 Text(agent.displayName)
                                     .font(.system(size: 11.5, weight: .semibold))
                                 Text("\(agent.taskCount) 个任务")
@@ -1112,11 +1120,16 @@ struct AgentMonitorAgentOverview: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 11) {
+                let runningApp = model.runningApp(for: agent.source, preferredHostKey: host.hostKey)
                 HStack(spacing: 8) {
-                    Image(systemName: agent.source.symbolName)
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(palette.accent)
-                        .accessibilityHidden(true)
+                    AgentMonitorSourceIconView(
+                        source: agent.source,
+                        iconPNGBase64: runningApp?.iconPNGBase64,
+                        bundleID: runningApp?.bundleID,
+                        size: 26,
+                        fallbackFontSize: 16,
+                        accentColor: palette.accent
+                    )
                     VStack(alignment: .leading, spacing: 2) {
                         Text(agent.displayName)
                             .font(.system(size: 14, weight: .semibold))
@@ -1534,11 +1547,16 @@ struct AgentMonitorTaskRow: View {
             }
         } label: {
             VStack(alignment: .leading, spacing: 5) {
+                let runningApp = model.runningApp(for: task.source, preferredHostKey: task.hostAlias)
                 HStack(spacing: 6) {
-                    Image(systemName: task.source.symbolName)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(palette.accent)
-                        .accessibilityHidden(true)
+                    AgentMonitorSourceIconView(
+                        source: task.source,
+                        iconPNGBase64: runningApp?.iconPNGBase64,
+                        bundleID: runningApp?.bundleID,
+                        size: 15,
+                        fallbackFontSize: 11,
+                        accentColor: palette.accent
+                    )
                     Text(task.source.displayName)
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(.secondary)
@@ -1876,11 +1894,16 @@ struct AgentMonitorTaskDetailContent: View {
                         palette: palette
                     )
                     VStack(alignment: .leading, spacing: 4) {
+                        let runningApp = model.runningApp(for: task.source, preferredHostKey: task.hostAlias)
                         HStack(spacing: 6) {
-                            Image(systemName: task.source.symbolName)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(palette.accent)
-                                .accessibilityHidden(true)
+                            AgentMonitorSourceIconView(
+                                source: task.source,
+                                iconPNGBase64: runningApp?.iconPNGBase64,
+                                bundleID: runningApp?.bundleID,
+                                size: 16,
+                                fallbackFontSize: 11,
+                                accentColor: palette.accent
+                            )
                             Text(task.source.displayName)
                                 .font(.system(size: 11.5, weight: .semibold))
                             Spacer(minLength: 4)

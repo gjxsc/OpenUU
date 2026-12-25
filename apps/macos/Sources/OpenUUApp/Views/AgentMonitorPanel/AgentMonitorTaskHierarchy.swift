@@ -4,15 +4,18 @@ struct AgentMonitorRunningApp: Equatable, Sendable {
     let bundleID: String
     let name: String
     let isInstalledOnly: Bool
+    let iconPNGBase64: String?
 
     init(
         bundleID: String,
         name: String,
-        isInstalledOnly: Bool = false
+        isInstalledOnly: Bool = false,
+        iconPNGBase64: String? = nil
     ) {
         self.bundleID = bundleID
         self.name = name
         self.isInstalledOnly = isInstalledOnly
+        self.iconPNGBase64 = iconPNGBase64
     }
 }
 
@@ -96,6 +99,39 @@ enum AgentMonitorRunningAppClassifier {
         return nil
     }
 
+    static func canonicalBundleIDs(
+        for source: AgentMonitorSource
+    ) -> [String] {
+        switch source {
+        case .codex:
+            return ["com.openai.codex"]
+        case .antigravity:
+            return ["com.google.antigravity"]
+        case .orca:
+            return ["com.stablyai.orca"]
+        case .claudeCode:
+            return [
+                "com.anthropic.claudefordesktop",
+                "ai.usemagpie.claude-desktop",
+            ]
+        case .zcode:
+            return ["dev.zcode.app"]
+        case .minimaxCode:
+            return ["com.minimax.agent.cn"]
+        case .cursor:
+            return ["com.todesktop.230313mzl4w4u92"]
+        case .workbuddy:
+            return ["com.tencent.workbuddy.mac"]
+        case .trae:
+            return [
+                "com.trae.app",
+                "cn.trae.solo.app",
+            ]
+        case .kimiCode, .deepseekHarness, .codebuddy, .t3Code:
+            return []
+        }
+    }
+
     static func preferredApp(
         for source: AgentMonitorSource,
         among apps: [AgentMonitorRunningApp]
@@ -104,35 +140,7 @@ enum AgentMonitorRunningAppClassifier {
         guard !matches.isEmpty else {
             return nil
         }
-        let canonicalBundleIDs: [String]
-        switch source {
-        case .codex:
-            canonicalBundleIDs = ["com.openai.codex"]
-        case .antigravity:
-            canonicalBundleIDs = ["com.google.antigravity"]
-        case .orca:
-            canonicalBundleIDs = ["com.stablyai.orca"]
-        case .claudeCode:
-            canonicalBundleIDs = [
-                "com.anthropic.claudefordesktop",
-                "ai.usemagpie.claude-desktop",
-            ]
-        case .zcode:
-            canonicalBundleIDs = ["dev.zcode.app"]
-        case .minimaxCode:
-            canonicalBundleIDs = ["com.minimax.agent.cn"]
-        case .cursor:
-            canonicalBundleIDs = ["com.todesktop.230313mzl4w4u92"]
-        case .workbuddy:
-            canonicalBundleIDs = ["com.tencent.workbuddy.mac"]
-        case .trae:
-            canonicalBundleIDs = [
-                "com.trae.app",
-                "cn.trae.solo.app",
-            ]
-        case .kimiCode, .deepseekHarness, .codebuddy, .t3Code:
-            canonicalBundleIDs = []
-        }
+        let canonicalBundleIDs = canonicalBundleIDs(for: source)
         for bundleID in canonicalBundleIDs {
             if let preferred = matches.first(where: {
                 $0.bundleID.caseInsensitiveCompare(bundleID) == .orderedSame

@@ -646,6 +646,15 @@ enum AgentMonitorPhase: String, Codable, Sendable {
         self == .waitingApproval || self == .waitingInput
     }
 
+    var isInProgressForCompletionNotification: Bool {
+        switch self {
+        case .loaded, .running, .waitingApproval, .waitingInput, .background:
+            return true
+        case .completed, .failed, .cancelled, .limited, .stoppedUnconfirmed, .unknown:
+            return false
+        }
+    }
+
     var group: AgentMonitorTaskGroup {
         switch self {
         case .waitingApproval, .waitingInput:
@@ -817,6 +826,60 @@ struct AgentMonitorTask: Identifiable, Codable, Equatable, Sendable {
             actions.append(.markRead)
         }
         return actions
+    }
+}
+
+// MARK: - Native System Notification Events
+
+enum AgentMonitorSystemNotificationKind: String, Equatable, Sendable {
+    case waitingApproval
+    case waitingInput
+    case completed
+
+    var stateLabel: String {
+        switch self {
+        case .waitingApproval:
+            return "待审核"
+        case .waitingInput:
+            return "等待回复"
+        case .completed:
+            return "已完成"
+        }
+    }
+}
+
+struct AgentMonitorSystemNotificationEvent: Equatable, Sendable {
+    let dedupeKey: String
+    let kind: AgentMonitorSystemNotificationKind
+    let taskID: String
+    let hostKey: String
+    let hostDisplayName: String
+    let source: AgentMonitorSource
+    let projectName: String
+    let sessionName: String
+    let detailSummary: String?
+    let observedAt: Date
+
+    var notificationTitle: String {
+        "\(source.displayName) · \(kind.stateLabel)"
+    }
+
+    var notificationSubtitle: String {
+        let trimmedHost = hostDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedHost.isEmpty {
+            return "项目：\(projectName) · \(trimmedHost)"
+        }
+        return "项目：\(projectName)"
+    }
+
+    var notificationBody: String {
+        let base = "\(source.displayName)｜项目「\(projectName)」｜会话「\(sessionName)」\(kind.stateLabel)"
+        if kind != .completed,
+           let detail = detailSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !detail.isEmpty {
+            return "\(base)：\(detail)"
+        }
+        return base
     }
 }
 

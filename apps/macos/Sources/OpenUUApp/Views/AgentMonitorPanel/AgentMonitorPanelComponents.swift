@@ -1,6 +1,125 @@
 import AppKit
 import SwiftUI
 
+@MainActor
+enum AgentMonitorAppIconResolver {
+    private static var decodedRemoteCache: [String: NSImage] = [:]
+    private static var localBundleCache: [AgentMonitorSource: NSImage?] = [:]
+    private static var explicitBundleCache: [String: NSImage?] = [:]
+
+    static func resolveIcon(
+        for source: AgentMonitorSource,
+        remoteIconBase64: String?,
+        bundleID: String? = nil
+    ) -> NSImage? {
+        if let base64 = remoteIconBase64?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !base64.isEmpty {
+            let cacheKey = "\(source.rawValue)|\(bundleID ?? "")|\(base64.count)|\(base64.prefix(24))|\(base64.suffix(24))"
+            if let cached = decodedRemoteCache[cacheKey] {
+                return cached
+            }
+            if let data = Data(base64Encoded: base64),
+               let image = NSImage(data: data),
+               image.size.width > 0,
+               image.size.height > 0 {
+                if decodedRemoteCache.count >= 64 {
+                    decodedRemoteCache.removeAll(keepingCapacity: true)
+                }
+                decodedRemoteCache[cacheKey] = image
+                return image
+            }
+        }
+
+        if let trimmedBundle = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedBundle.isEmpty {
+            if let cached = explicitBundleCache[trimmedBundle] {
+                if let cached {
+                    return cached
+                }
+            } else {
+                let resolved: NSImage?
+                if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: trimmedBundle) {
+                    resolved = NSWorkspace.shared.icon(forFile: appURL.path)
+                } else {
+                    resolved = nil
+                }
+                if explicitBundleCache.count >= 64 {
+                    explicitBundleCache.removeAll(keepingCapacity: true)
+                }
+                explicitBundleCache[trimmedBundle] = resolved
+                if let resolved {
+                    return resolved
+                }
+            }
+        }
+
+        if let cached = localBundleCache[source] {
+            return cached
+        }
+        var found: NSImage?
+        for candidate in AgentMonitorRunningAppClassifier.canonicalBundleIDs(for: source) {
+            if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: candidate) {
+                found = NSWorkspace.shared.icon(forFile: appURL.path)
+                break
+            }
+        }
+        localBundleCache[source] = found
+        return found
+    }
+}
+
+struct AgentMonitorSourceIconView: View {
+    let source: AgentMonitorSource
+    let iconPNGBase64: String?
+    let bundleID: String?
+    let size: CGFloat
+    let fallbackFontSize: CGFloat
+    let accentColor: Color
+
+    init(
+        source: AgentMonitorSource,
+        iconPNGBase64: String? = nil,
+        bundleID: String? = nil,
+        size: CGFloat = 22,
+        fallbackFontSize: CGFloat? = nil,
+        accentColor: Color
+    ) {
+        self.source = source
+        self.iconPNGBase64 = iconPNGBase64
+        self.bundleID = bundleID
+        self.size = size
+        self.fallbackFontSize = fallbackFontSize ?? max(11, size * 0.58)
+        self.accentColor = accentColor
+    }
+
+    var body: some View {
+        if let nsImage = AgentMonitorAppIconResolver.resolveIcon(
+            for: source,
+            remoteIconBase64: iconPNGBase64,
+            bundleID: bundleID
+        ) {
+            Image(nsImage: nsImage)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: size, height: size)
+                .clipShape(
+                    RoundedRectangle(
+                        cornerRadius: max(4, size * 0.22),
+                        style: .continuous
+                    )
+                )
+                .accessibilityHidden(true)
+        } else {
+            Image(systemName: source.symbolName)
+                .font(.system(size: fallbackFontSize, weight: .semibold))
+                .foregroundStyle(accentColor)
+                .frame(width: size, height: size)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
 func withOptionalMotion(_ reduceMotion: Bool, _ action: () -> Void) {
     if reduceMotion {
         action()

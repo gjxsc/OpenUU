@@ -173,12 +173,16 @@ struct AgentMonitorSourceAgentRow: View {
                 model.openOverlay(.sourceDetail(agent.source))
             }
         } label: {
+            let runningApp = model.runningApp(for: agent.source, preferredHostKey: agent.hostKey)
             HStack(spacing: 8) {
-                Image(systemName: agent.source.symbolName)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(palette.accent)
-                    .frame(width: 16)
-                    .accessibilityHidden(true)
+                AgentMonitorSourceIconView(
+                    source: agent.source,
+                    iconPNGBase64: runningApp?.iconPNGBase64,
+                    bundleID: runningApp?.bundleID,
+                    size: 20,
+                    fallbackFontSize: 12,
+                    accentColor: palette.accent
+                )
                 VStack(alignment: .leading, spacing: 1) {
                     Text(agent.displayName)
                         .font(.system(size: 12, weight: .semibold))
@@ -252,11 +256,16 @@ struct AgentMonitorSourceHealthCard: View {
             }
         } label: {
             VStack(alignment: .leading, spacing: 7) {
+                let runningApp = model.runningApp(for: health.source)
                 HStack(spacing: 7) {
-                    Image(systemName: health.source.symbolName)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(palette.accent)
-                        .accessibilityHidden(true)
+                    AgentMonitorSourceIconView(
+                        source: health.source,
+                        iconPNGBase64: runningApp?.iconPNGBase64,
+                        bundleID: runningApp?.bundleID,
+                        size: 18,
+                        fallbackFontSize: 12,
+                        accentColor: palette.accent
+                    )
                     Text(health.source.displayName)
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(.primary)
@@ -2025,12 +2034,16 @@ struct AgentMonitorHookConfigOverlay: View {
     ) -> some View {
         let status = model.hookConfigStatuses[source]
         let isInstalled = status?.isInstalled == true
+        let runningApp = model.runningApp(for: source)
         return HStack(spacing: 9) {
-            Image(systemName: source.symbolName)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(palette.accent)
-                .frame(width: 18)
-                .accessibilityHidden(true)
+            AgentMonitorSourceIconView(
+                source: source,
+                iconPNGBase64: runningApp?.iconPNGBase64,
+                bundleID: runningApp?.bundleID,
+                size: 20,
+                fallbackFontSize: 12,
+                accentColor: palette.accent
+            )
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -2104,11 +2117,16 @@ struct AgentMonitorSourceDetailOverlay: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
+            let runningApp = model.runningApp(for: source)
             HStack(spacing: 8) {
-                Image(systemName: source.symbolName)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(palette.accent)
-                    .accessibilityHidden(true)
+                AgentMonitorSourceIconView(
+                    source: source,
+                    iconPNGBase64: runningApp?.iconPNGBase64,
+                    bundleID: runningApp?.bundleID,
+                    size: 22,
+                    fallbackFontSize: 14,
+                    accentColor: palette.accent
+                )
                 Text(source.displayName)
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.primary)
