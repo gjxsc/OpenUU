@@ -1320,11 +1320,14 @@ final class AgentMonitorPanelModel: ObservableObject {
         for item in allTasks {
             for turn in item.turns {
                 if let existing = byID[turn.id] {
+                    let resolvedWaitReason: AgentMonitorWaitReason? = turn.phase.isWaitingForAction
+                        ? (turn.waitReason ?? existing.waitReason)
+                        : turn.waitReason
                     byID[turn.id] = AgentMonitorTurn(
                         id: turn.id,
                         number: max(existing.number, turn.number),
                         phase: turn.phase,
-                        waitReason: turn.waitReason ?? existing.waitReason,
+                        waitReason: resolvedWaitReason,
                         startedAt: min(existing.startedAt, turn.startedAt),
                         endedAt: turn.endedAt ?? existing.endedAt,
                         confidence: turn.confidence
@@ -1335,15 +1338,12 @@ final class AgentMonitorPanelModel: ObservableObject {
                 }
             }
         }
-        return orderedIDs.compactMap { byID[$0] }.sorted { lhs, rhs in
-            if lhs.number != rhs.number {
-                return lhs.number < rhs.number
-            }
-            if lhs.startedAt != rhs.startedAt {
-                return lhs.startedAt < rhs.startedAt
-            }
-            return lhs.id < rhs.id
-        }
+        let latestTask = allTasks.max(by: { $0.updatedAt < $1.updatedAt }) ?? task
+        return Self.reconcileSupersededTurns(
+            orderedIDs.compactMap { byID[$0] },
+            currentTaskPhase: latestTask.phase,
+            currentTaskUpdatedAt: latestTask.updatedAt
+        )
     }
 
     private func reconcileHighlightTracking(tasks: [AgentMonitorTask]) {
@@ -3469,6 +3469,80 @@ final class AgentMonitorPanelModel: ObservableObject {
 
     // MARK: - Turn & Timeline Accumulation
 
+    private static func reconcileSupersededTurns(
+        _ turns: [AgentMonitorTurn],
+        currentTaskPhase: AgentMonitorPhase,
+        currentTaskUpdatedAt: Date
+    ) -> [AgentMonitorTurn] {
+        var sorted = turns.sorted { lhs, rhs in
+            if lhs.number != rhs.number {
+                return lhs.number < rhs.number
+            }
+            if lhs.startedAt != rhs.startedAt {
+                return lhs.startedAt < rhs.startedAt
+            }
+            return lhs.id < rhs.id
+        }
+        guard !sorted.isEmpty else {
+            return sorted
+        }
+        for idx in sorted.indices {
+            let turn = sorted[idx]
+            let isSupersededByNextTurn = idx + 1 < sorted.count
+            if isSupersededByNextTurn {
+                let nextTurn = sorted[idx + 1]
+                if turn.phase.isInProgressForCompletionNotification || turn.endedAt == nil {
+                    let closedPhase: AgentMonitorPhase = turn.phase.isInProgressForCompletionNotification
+                        ? .completed
+                        : turn.phase
+                    let closedWaitReason: AgentMonitorWaitReason? = closedPhase.isWaitingForAction
+                        ? turn.waitReason
+                        : nil
+                    let closedEndedAt = turn.endedAt ?? max(turn.startedAt, nextTurn.startedAt)
+                    sorted[idx] = AgentMonitorTurn(
+                        id: turn.id,
+                        number: turn.number,
+                        phase: closedPhase,
+                        waitReason: closedWaitReason,
+                        startedAt: turn.startedAt,
+                        endedAt: closedEndedAt,
+                        confidence: turn.confidence
+                    )
+                }
+            } else {
+                let isTaskTerminal = currentTaskPhase == .completed
+                    || currentTaskPhase == .failed
+                    || currentTaskPhase == .cancelled
+                if isTaskTerminal && (turn.phase.isInProgressForCompletionNotification || turn.endedAt == nil) {
+                    let closedPhase: AgentMonitorPhase = turn.phase.isInProgressForCompletionNotification
+                        ? currentTaskPhase
+                        : turn.phase
+                    let closedEndedAt = turn.endedAt ?? max(turn.startedAt, currentTaskUpdatedAt)
+                    sorted[idx] = AgentMonitorTurn(
+                        id: turn.id,
+                        number: turn.number,
+                        phase: closedPhase,
+                        waitReason: nil,
+                        startedAt: turn.startedAt,
+                        endedAt: closedEndedAt,
+                        confidence: turn.confidence
+                    )
+                } else if !turn.phase.isWaitingForAction && turn.waitReason != nil {
+                    sorted[idx] = AgentMonitorTurn(
+                        id: turn.id,
+                        number: turn.number,
+                        phase: turn.phase,
+                        waitReason: nil,
+                        startedAt: turn.startedAt,
+                        endedAt: turn.endedAt,
+                        confidence: turn.confidence
+                    )
+                }
+            }
+        }
+        return sorted
+    }
+
     private func mergeObservedTurnsAndTimeline(
         previous: AgentMonitorTask,
         into current: inout AgentMonitorTask
@@ -3502,15 +3576,11 @@ final class AgentMonitorPanelModel: ObservableObject {
                 )
             }
         }
-        mergedTurns.sort { lhs, rhs in
-            if lhs.number != rhs.number {
-                return lhs.number < rhs.number
-            }
-            if lhs.startedAt != rhs.startedAt {
-                return lhs.startedAt < rhs.startedAt
-            }
-            return lhs.id < rhs.id
-        }
+        mergedTurns = Self.reconcileSupersededTurns(
+            mergedTurns,
+            currentTaskPhase: current.phase,
+            currentTaskUpdatedAt: current.updatedAt
+        )
         if mergedTurns.count > 64 {
             mergedTurns = Array(mergedTurns.suffix(64))
         }

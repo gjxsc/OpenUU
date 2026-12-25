@@ -233,13 +233,11 @@ final class AgentMonitorPanelController: NSObject {
         hosting.autoresizingMask = [.width, .height]
         hosting.frame = NSRect(origin: .zero, size: preferredSize)
         hosting.wantsLayer = true
-        hosting.layer?.backgroundColor = NSColor.clear.cgColor
-        hosting.layer?.isOpaque = false
-        if #unavailable(macOS 26.0) {
-            hosting.layer?.cornerRadius = AgentMonitorPanelLayout.cornerRadius
-            hosting.layer?.cornerCurve = .continuous
-            hosting.layer?.masksToBounds = true
-        }
+        hosting.layer?.backgroundColor = NSColor.white.cgColor
+        hosting.layer?.isOpaque = true
+        hosting.layer?.cornerRadius = AgentMonitorPanelLayout.cornerRadius
+        hosting.layer?.cornerCurve = .continuous
+        hosting.layer?.masksToBounds = true
 
         let glassHost = AgentMonitorPanelGlassHostView(
             frame: NSRect(origin: .zero, size: preferredSize),

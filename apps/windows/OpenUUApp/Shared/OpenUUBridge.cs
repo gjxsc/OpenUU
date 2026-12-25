@@ -22,6 +22,8 @@ public sealed unsafe class OpenUUBridge : IDisposable
     private static readonly OpenUUNativeMethods.StatusCallback StaticProbeCb = OnProbeTrampoline;
     private static readonly OpenUUNativeMethods.StatusCallback StaticDiagProgressCb = OnDiagProgressTrampoline;
     private static readonly OpenUUNativeMethods.StatusCallback StaticDiagResultCb = OnDiagResultTrampoline;
+    private static readonly OpenUUNativeMethods.AgentFrameCallback StaticAgentFrameCb = OnAgentFrameTrampoline;
+    private static readonly OpenUUNativeMethods.StatusCallback StaticAgentStatusCb = OnAgentStatusTrampoline;
 
     private IntPtr _runtime;
     private GCHandle _selfHandle;
@@ -34,6 +36,8 @@ public sealed unsafe class OpenUUBridge : IDisposable
     public Action<List<DeviceProbeResultModel>>? OnProbeResults { get; set; }
     public Action<string>? OnDiagProgress { get; set; }
     public Action<LinkDiagReportModel>? OnDiagResult { get; set; }
+    public Action<string>? OnAgentFrame { get; set; }
+    public Action<string>? OnAgentStatus { get; set; }
 
     public OpenUUBridge(string? deviceName = null, string? configDir = null)
     {
@@ -279,6 +283,264 @@ public sealed unsafe class OpenUUBridge : IDisposable
     {
         if (!_disposed && _runtime != IntPtr.Zero)
             OpenUUNativeMethods.openuu_disconnect(_runtime);
+    }
+
+    // ========================================================================
+    // Agent Monitor FFI Wrappers
+    // ========================================================================
+
+    public int AgentConfigureHost(bool enabled, Action<string>? onFrame = null)
+    {
+        if (_disposed || _runtime == IntPtr.Zero) return -1;
+        OnAgentFrame = enabled ? onFrame : null;
+        return OpenUUNativeMethods.openuu_agent_configure_host(
+            _runtime,
+            enabled,
+            enabled ? StaticAgentFrameCb : null,
+            enabled ? GCHandle.ToIntPtr(_selfHandle) : IntPtr.Zero
+        );
+    }
+
+    public int AgentConnectClient(
+        string target,
+        ushort defaultPort,
+        string pin,
+        string subscriptionId,
+        uint hostGeneration,
+        uint supportedSourcesMask,
+        Action<string>? onFrame,
+        Action<string>? onStatus
+    )
+    {
+        if (_disposed || _runtime == IntPtr.Zero) return -1;
+        OnAgentFrame = onFrame;
+        OnAgentStatus = onStatus;
+        var targetBytes = ToNullTerminatedUtf8(target);
+        var pinBytes = ToNullTerminatedUtf8(pin);
+        var subBytes = ToNullTerminatedUtf8(subscriptionId);
+        fixed (byte* pTarget = targetBytes)
+        fixed (byte* pPin = pinBytes)
+        fixed (byte* pSub = subBytes)
+        {
+            return OpenUUNativeMethods.openuu_agent_connect_client(
+                _runtime,
+                pTarget,
+                defaultPort,
+                pPin,
+                pSub,
+                hostGeneration,
+                supportedSourcesMask,
+                StaticAgentFrameCb,
+                StaticAgentStatusCb,
+                GCHandle.ToIntPtr(_selfHandle)
+            );
+        }
+    }
+
+    public int AgentAcceptHello(bool accepted, uint supportedSourcesMask, string? reasonCode = null)
+    {
+        if (_disposed || _runtime == IntPtr.Zero) return -1;
+        var reasonBytes = string.IsNullOrEmpty(reasonCode) ? null : ToNullTerminatedUtf8(reasonCode);
+        fixed (byte* pReason = reasonBytes)
+        {
+            return OpenUUNativeMethods.openuu_agent_accept_hello(_runtime, accepted, supportedSourcesMask, pReason);
+        }
+    }
+
+    public int AgentRequestSubscription(uint supportedSourcesMask, ulong ttlMs)
+    {
+        if (_disposed || _runtime == IntPtr.Zero) return -1;
+        return OpenUUNativeMethods.openuu_agent_request_subscription(_runtime, supportedSourcesMask, ttlMs);
+    }
+
+    public string? AgentPendingSubscriptionJson()
+    {
+        if (_disposed || _runtime == IntPtr.Zero) return null;
+        return TakeOwnedUtf8String(OpenUUNativeMethods.openuu_agent_pending_subscription_json(_runtime));
+    }
+
+    public int AgentApproveGrant()
+    {
+        if (_disposed || _runtime == IntPtr.Zero) return -1;
+        return OpenUUNativeMethods.openuu_agent_approve_grant(_runtime);
+    }
+
+    public int AgentApproveCodingGrant()
+    {
+        if (_disposed || _runtime == IntPtr.Zero) return -1;
+        return OpenUUNativeMethods.openuu_agent_approve_coding_grant(_runtime);
+    }
+
+    public int AgentRejectGrant(string? reasonCode = null)
+    {
+        if (_disposed || _runtime == IntPtr.Zero) return -1;
+        var reasonBytes = string.IsNullOrEmpty(reasonCode) ? null : ToNullTerminatedUtf8(reasonCode);
+        fixed (byte* pReason = reasonBytes)
+        {
+            return OpenUUNativeMethods.openuu_agent_reject_grant(_runtime, pReason);
+        }
+    }
+
+    public string? AgentPendingApprovalGrantJson()
+    {
+        if (_disposed || _runtime == IntPtr.Zero) return null;
+        return TakeOwnedUtf8String(OpenUUNativeMethods.openuu_agent_pending_approval_grant_json(_runtime));
+    }
+
+    public int AgentRequestApprovalGrant(ulong ttlMs)
+    {
+        if (_disposed || _runtime == IntPtr.Zero) return -1;
+        return OpenUUNativeMethods.openuu_agent_request_approval_grant(_runtime, ttlMs);
+    }
+
+    public int AgentApproveApprovalGrant()
+    {
+        if (_disposed || _runtime == IntPtr.Zero) return -1;
+        return OpenUUNativeMethods.openuu_agent_approve_approval_grant(_runtime);
+    }
+
+    public int AgentApproveCodingApprovalGrant()
+    {
+        if (_disposed || _runtime == IntPtr.Zero) return -1;
+        return OpenUUNativeMethods.openuu_agent_approve_coding_approval_grant(_runtime);
+    }
+
+    public int AgentRejectApprovalGrant(string? reasonCode = null)
+    {
+        if (_disposed || _runtime == IntPtr.Zero) return -1;
+        var reasonBytes = string.IsNullOrEmpty(reasonCode) ? null : ToNullTerminatedUtf8(reasonCode);
+        fixed (byte* pReason = reasonBytes)
+        {
+            return OpenUUNativeMethods.openuu_agent_reject_approval_grant(_runtime, pReason);
+        }
+    }
+
+    public int AgentRevokeGrant(string grantId, uint expectedRevision, string? reasonCode = null)
+    {
+        if (_disposed || _runtime == IntPtr.Zero || string.IsNullOrEmpty(grantId)) return -1;
+        var grantBytes = ToNullTerminatedUtf8(grantId);
+        var reasonBytes = string.IsNullOrEmpty(reasonCode) ? null : ToNullTerminatedUtf8(reasonCode);
+        fixed (byte* pGrant = grantBytes)
+        fixed (byte* pReason = reasonBytes)
+        {
+            return OpenUUNativeMethods.openuu_agent_revoke_grant(_runtime, pGrant, expectedRevision, pReason);
+        }
+    }
+
+    public string? AgentGrantsJson()
+    {
+        if (_disposed || _runtime == IntPtr.Zero) return null;
+        return TakeOwnedUtf8String(OpenUUNativeMethods.openuu_agent_grants_json(_runtime));
+    }
+
+    public int AgentSendApprovalRequestJson(string requestJson)
+    {
+        if (_disposed || _runtime == IntPtr.Zero || string.IsNullOrEmpty(requestJson)) return -1;
+        var bytes = ToNullTerminatedUtf8(requestJson);
+        fixed (byte* p = bytes)
+        {
+            return OpenUUNativeMethods.openuu_agent_send_approval_request_json(_runtime, p);
+        }
+    }
+
+    public int AgentWithdrawApprovalJson(string approvalId, string? reasonCode = null)
+    {
+        if (_disposed || _runtime == IntPtr.Zero || string.IsNullOrEmpty(approvalId)) return -1;
+        var idBytes = ToNullTerminatedUtf8(approvalId);
+        var reasonBytes = string.IsNullOrEmpty(reasonCode) ? null : ToNullTerminatedUtf8(reasonCode);
+        fixed (byte* pId = idBytes)
+        fixed (byte* pReason = reasonBytes)
+        {
+            return OpenUUNativeMethods.openuu_agent_withdraw_approval_json(_runtime, pId, pReason);
+        }
+    }
+
+    public int AgentSendApprovalDecisionJson(string decisionJson)
+    {
+        if (_disposed || _runtime == IntPtr.Zero || string.IsNullOrEmpty(decisionJson)) return -1;
+        var bytes = ToNullTerminatedUtf8(decisionJson);
+        fixed (byte* p = bytes)
+        {
+            return OpenUUNativeMethods.openuu_agent_send_approval_decision_json(_runtime, p);
+        }
+    }
+
+    public static string? AgentDecodeApprovalFrameJson(uint frameTag, byte[] frameBytes)
+    {
+        if (frameBytes == null || frameBytes.Length == 0) return null;
+        fixed (byte* p = frameBytes)
+        {
+            return TakeOwnedUtf8String(
+                OpenUUNativeMethods.openuu_agent_decode_approval_frame_json(frameTag, p, (nuint)frameBytes.Length)
+            );
+        }
+    }
+
+    public string? AgentResolveApprovalDecisionJson(string decodedDecisionJson)
+    {
+        if (_disposed || _runtime == IntPtr.Zero || string.IsNullOrEmpty(decodedDecisionJson)) return null;
+        var bytes = ToNullTerminatedUtf8(decodedDecisionJson);
+        fixed (byte* p = bytes)
+        {
+            return TakeOwnedUtf8String(
+                OpenUUNativeMethods.openuu_agent_resolve_approval_decision_json(_runtime, p)
+            );
+        }
+    }
+
+    public int AgentSendFrame(uint frameTag, byte[] frameBytes)
+    {
+        if (_disposed || _runtime == IntPtr.Zero || frameBytes == null) return -1;
+        fixed (byte* p = frameBytes)
+        {
+            return OpenUUNativeMethods.openuu_agent_send_frame(_runtime, frameTag, p, (nuint)frameBytes.Length);
+        }
+    }
+
+    public int AgentSendProjectionSnapshotJson(string snapshotJson)
+    {
+        if (_disposed || _runtime == IntPtr.Zero || string.IsNullOrEmpty(snapshotJson)) return -1;
+        var bytes = ToNullTerminatedUtf8(snapshotJson);
+        fixed (byte* p = bytes)
+        {
+            return OpenUUNativeMethods.openuu_agent_send_projection_snapshot_json(_runtime, p);
+        }
+    }
+
+    public static string? AgentDecodeProjectionFrameJson(uint frameTag, byte[] frameBytes)
+    {
+        if (frameBytes == null || frameBytes.Length == 0) return null;
+        fixed (byte* p = frameBytes)
+        {
+            return TakeOwnedUtf8String(
+                OpenUUNativeMethods.openuu_agent_decode_projection_frame_json(frameTag, p, (nuint)frameBytes.Length)
+            );
+        }
+    }
+
+    public void AgentDisconnect()
+    {
+        if (!_disposed && _runtime != IntPtr.Zero)
+            OpenUUNativeMethods.openuu_agent_disconnect(_runtime);
+    }
+
+    public string? AgentStatusJson()
+    {
+        if (_disposed || _runtime == IntPtr.Zero) return null;
+        return TakeOwnedUtf8String(OpenUUNativeMethods.openuu_agent_status_json(_runtime));
+    }
+
+    private static string? TakeOwnedUtf8String(IntPtr ptr)
+    {
+        if (ptr == IntPtr.Zero) return null;
+        try
+        {
+            return Marshal.PtrToStringUTF8(ptr);
+        }
+        finally
+        {
+            OpenUUNativeMethods.openuu_free_string(ptr);
+        }
     }
 
     public void UpdateHostDiagState(
@@ -850,6 +1112,36 @@ public sealed unsafe class OpenUUBridge : IDisposable
             var rep = JsonSerializer.Deserialize<LinkDiagReportModel>(json);
             if (rep != null)
                 bridge.OnDiagResult?.Invoke(rep);
+        }
+        catch
+        {
+        }
+    }
+
+    private static void OnAgentFrameTrampoline(IntPtr userCtx, IntPtr frameJsonUtf8)
+    {
+        var bridge = ResolveBridge(userCtx);
+        if (bridge is null || bridge._disposed || frameJsonUtf8 == IntPtr.Zero) return;
+        try
+        {
+            string? json = Marshal.PtrToStringUTF8(frameJsonUtf8);
+            if (!string.IsNullOrEmpty(json))
+                bridge.OnAgentFrame?.Invoke(json);
+        }
+        catch
+        {
+        }
+    }
+
+    private static void OnAgentStatusTrampoline(IntPtr userCtx, IntPtr statusUtf8)
+    {
+        var bridge = ResolveBridge(userCtx);
+        if (bridge is null || bridge._disposed || statusUtf8 == IntPtr.Zero) return;
+        try
+        {
+            string? status = Marshal.PtrToStringUTF8(statusUtf8);
+            if (!string.IsNullOrEmpty(status))
+                bridge.OnAgentStatus?.Invoke(status);
         }
         catch
         {

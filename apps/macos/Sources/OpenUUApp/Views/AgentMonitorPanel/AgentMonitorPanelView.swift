@@ -273,9 +273,6 @@ struct AgentMonitorSectionPicker: View {
     @ObservedObject var model: AgentMonitorPanelModel
     let palette: AgentMonitorSurfacePalette
 
-    @Namespace private var sectionSelectionNamespace
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     private var selection: Binding<AgentMonitorPanelSection> {
         Binding(
             get: { model.selectedSection },
@@ -295,79 +292,19 @@ struct AgentMonitorSectionPicker: View {
     }
 
     var body: some View {
-        if #available(macOS 26.0, *), palette.isLiquidGlassActive {
-            GlassEffectContainer(spacing: 4) {
-                HStack(spacing: 3) {
-                    ForEach(AgentMonitorPanelSection.allCases) { section in
-                        let isSelected = model.selectedSection == section
-                        Button {
-                            withOptionalMotion(reduceMotion) {
-                                model.selectSection(section)
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: section.symbolName)
-                                    .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
-                                Text(label(for: section))
-                                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
-                                    .monospacedDigit()
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
-                            }
-                            .foregroundStyle(isSelected ? Color.primary : Color.secondary)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 26)
-                            .padding(.horizontal, 6)
-                            .background {
-                                if isSelected {
-                                    Capsule()
-                                        .fill(Color.clear)
-                                        .glassEffect(.regular.interactive(), in: Capsule())
-                                        .matchedGeometryEffect(
-                                            id: "agent-monitor-section-pill",
-                                            in: sectionSelectionNamespace
-                                        )
-                                }
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .frame(maxWidth: .infinity)
-                        .contentShape(Capsule())
-                        .accessibilityLabel(Text(section.displayName))
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
-                    }
-                }
-                .padding(3)
-                .frame(height: 32)
-                .background(
-                    Capsule()
-                        .fill(palette.subtleFill)
-                )
-                .overlay(
-                    Capsule()
-                        .strokeBorder(palette.specularBorderGradient, lineWidth: palette.borderWidth)
-                )
+        Picker("面板区域", selection: selection) {
+            ForEach(AgentMonitorPanelSection.allCases) { section in
+                Label(label(for: section), systemImage: section.symbolName)
+                    .tag(section)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel("面板区域")
-            .accessibilityValue(Text(model.selectedSection.displayName))
-        } else {
-            Picker("面板区域", selection: selection) {
-                ForEach(AgentMonitorPanelSection.allCases) { section in
-                    Label(label(for: section), systemImage: section.symbolName)
-                        .tag(section)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(height: 28)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .accessibilityLabel("面板区域")
-            .accessibilityValue(Text(model.selectedSection.displayName))
         }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .frame(height: 28)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .accessibilityLabel("面板区域")
+        .accessibilityValue(Text(model.selectedSection.displayName))
     }
 }
 

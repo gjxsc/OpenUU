@@ -1611,16 +1611,13 @@ struct AgentMonitorEntryTests {
         )
         require(glassSource != nil, "must be able to inspect the panel glass source")
         require(
-            glassSource?.contains("NSGlassEffectView") == true,
-            "macOS 26+ panel must host content in native AppKit NSGlassEffectView"
+            glassSource?.contains("NSGlassEffectView") == false
+                && glassSource?.contains(".glassEffect(") == false,
+            "panel must use clean opaque native background instead of Liquid Glass"
         )
         require(
-            glassSource?.contains(".glassEffect(") == true,
-            "macOS 26+ panel must use real Liquid Glass glassEffect"
-        )
-        require(
-            glassSource?.contains("NSVisualEffectView") == true,
-            "Reduce Transparency and older macOS must keep native NSVisualEffectView fallback"
+            glassSource?.contains("NSColor.white") == true,
+            "panel must use crisp native white background in Light mode"
         )
         let controllerSource = try? String(
             contentsOfFile: panelDirectory.appendingPathComponent("AgentMonitorPanelController.swift").path,
@@ -4732,6 +4729,111 @@ struct AgentMonitorEntryTests {
         require(model.apply(snapshot: snapNext, now: t4))
         let agyAccumulated = model.sessionTurns(for: agyTask6)
         require(agyAccumulated.map(\.number) == [5, 6], "Antigravity turns must accumulate across snapshots [5, 6], got \(agyAccumulated.map(\.number))")
+
+        // 1b. Earlier waitingApproval turn must automatically close as completed when a newer turn starts
+        let agyTurn4WaitingStart = now.addingTimeInterval(-600)
+        let agyTurn5Start = now.addingTimeInterval(-120)
+        let agyTaskTurn4Waiting = AgentMonitorTask(
+            id: "task-agy-waiting-fix",
+            source: .antigravity,
+            hostAlias: hostKey,
+            projectAlias: "proj-openuu",
+            sessionAlias: "sess-agy-waiting-fix",
+            phase: .waitingApproval,
+            waitReason: .approval,
+            confidence: .reported,
+            coverage: "SQLite",
+            observedAt: agyTurn4WaitingStart,
+            updatedAt: agyTurn4WaitingStart,
+            lastProgressAt: agyTurn4WaitingStart,
+            actionable: true,
+            stale: false,
+            resolution: .active,
+            authorizationID: validAuth.id,
+            authorizationRevision: validAuth.revision,
+            turns: [
+                AgentMonitorTurn(
+                    id: "turn:n4:agy-wait",
+                    number: 4,
+                    phase: .waitingApproval,
+                    waitReason: .approval,
+                    startedAt: agyTurn4WaitingStart,
+                    endedAt: nil,
+                    confidence: .reported
+                )
+            ],
+            timeline: [],
+            projectLabel: "yc",
+            taskLabel: "Liquid Glass Effect And Notepad"
+        )
+        var snapTurn4 = mappedSnap!
+        snapTurn4.watermark = 14
+        snapTurn4.tasks = [agyTaskTurn4Waiting]
+        require(model.apply(snapshot: snapTurn4, now: agyTurn4WaitingStart))
+
+        let agyTaskTurn5Done = AgentMonitorTask(
+            id: "task-agy-waiting-fix",
+            source: .antigravity,
+            hostAlias: hostKey,
+            projectAlias: "proj-openuu",
+            sessionAlias: "sess-agy-waiting-fix",
+            phase: .completed,
+            waitReason: nil,
+            confidence: .reported,
+            coverage: "SQLite",
+            observedAt: now,
+            updatedAt: now,
+            lastProgressAt: now,
+            actionable: false,
+            stale: false,
+            resolution: .active,
+            authorizationID: validAuth.id,
+            authorizationRevision: validAuth.revision,
+            turns: [
+                AgentMonitorTurn(
+                    id: "turn:n5:agy-done",
+                    number: 5,
+                    phase: .completed,
+                    waitReason: nil,
+                    startedAt: agyTurn5Start,
+                    endedAt: now,
+                    confidence: .reported
+                )
+            ],
+            timeline: [],
+            projectLabel: "yc",
+            taskLabel: "Liquid Glass Effect And Notepad"
+        )
+        var snapTurn5 = mappedSnap!
+        snapTurn5.watermark = 15
+        snapTurn5.tasks = [agyTaskTurn5Done]
+        require(model.apply(snapshot: snapTurn5, now: now))
+        let reconciledTurns = model.sessionTurns(for: agyTaskTurn5Done)
+        require(reconciledTurns.map(\.number) == [4, 5], "reconciled turns must keep [4, 5], got \(reconciledTurns.map(\.number))")
+        require(
+            reconciledTurns[0].phase == .completed
+                && reconciledTurns[0].waitReason == nil
+                && reconciledTurns[0].endedAt == agyTurn5Start,
+            "superseded Turn 4 waitingApproval must close as completed with cleared waitReason and bounded endedAt, got phase=\(reconciledTurns[0].phase) wait=\(String(describing: reconciledTurns[0].waitReason)) endedAt=\(String(describing: reconciledTurns[0].endedAt))"
+        )
+        require(
+            reconciledTurns[1].phase == .completed && reconciledTurns[1].waitReason == nil,
+            "Turn 5 must remain completed"
+        )
+
+        // Verify Task Detail timeline section stays removed
+        let tasksViewSource = try? String(
+            contentsOfFile: URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("Sources/OpenUUApp/Views/AgentMonitorPanel/AgentMonitorPanelTasksView.swift")
+                .path,
+            encoding: .utf8
+        )
+        require(
+            tasksViewSource?.contains("title: \"时间线\"") == false,
+            "task detail timeline section must stay removed"
+        )
 
         // 2. Notepad CRUD, persistence, Host sync, completion toggle, and one-click copy text
         let tempDir = FileManager.default.temporaryDirectory

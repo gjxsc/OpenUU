@@ -1,31 +1,34 @@
 import AppKit
 import SwiftUI
 
-/// Native AppKit window-level Liquid Glass container for `AgentMonitorPanel`.
+/// Native opaque surface host for `AgentMonitorPanel`.
 ///
-/// On macOS 26+ (when Reduce Transparency is off and the screen is unlocked),
-/// this embeds the panel's `NSHostingView` inside Apple's `NSGlassEffectView`
-/// (`contentView = hostingView`) with `.clear` optical lensing, continuous
-/// corner radius, and interactive glass response (macOS 27+) — never clipping
-/// away the WindowServer optical refraction rim with `masksToBounds = true`.
-///
-/// Reduce Transparency, screen lock, and macOS < 26 cleanly fall back to
-/// native `NSVisualEffectView` (`.behindWindow`) system material.
+/// Renders a clean, crisp native white background in Light mode (and native
+/// dark window background in Dark mode) with continuous rounded corners and
+/// zero glass/blur backdrop distortion.
 @MainActor
 final class AgentMonitorPanelGlassHostView: NSView {
     private let hostedContentView: NSView
-    private var glassViewStorage: NSView?
-    private var visualEffectView: NSVisualEffectView?
-    private var lastReduceTransparency: Bool?
-    private var lastIncreaseContrast: Bool?
-    private var lastIsLocked: Bool?
 
     init(frame frameRect: NSRect, contentView: NSView) {
         self.hostedContentView = contentView
         super.init(frame: frameRect)
         autoresizingMask = [.width, .height]
+        wantsLayer = true
+        layer?.cornerRadius = AgentMonitorPanelLayout.cornerRadius
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
+
+        hostedContentView.wantsLayer = true
+        hostedContentView.autoresizingMask = [.width, .height]
+        hostedContentView.frame = bounds
+        hostedContentView.layer?.cornerRadius = AgentMonitorPanelLayout.cornerRadius
+        hostedContentView.layer?.cornerCurve = .continuous
+        hostedContentView.layer?.masksToBounds = true
+        addSubview(hostedContentView)
+
         updateAppearance(
-            reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
+            reduceTransparency: false,
             increaseContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast,
             isLocked: false
         )
@@ -42,14 +45,12 @@ final class AgentMonitorPanelGlassHostView: NSView {
 
     override func layout() {
         super.layout()
-        if let glass = glassViewStorage, glass.superview === self {
-            glass.frame = bounds
-            hostedContentView.frame = glass.bounds
-        }
-        if let vev = visualEffectView, vev.superview === self {
-            vev.frame = bounds
-            hostedContentView.frame = vev.bounds
-        }
+        hostedContentView.frame = bounds
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applySurfaceColors()
     }
 
     func updateAppearance(
@@ -57,151 +58,22 @@ final class AgentMonitorPanelGlassHostView: NSView {
         increaseContrast: Bool,
         isLocked: Bool
     ) {
-        let stateUnchanged = lastReduceTransparency == reduceTransparency
-            && lastIncreaseContrast == increaseContrast
-            && lastIsLocked == isLocked
-        if stateUnchanged && (glassViewStorage?.superview === self || visualEffectView?.superview === self) {
-            return
-        }
-        lastReduceTransparency = reduceTransparency
-        lastIncreaseContrast = increaseContrast
-        lastIsLocked = isLocked
-
-        let shouldUseNativeGlass: Bool
-        if #available(macOS 26.0, *), !reduceTransparency, !isLocked {
-            shouldUseNativeGlass = true
-        } else {
-            shouldUseNativeGlass = false
-        }
-
-        if shouldUseNativeGlass {
-            if #available(macOS 26.0, *) {
-                activateLiquidGlassHost(increaseContrast: increaseContrast)
-            }
-        } else {
-            activateVisualEffectFallback(
-                reduceTransparency: reduceTransparency,
-                increaseContrast: increaseContrast,
-                isLocked: isLocked
-            )
-        }
-        needsLayout = true
+        applySurfaceColors()
         window?.invalidateShadow()
     }
 
-    @available(macOS 26.0, *)
-    private func activateLiquidGlassHost(increaseContrast: Bool) {
-        if let vev = visualEffectView {
-            if hostedContentView.superview === vev {
-                hostedContentView.removeFromSuperview()
-            }
-            vev.removeFromSuperview()
-        }
-
-        let glassView: NSGlassEffectView
-        if let existing = glassViewStorage as? NSGlassEffectView {
-            glassView = existing
-        } else {
-            let created = NSGlassEffectView(frame: bounds)
-            created.autoresizingMask = [.width, .height]
-            glassViewStorage = created
-            glassView = created
-        }
-
-        glassView.frame = bounds
-        glassView.cornerRadius = AgentMonitorPanelLayout.cornerRadius
-        // `.clear` delivers true macOS Tahoe optical lensing & perimeter
-        // refraction rather than scaling into heavy frosted blur on a large
-        // floating panel; Increase Contrast switches to `.regular` with a
-        // subtle adaptive tint for higher legibility.
-        glassView.style = increaseContrast ? .regular : .clear
-        glassView.tintColor = increaseContrast
-            ? NSColor.windowBackgroundColor.withAlphaComponent(0.28)
-            : nil
-
-        if glassView.superview !== self {
-            addSubview(glassView)
-        }
-
-        hostedContentView.wantsLayer = true
-        hostedContentView.layer?.backgroundColor = NSColor.clear.cgColor
-        hostedContentView.layer?.isOpaque = false
-        hostedContentView.layer?.cornerRadius = 0
-        hostedContentView.layer?.masksToBounds = false
-        hostedContentView.autoresizingMask = [.width, .height]
-        hostedContentView.frame = glassView.bounds
-        if glassView.contentView !== hostedContentView {
-            hostedContentView.removeFromSuperview()
-            glassView.contentView = hostedContentView
-        }
-    }
-
-    private func activateVisualEffectFallback(
-        reduceTransparency: Bool,
-        increaseContrast: Bool,
-        isLocked: Bool
-    ) {
-        if #available(macOS 26.0, *), let glassView = glassViewStorage as? NSGlassEffectView {
-            if glassView.contentView === hostedContentView {
-                glassView.contentView = nil
-            }
-            glassView.removeFromSuperview()
-        }
-
-        let vev: NSVisualEffectView
-        if let existing = visualEffectView {
-            vev = existing
-        } else {
-            let created = NSVisualEffectView(frame: bounds)
-            created.autoresizingMask = [.width, .height]
-            created.wantsLayer = true
-            visualEffectView = created
-            vev = created
-        }
-
-        vev.frame = bounds
-        vev.blendingMode = .behindWindow
-        vev.state = .active
-        vev.layer?.cornerRadius = AgentMonitorPanelLayout.cornerRadius
-        vev.layer?.cornerCurve = .continuous
-        vev.layer?.masksToBounds = true
-        if reduceTransparency || isLocked {
-            vev.material = .windowBackground
-            vev.isEmphasized = false
-        } else {
-            vev.material = .popover
-            vev.isEmphasized = increaseContrast
-        }
-
-        if vev.superview !== self {
-            addSubview(vev)
-        }
-
-        hostedContentView.wantsLayer = true
-        hostedContentView.layer?.backgroundColor = NSColor.clear.cgColor
-        hostedContentView.layer?.isOpaque = false
-        hostedContentView.layer?.cornerRadius = AgentMonitorPanelLayout.cornerRadius
-        hostedContentView.layer?.cornerCurve = .continuous
-        hostedContentView.layer?.masksToBounds = true
-        hostedContentView.autoresizingMask = [.width, .height]
-        hostedContentView.frame = vev.bounds
-        if hostedContentView.superview !== vev {
-            hostedContentView.removeFromSuperview()
-            vev.addSubview(hostedContentView)
+    private func applySurfaceColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let bgColor = isDark ? NSColor.windowBackgroundColor : NSColor.white
+            layer?.backgroundColor = bgColor.cgColor
+            hostedContentView.layer?.backgroundColor = bgColor.cgColor
         }
     }
 }
 
-/// Native system glass surface for the Agent Monitor panel.
-///
-/// When hosted inside `AgentMonitorPanelGlassHostView` (`hostedInWindowGlass: true`),
-/// the AppKit window container already provides `NSGlassEffectView` on macOS 26+
-/// (and `NSVisualEffectView` on fallback paths), so this surface adds only the
-/// delicate directional optical specular rim without double-blurring or slapping
-/// an opaque fog layer on top of the refraction.
-///
-/// When used standalone (`hostedInWindowGlass: false`), it renders directly with
-/// SwiftUI `.glassEffect(_:in:)` on macOS 26+ and `NSVisualEffectView` otherwise.
+/// Clean opaque native panel surface (white in Light mode, native dark window
+/// background in Dark mode).
 struct AgentMonitorGlassSurface<Content: View>: View {
     let reduceTransparency: Bool
     let increaseContrast: Bool
@@ -223,150 +95,41 @@ struct AgentMonitorGlassSurface<Content: View>: View {
         self.content = content()
     }
 
-    var body: some View {
-        if #available(macOS 26.0, *), !reduceTransparency, !isLocked {
-            if hostedInWindowGlass {
-                content
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .overlay {
-                        AgentMonitorLiquidGlassRim(
-                            cornerRadius: AgentMonitorPanelLayout.cornerRadius,
-                            increaseContrast: increaseContrast
-                        )
-                    }
-            } else {
-                content
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .glassEffect(
-                        standaloneGlassStyle,
-                        in: RoundedRectangle(
-                            cornerRadius: AgentMonitorPanelLayout.cornerRadius,
-                            style: .continuous
-                        )
-                    )
-                    .overlay {
-                        AgentMonitorLiquidGlassRim(
-                            cornerRadius: AgentMonitorPanelLayout.cornerRadius,
-                            increaseContrast: increaseContrast
-                        )
-                    }
-            }
-        } else if hostedInWindowGlass {
-            content
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            ZStack {
-                AgentMonitorSystemGlassBackground(
-                    reduceTransparency: reduceTransparency,
-                    increaseContrast: increaseContrast,
-                    isLocked: isLocked
-                )
-                .ignoresSafeArea()
-
-                content
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
+    private var surfaceBackground: Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor.windowBackgroundColor
+                : NSColor.white
+        })
     }
 
-    @available(macOS 26.0, *)
-    private var standaloneGlassStyle: Glass {
+    private var outerBorderColor: Color {
         if increaseContrast {
-            return .regular
-                .tint(Color(nsColor: .windowBackgroundColor).opacity(0.28))
-                .interactive()
+            return Color(nsColor: .labelColor).opacity(0.45)
         }
-        return .clear.interactive()
+        return Color(nsColor: .separatorColor).opacity(0.65)
     }
-}
-
-/// Subtle neutral optical Fresnel edge rim that accentuates the curved glass
-/// lip of `NSGlassEffectView` (top-leading specular light catch + subtle
-/// bottom-trailing bounce reflection) without introducing any opaque fill or
-/// artificial color tint.
-struct AgentMonitorLiquidGlassRim: View {
-    let cornerRadius: CGFloat
-    let increaseContrast: Bool
-
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let topHighlight = colorScheme == .dark ? (increaseContrast ? 0.52 : 0.42) : (increaseContrast ? 0.85 : 0.78)
-        let midHighlight = colorScheme == .dark ? 0.08 : 0.16
-        let bottomBounce = colorScheme == .dark ? (increaseContrast ? 0.30 : 0.20) : (increaseContrast ? 0.48 : 0.34)
-        let outerHairline = colorScheme == .dark ? 0.16 : 0.10
-
         ZStack {
-            shape
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            Color.white.opacity(topHighlight),
-                            Color.white.opacity(midHighlight),
-                            Color.clear,
-                            Color.white.opacity(bottomBounce),
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: increaseContrast ? 1.5 : 1.0
-                )
-
-            shape
-                .inset(by: 0.75)
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            Color.white.opacity(colorScheme == .dark ? 0.16 : 0.35),
-                            Color.clear,
-                            Color.black.opacity(outerHairline),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 0.75
-                )
+            surfaceBackground
+                .ignoresSafeArea()
+            content
         }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-}
-
-/// Real macOS `NSVisualEffectView` material used as the pre-macOS 26 and
-/// Reduce Transparency fallback for the Agent Monitor panel.
-struct AgentMonitorSystemGlassBackground: NSViewRepresentable {
-    let reduceTransparency: Bool
-    let increaseContrast: Bool
-    let isLocked: Bool
-
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.autoresizingMask = [.width, .height]
-        view.wantsLayer = true
-        apply(to: view)
-        return view
-    }
-
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        apply(to: nsView)
-    }
-
-    private func apply(to view: NSVisualEffectView) {
-        view.blendingMode = .behindWindow
-        view.state = .active
-        if reduceTransparency || isLocked {
-            view.material = .windowBackground
-            view.isEmphasized = false
-        } else {
-            view.material = .popover
-            view.isEmphasized = increaseContrast
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay {
+            RoundedRectangle(
+                cornerRadius: AgentMonitorPanelLayout.cornerRadius,
+                style: .continuous
+            )
+            .strokeBorder(outerBorderColor, lineWidth: increaseContrast ? 1.5 : 1.0)
+            .allowsHitTesting(false)
         }
     }
 }
 
-/// Groups sibling interactive Liquid Glass controls in Apple's native
-/// `GlassEffectContainer` on macOS 26+ so their specular lighting harmonizes.
+/// Lightweight control grouping wrapper (no glass container needed for opaque
+/// native surfaces).
 struct AgentMonitorGlassControlGroup<Content: View>: View {
     let spacing: CGFloat
     let reduceTransparency: Bool
@@ -383,13 +146,7 @@ struct AgentMonitorGlassControlGroup<Content: View>: View {
     }
 
     var body: some View {
-        if #available(macOS 26.0, *), !reduceTransparency {
-            GlassEffectContainer(spacing: spacing) {
-                content
-            }
-        } else {
-            content
-        }
+        content
     }
 }
 
@@ -402,22 +159,15 @@ extension View {
         fallbackFill: Color? = nil,
         fallbackBorder: Color? = nil
     ) -> some View {
-        if #available(macOS 26.0, *), !palette.reduceTransparency {
-            let base: Glass = palette.increaseContrast ? .regular : .regular
-            let tinted = tint.map { base.tint($0) } ?? base
-            let configured = interactive ? tinted.interactive() : tinted
-            self.glassEffect(configured, in: Capsule())
-        } else {
-            self
-                .background(
-                    Capsule()
-                        .fill(fallbackFill ?? palette.cardFill)
-                )
-                .overlay(
-                    Capsule()
-                        .stroke(fallbackBorder ?? palette.border, lineWidth: palette.borderWidth)
-                )
-        }
+        self
+            .background(
+                Capsule()
+                    .fill(fallbackFill ?? palette.cardFill)
+            )
+            .overlay(
+                Capsule()
+                    .stroke(fallbackBorder ?? palette.border, lineWidth: palette.borderWidth)
+            )
     }
 
     @ViewBuilder
@@ -429,25 +179,15 @@ extension View {
         fallbackFill: Color? = nil,
         fallbackBorder: Color? = nil
     ) -> some View {
-        if #available(macOS 26.0, *), !palette.reduceTransparency {
-            let base: Glass = .regular
-            let tinted = tint.map { base.tint($0) } ?? base
-            let configured = interactive ? tinted.interactive() : tinted
-            self.glassEffect(
-                configured,
-                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        self
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(fallbackFill ?? palette.cardFill)
             )
-        } else {
-            self
-                .background(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .fill(fallbackFill ?? palette.cardFill)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .stroke(fallbackBorder ?? palette.border, lineWidth: palette.borderWidth)
-                )
-        }
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .stroke(fallbackBorder ?? palette.border, lineWidth: palette.borderWidth)
+            )
     }
 
     @ViewBuilder
@@ -455,25 +195,16 @@ extension View {
         prominent: Bool = false,
         palette: AgentMonitorSurfacePalette
     ) -> some View {
-        if #available(macOS 26.0, *), !palette.reduceTransparency {
-            if prominent {
-                self.buttonStyle(.glassProminent)
-            } else {
-                self.buttonStyle(.glass)
-            }
+        if prominent {
+            self.buttonStyle(.borderedProminent)
         } else {
-            if prominent {
-                self.buttonStyle(.borderedProminent)
-            } else {
-                self.buttonStyle(.bordered)
-            }
+            self.buttonStyle(.bordered)
         }
     }
 }
 
-/// Restrained semantic surface palette derived from AppKit's system colors and
-/// adaptive translucent Liquid Glass surfaces. Intentionally avoids custom
-/// brand gradients or opaque blue fills.
+/// Clean opaque semantic surface palette on a native white panel background
+/// (automatically adapting to native dark window surfaces in Dark mode).
 struct AgentMonitorSurfacePalette {
     let reduceTransparency: Bool
     let increaseContrast: Bool
@@ -483,10 +214,7 @@ struct AgentMonitorSurfacePalette {
     }
 
     var isLiquidGlassActive: Bool {
-        if #available(macOS 26.0, *), !reduceTransparency {
-            return true
-        }
-        return false
+        false
     }
 
     private static func adaptive(light: NSColor, dark: NSColor) -> Color {
@@ -495,136 +223,61 @@ struct AgentMonitorSurfacePalette {
         })
     }
 
-    /// Adaptive backdrop tint layered only on pre-macOS 26 / Reduce Transparency
-    /// fallback paths. On active macOS 26+ Liquid Glass this stays 0 so the
-    /// native `NSGlassEffectView` refraction is never flattened by a foggy wash.
     var glassTintOpacity: Double {
-        if reduceTransparency {
-            return 0.965
-        }
-        if isLiquidGlassActive {
-            return 0.0
-        }
-        return increaseContrast ? 0.46 : 0.24
+        0.0
     }
 
     var cardFill: Color {
-        if reduceTransparency {
-            return Color(nsColor: .controlBackgroundColor).opacity(0.99)
-        }
-        if isLiquidGlassActive {
-            if increaseContrast {
-                return Self.adaptive(
-                    light: NSColor.white.withAlphaComponent(0.76),
-                    dark: NSColor(white: 0.14, alpha: 0.78)
-                )
-            }
-            return Self.adaptive(
-                light: NSColor.white.withAlphaComponent(0.44),
-                dark: NSColor(white: 0.10, alpha: 0.34)
-            )
-        }
-        return Color(nsColor: .controlBackgroundColor)
-            .opacity(increaseContrast ? 0.90 : 0.64)
+        Self.adaptive(
+            light: NSColor(calibratedRed: 0.973, green: 0.980, blue: 0.988, alpha: 1.0), // #F8FAFC
+            dark: NSColor(white: 0.16, alpha: 1.0)
+        )
     }
 
     var elevatedFill: Color {
-        if reduceTransparency {
-            return Color(nsColor: .windowBackgroundColor).opacity(1.0)
-        }
-        if isLiquidGlassActive {
-            if increaseContrast {
-                return Self.adaptive(
-                    light: NSColor.white.withAlphaComponent(0.90),
-                    dark: NSColor(white: 0.14, alpha: 0.90)
-                )
-            }
-            return Self.adaptive(
-                light: NSColor.white.withAlphaComponent(0.76),
-                dark: NSColor(white: 0.13, alpha: 0.72)
-            )
-        }
-        return Color(nsColor: .windowBackgroundColor)
-            .opacity(increaseContrast ? 0.92 : 0.80)
+        Self.adaptive(
+            light: NSColor.white,
+            dark: NSColor(white: 0.19, alpha: 1.0)
+        )
     }
 
     var subtleFill: Color {
-        if reduceTransparency {
-            return Color(nsColor: .unemphasizedSelectedContentBackgroundColor)
-                .opacity(increaseContrast ? 0.82 : 0.60)
-        }
-        if isLiquidGlassActive {
-            return Self.adaptive(
-                light: NSColor.white.withAlphaComponent(increaseContrast ? 0.58 : 0.28),
-                dark: NSColor.white.withAlphaComponent(increaseContrast ? 0.20 : 0.09)
-            )
-        }
-        return Color(nsColor: .unemphasizedSelectedContentBackgroundColor)
-            .opacity(increaseContrast ? 0.68 : 0.42)
+        Self.adaptive(
+            light: NSColor(calibratedRed: 0.945, green: 0.961, blue: 0.976, alpha: 1.0), // #F1F5F9
+            dark: NSColor(white: 0.21, alpha: 1.0)
+        )
     }
 
     var selectedFill: Color {
-        accent.opacity(increaseContrast ? 0.28 : 0.18)
+        accent.opacity(increaseContrast ? 0.24 : 0.12)
     }
 
     var border: Color {
         if increaseContrast {
-            return Color(nsColor: .labelColor).opacity(0.42)
+            return Color(nsColor: .labelColor).opacity(0.45)
         }
-        if isLiquidGlassActive {
-            return Self.adaptive(
-                light: NSColor.white.withAlphaComponent(0.58),
-                dark: NSColor.white.withAlphaComponent(0.18)
-            )
-        }
-        return Color(nsColor: .separatorColor).opacity(0.78)
+        return Self.adaptive(
+            light: NSColor(calibratedRed: 0.886, green: 0.910, blue: 0.941, alpha: 1.0), // #E2E8F0
+            dark: NSColor(white: 0.28, alpha: 1.0)
+        )
     }
 
     var strongBorder: Color {
         if increaseContrast {
             return Color(nsColor: .labelColor).opacity(0.65)
         }
-        if isLiquidGlassActive {
-            return Self.adaptive(
-                light: NSColor.white.withAlphaComponent(0.78),
-                dark: NSColor.white.withAlphaComponent(0.30)
-            )
-        }
-        return Color(nsColor: .separatorColor).opacity(0.95)
-    }
-
-    var divider: Color {
-        if increaseContrast || reduceTransparency || !isLiquidGlassActive {
-            return border
-        }
         return Self.adaptive(
-            light: NSColor.black.withAlphaComponent(0.09),
-            dark: NSColor.white.withAlphaComponent(0.14)
+            light: NSColor(calibratedRed: 0.796, green: 0.835, blue: 0.882, alpha: 1.0), // #CBD5E1
+            dark: NSColor(white: 0.36, alpha: 1.0)
         )
     }
 
+    var divider: Color {
+        border
+    }
+
     var specularBorderGradient: LinearGradient {
-        if isLiquidGlassActive && !increaseContrast {
-            return LinearGradient(
-                colors: [
-                    Self.adaptive(
-                        light: NSColor.white.withAlphaComponent(0.76),
-                        dark: NSColor.white.withAlphaComponent(0.28)
-                    ),
-                    Self.adaptive(
-                        light: NSColor.white.withAlphaComponent(0.22),
-                        dark: NSColor.white.withAlphaComponent(0.07)
-                    ),
-                    Self.adaptive(
-                        light: NSColor.white.withAlphaComponent(0.42),
-                        dark: NSColor.white.withAlphaComponent(0.15)
-                    ),
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-        }
-        return LinearGradient(
+        LinearGradient(
             colors: [border, border],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
@@ -636,7 +289,7 @@ struct AgentMonitorSurfacePalette {
     }
 
     var overlayDim: Color {
-        Color.black.opacity(increaseContrast ? 0.56 : 0.30)
+        Color.black.opacity(increaseContrast ? 0.56 : 0.32)
     }
 
     var statusNeutral: Color {

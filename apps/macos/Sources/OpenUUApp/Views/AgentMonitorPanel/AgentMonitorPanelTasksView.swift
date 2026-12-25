@@ -1028,7 +1028,7 @@ struct AgentMonitorTaskSessionGroupView: View {
             .accessibilityLabel(Text(accessibilityText))
             .accessibilityAddTraits(.isButton)
             .accessibilityAddTraits(isSelected ? .isSelected : [])
-            .accessibilityHint(Text("查看该会话的状态、详情与时间线"))
+            .accessibilityHint(Text("查看该会话的状态、详情与轮次"))
             .help("查看会话详情")
         }
     }
@@ -1213,7 +1213,7 @@ struct AgentMonitorAgentOverview: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                Text("仅展示任务状态、项目/任务名、阶段与时间线；不读取提示词、回复、完整会话或文件路径。")
+                Text("仅展示任务状态、项目/任务名、阶段与轮次；不读取提示词、回复、完整会话或文件路径。")
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1702,8 +1702,8 @@ struct AgentMonitorTaskRow: View {
         .accessibilityValue(Text(task.confidence.displayName))
         .accessibilityAddTraits(.isButton)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .accessibilityHint(Text("按下可查看项目/任务名、阶段、轮次与时间线"))
-        .help("查看任务安全别名、阶段、轮次与时间线")
+        .accessibilityHint(Text("按下可查看项目/任务名、阶段与轮次"))
+        .help("查看任务安全别名、阶段与轮次")
     }
 }
 
@@ -1723,7 +1723,7 @@ struct AgentMonitorTaskDetailView: View {
                 AgentMonitorEmptyStateView(
                     icon: "rectangle.text.magnifyingglass",
                     title: "未选择任务",
-                    message: "从左侧列表选择一个任务，查看来源、主机、轮次与时间线；这里不会显示提示词、回复、命令或路径。",
+                    message: "从左侧列表选择一个任务，查看来源、主机与轮次；这里不会显示提示词、回复、命令或路径。",
                     palette: palette
                 )
             }
@@ -2075,40 +2075,6 @@ struct AgentMonitorTaskDetailContent: View {
                             )
                             .accessibilityElement(children: .combine)
                             .accessibilityLabel(Text("第 \(turn.number) 轮，\(turn.phase.displayName)，等待分类\(turn.waitReason?.displayName ?? "无")，可信度\(turn.confidence.displayName)"))
-                        }
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 7) {
-                    AgentMonitorDetailSectionHeader(
-                        title: "时间线",
-                        count: task.timeline.count,
-                        palette: palette
-                    )
-                    if task.timeline.isEmpty {
-                        Text("暂无来源报告的状态变化。")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(task.timeline.sorted { $0.timestamp > $1.timestamp }) { event in
-                            HStack(alignment: .top, spacing: 8) {
-                                Circle()
-                                    .fill(agentPhaseColor(event.phase ?? .unknown, palette: palette))
-                                    .frame(width: 6, height: 6)
-                                    .padding(.top, 4)
-                                    .accessibilityHidden(true)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(event.title)
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundStyle(.primary)
-                                    Text("\(AgentMonitorRelativeTime.string(from: event.timestamp, to: model.referenceTime)) · \(event.timestamp.formatted(date: .omitted, time: .shortened)) · \(event.confidence.displayName)")
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer(minLength: 0)
-                            }
-                            .accessibilityElement(children: .combine)
-                            .accessibilityLabel(Text("\(event.title)，\(AgentMonitorRelativeTime.string(from: event.timestamp, to: model.referenceTime))，\(event.confidence.displayName)"))
                         }
                     }
                 }
