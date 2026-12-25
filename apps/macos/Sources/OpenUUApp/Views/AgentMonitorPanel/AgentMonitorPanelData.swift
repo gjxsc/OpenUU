@@ -922,6 +922,7 @@ enum AgentMonitorTurnNumberCodec {
 // MARK: - Agent Monitor Notepad (Project & Session Scoped, Host-Synced)
 
 enum AgentMonitorNoteScope: String, Codable, Equatable, Sendable, CaseIterable, Identifiable {
+    case general
     case project
     case session
 
@@ -929,6 +930,7 @@ enum AgentMonitorNoteScope: String, Codable, Equatable, Sendable, CaseIterable, 
 
     var displayName: String {
         switch self {
+        case .general: return "未关联"
         case .project: return "项目"
         case .session: return "会话"
         }
@@ -936,6 +938,7 @@ enum AgentMonitorNoteScope: String, Codable, Equatable, Sendable, CaseIterable, 
 
     var symbolName: String {
         switch self {
+        case .general: return "note.text"
         case .project: return "folder"
         case .session: return "bubble.left.and.text.bubble.right"
         }
@@ -1012,28 +1015,34 @@ struct AgentMonitorNote: Identifiable, Codable, Equatable, Sendable {
         self.syncedToHostAt = syncedToHostAt
     }
 
-    var targetDisplayLabel: String {
-        switch scope {
-        case .project:
-            return "项目：\(projectName)"
-        case .session:
-            if let sessionName, !sessionName.isEmpty {
-                return "\(projectName) · \(sessionName)"
-            }
-            return "项目：\(projectName)"
+    var hasSyncTargetHost: Bool {
+        !hostKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !(hostDeviceID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    var associationSummaryParts: [String] {
+        var parts: [String] = []
+        if let source {
+            parts.append(source.displayName)
         }
+        let cleanProject = projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanProject.isEmpty {
+            parts.append(cleanProject)
+        }
+        if let cleanSession = sessionName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !cleanSession.isEmpty {
+            parts.append(cleanSession)
+        }
+        return parts
+    }
+
+    var targetDisplayLabel: String {
+        let parts = associationSummaryParts
+        return parts.isEmpty ? "未关联" : parts.joined(separator: " · ")
     }
 
     var copyableText: String {
-        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedTitle.isEmpty {
-            return trimmedContent
-        }
-        if trimmedContent.isEmpty {
-            return trimmedTitle
-        }
-        return "\(trimmedTitle)\n\n\(trimmedContent)"
+        content.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -1155,7 +1164,7 @@ enum AgentMonitorNoteStore {
         let root = baseDirectory ?? defaultFileURL
             .deletingLastPathComponent()
             .appendingPathComponent("notes-synced", isDirectory: true)
-        let safeProject = sanitizeFilenameComponent(note.projectName, fallback: "project")
+        let safeProject = sanitizeFilenameComponent(note.projectName, fallback: "general")
         let safeID = sanitizeFilenameComponent(note.id, fallback: "note")
         let projectDir = root.appendingPathComponent(safeProject, isDirectory: true)
         try? FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
@@ -1164,14 +1173,20 @@ enum AgentMonitorNoteStore {
         var lines: [String] = [
             "# \(note.title.isEmpty ? note.targetDisplayLabel : note.title)",
             "",
-            "- 范围：\(note.scope.displayName)",
-            "- 项目：\(note.projectName)",
         ]
-        if let sessionName = note.sessionName, !sessionName.isEmpty {
-            lines.append("- 会话：\(sessionName)")
-        }
         if let source = note.source {
             lines.append("- Coding Agent：\(source.displayName)")
+        }
+        let cleanProject = note.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanProject.isEmpty {
+            lines.append("- 项目：\(cleanProject)")
+        }
+        if let sessionName = note.sessionName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !sessionName.isEmpty {
+            lines.append("- 会话：\(sessionName)")
+        }
+        if note.associationSummaryParts.isEmpty {
+            lines.append("- 关联：未关联")
         }
         lines.append("- 状态：\(statusText)")
         lines.append("")

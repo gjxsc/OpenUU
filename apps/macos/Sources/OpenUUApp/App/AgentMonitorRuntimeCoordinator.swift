@@ -1185,7 +1185,10 @@ final class AgentMonitorRuntimeCoordinator {
             return
         }
         lastProjectionTaskCount = count
-        model.reportRuntimeInfo("已同步真实任务状态投影：\(count) 个任务。")
+        OpenUULogger.shared.debug(
+            "AGENT",
+            "projection_synced tasks=\(count)"
+        )
     }
 
     private func hasRevokedObserverProjectionGrant() -> Bool {

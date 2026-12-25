@@ -205,7 +205,9 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
         hostKey: String,
         hostDeviceID: String?
     ) -> Bool {
-        guard let payloadJSON = envelope.encodedJSON else {
+        let hasTarget = !hostKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !(hostDeviceID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        guard hasTarget, let payloadJSON = envelope.encodedJSON else {
             return false
         }
         let hash = "\(AgentMonitorNoteSyncEnvelope.hashPrefix)\(envelope.noteID):\(envelope.sentAtMS)"

@@ -3233,7 +3233,7 @@ final class OpenUUAppDelegate: NSObject, NSApplicationDelegate {
                           }) {
                     target = matched
                 } else {
-                    target = connected.first
+                    target = nil
                 }
                 guard let target else { return false }
                 target.bridge.sendClipboardText(hash: hash, text: payloadJSON)

@@ -23,12 +23,22 @@ enum AgentMonitorPanelDismissReason: Equatable {
 @MainActor
 final class AgentMonitorPanel: NSPanel {
     var onEscapeRequest: (() -> Void)?
+    var lockedPanelSize: CGSize?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
     override func cancelOperation(_ sender: Any?) {
         onEscapeRequest?()
+    }
+
+    override func setFrame(_ frameRect: NSRect, display flag: Bool) {
+        if let locked = lockedPanelSize,
+           abs(frameRect.width - locked.width) > 0.5 || abs(frameRect.height - locked.height) > 0.5 {
+            super.setFrame(NSRect(origin: frameRect.origin, size: locked), display: flag)
+            return
+        }
+        super.setFrame(frameRect, display: flag)
     }
 }
 
@@ -38,7 +48,9 @@ final class AgentMonitorPanelController: NSObject {
     private let inputModality = AgentMonitorInputModality()
 
     private(set) var panel: AgentMonitorPanel?
+    private var glassHostView: AgentMonitorPanelGlassHostView?
     private var hostingView: NSHostingView<AgentMonitorPanelRootView>?
+    private var panelStateCancellable: AnyCancellable?
     private var localEventMonitor: Any?
     private var globalEventMonitor: Any?
     private var clockTimer: Timer?
@@ -126,10 +138,12 @@ final class AgentMonitorPanelController: NSObject {
         panel.animationBehavior = reduceMotion ? .none : .utilityWindow
 
         model.handlePanelBecameVisible()
+        syncGlassHostAppearance()
         installLocalEventMonitorIfNeeded()
         installGlobalEventMonitorIfNeeded()
         panel.orderFrontRegardless()
         panel.makeKey()
+        panel.invalidateShadow()
         onVisibilityChanged?(true)
     }
 
@@ -221,13 +235,41 @@ final class AgentMonitorPanelController: NSObject {
         hosting.wantsLayer = true
         hosting.layer?.backgroundColor = NSColor.clear.cgColor
         hosting.layer?.isOpaque = false
-        hosting.layer?.cornerRadius = AgentMonitorPanelLayout.cornerRadius
-        hosting.layer?.cornerCurve = .continuous
-        hosting.layer?.masksToBounds = true
-        panel.contentView = hosting
+        if #unavailable(macOS 26.0) {
+            hosting.layer?.cornerRadius = AgentMonitorPanelLayout.cornerRadius
+            hosting.layer?.cornerCurve = .continuous
+            hosting.layer?.masksToBounds = true
+        }
+
+        let glassHost = AgentMonitorPanelGlassHostView(
+            frame: NSRect(origin: .zero, size: preferredSize),
+            contentView: hosting
+        )
+        glassHost.updateAppearance(
+            reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
+            increaseContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast,
+            isLocked: model.isScreenLocked
+        )
+        panel.contentView = glassHost
+        glassHostView = glassHost
         hostingView = hosting
         self.panel = panel
+        panelStateCancellable = model.$isScreenLocked
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.syncGlassHostAppearance()
+                }
+            }
         return panel
+    }
+
+    private func syncGlassHostAppearance() {
+        glassHostView?.updateAppearance(
+            reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
+            increaseContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast,
+            isLocked: model.isScreenLocked
+        )
     }
 
     private func reposition(panel: AgentMonitorPanel, anchorRectOnScreen: CGRect?) {
@@ -246,18 +288,27 @@ final class AgentMonitorPanelController: NSObject {
             fallbackAnchor = CGRect(x: 0, y: 0, width: 24, height: 24)
         }
         let anchor = anchorRectOnScreen ?? fallbackAnchor
-        guard let geometry = AgentMonitorPanelLayout.screenGeometry(for: anchor, screens: geometries) else {
-            panel.setFrame(
-                NSRect(origin: panel.frame.origin, size: AgentMonitorPanelLayout.preferredSize),
-                display: true
+        let target: CGRect
+        if let geometry = AgentMonitorPanelLayout.screenGeometry(for: anchor, screens: geometries) {
+            target = AgentMonitorPanelLayout.targetFrame(
+                anchorRect: anchor,
+                visibleFrame: geometry.visibleFrame
             )
-            return
+        } else {
+            target = CGRect(
+                origin: panel.frame.origin,
+                size: AgentMonitorPanelLayout.preferredSize
+            )
         }
-        let target = AgentMonitorPanelLayout.targetFrame(
-            anchorRect: anchor,
-            visibleFrame: geometry.visibleFrame
-        )
+        panel.lockedPanelSize = target.size
+        panel.minSize = target.size
+        panel.maxSize = target.size
+        panel.contentMinSize = target.size
+        panel.contentMaxSize = target.size
         panel.setFrame(target, display: true)
+        let contentBounds = NSRect(origin: .zero, size: target.size)
+        glassHostView?.frame = contentBounds
+        hostingView?.frame = contentBounds
     }
 
     private func repositionIfVisible() {
@@ -410,6 +461,7 @@ final class AgentMonitorPanelController: NSObject {
                 NSWorkspace.sessionDidResignActiveNotification,
                 NSWorkspace.sessionDidBecomeActiveNotification,
                 NSWorkspace.activeSpaceDidChangeNotification,
+                NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
             ] {
                 workspaceCenter.addObserver(
                     self,
@@ -501,6 +553,8 @@ final class AgentMonitorPanelController: NSObject {
             applyScreenLocked(currentScreenIsLocked())
         case NSWorkspace.activeSpaceDidChangeNotification:
             repositionIfVisible()
+        case NSWorkspace.accessibilityDisplayOptionsDidChangeNotification:
+            syncGlassHostAppearance()
         default:
             break
         }

@@ -1264,14 +1264,18 @@ struct AgentMonitorTaskFilterBar: View {
             .padding(.vertical, 5)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(palette.cardFill)
+                    .fill(palette.subtleFill)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(
-                        searchFocused ? palette.accent : palette.border,
-                        lineWidth: searchFocused ? 2 : palette.borderWidth
-                    )
+                Group {
+                    if searchFocused {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(palette.accent, lineWidth: 2)
+                    } else {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(palette.specularBorderGradient, lineWidth: palette.borderWidth)
+                    }
+                }
             )
             .frame(maxWidth: .infinity)
 
@@ -1298,15 +1302,14 @@ struct AgentMonitorTaskFilterBar: View {
                 )
                 .font(.system(size: 11.5))
                 .lineLimit(1)
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 5)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(palette.cardFill)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(palette.border, lineWidth: palette.borderWidth)
+                .agentLiquidGlassCapsule(
+                    palette: palette,
+                    interactive: true,
+                    tint: model.sourceFilter != nil ? palette.accent.opacity(0.20) : nil,
+                    fallbackFill: palette.cardFill,
+                    fallbackBorder: palette.border
                 )
             }
             .menuStyle(.borderlessButton)
@@ -1322,18 +1325,14 @@ struct AgentMonitorTaskFilterBar: View {
                     systemImage: model.unreadOnly ? "checkmark.circle.fill" : "circle"
                 )
                 .font(.system(size: 11.5))
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 5)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(model.unreadOnly ? palette.selectedFill : palette.cardFill)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(
-                            model.unreadOnly ? palette.accent : palette.border,
-                            lineWidth: palette.borderWidth
-                        )
+                .agentLiquidGlassCapsule(
+                    palette: palette,
+                    interactive: true,
+                    tint: model.unreadOnly ? palette.accent.opacity(0.24) : nil,
+                    fallbackFill: model.unreadOnly ? palette.selectedFill : palette.cardFill,
+                    fallbackBorder: model.unreadOnly ? palette.accent : palette.border
                 )
             }
             .buttonStyle(.plain)
@@ -1354,27 +1353,32 @@ struct AgentMonitorGroupTabs: View {
     }
 
     var body: some View {
-        HStack(spacing: 6) {
-            ForEach(AgentMonitorTaskGroup.allCases) { group in
-                AgentMonitorGroupTabButton(
-                    group: group,
-                    count: model.count(for: group),
-                    isSelected: model.selectedGroup == group,
-                    palette: palette
-                ) {
-                    withOptionalMotion(reduceMotion) {
-                        model.selectGroup(group)
+        AgentMonitorGlassControlGroup(
+            spacing: 6,
+            reduceTransparency: palette.reduceTransparency
+        ) {
+            HStack(spacing: 6) {
+                ForEach(AgentMonitorTaskGroup.allCases) { group in
+                    AgentMonitorGroupTabButton(
+                        group: group,
+                        count: model.count(for: group),
+                        isSelected: model.selectedGroup == group,
+                        palette: palette
+                    ) {
+                        withOptionalMotion(reduceMotion) {
+                            model.selectGroup(group)
+                        }
                     }
                 }
-            }
-            Spacer(minLength: 0)
-            if hasFilters {
-                Button("清除筛选") {
-                    model.clearTaskFilters()
+                Spacer(minLength: 0)
+                if hasFilters {
+                    Button("清除筛选") {
+                        model.clearTaskFilters()
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 11))
+                    .accessibilityLabel("清除任务筛选")
                 }
-                .buttonStyle(.link)
-                .font(.system(size: 11))
-                .accessibilityLabel("清除任务筛选")
             }
         }
     }
@@ -1412,26 +1416,29 @@ struct AgentMonitorGroupTabButton: View {
                     .background(Capsule().fill(palette.subtleFill))
             }
             .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.85))
-            .padding(.horizontal, 9)
+            .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(
-                        isSelected
-                            ? palette.selectedFill
-                            : (isHovered ? palette.subtleFill : palette.cardFill)
-                    )
+            .agentLiquidGlassCapsule(
+                palette: palette,
+                interactive: true,
+                tint: isSelected ? palette.accent.opacity(0.24) : nil,
+                fallbackFill: isSelected
+                    ? palette.selectedFill
+                    : (isHovered ? palette.subtleFill : palette.cardFill),
+                fallbackBorder: showsFocusRing
+                    ? palette.accent
+                    : (isSelected ? palette.accent.opacity(0.85) : palette.border)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(
-                        showsFocusRing
-                            ? palette.accent
-                            : (isSelected ? palette.accent.opacity(0.85) : palette.border),
-                        lineWidth: showsFocusRing
-                            ? (palette.increaseContrast ? 3 : 2)
-                            : (isSelected ? 1.4 : palette.borderWidth)
-                    )
+                Group {
+                    if showsFocusRing {
+                        Capsule()
+                            .stroke(
+                                palette.accent,
+                                lineWidth: palette.increaseContrast ? 3 : 2
+                            )
+                    }
+                }
             )
         }
         .buttonStyle(.plain)

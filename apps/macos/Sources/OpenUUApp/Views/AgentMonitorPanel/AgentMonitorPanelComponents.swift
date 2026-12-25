@@ -296,11 +296,21 @@ extension View {
                     .fill(elevated ? palette.elevatedFill : palette.cardFill)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .stroke(
-                        elevated ? palette.strongBorder : palette.border,
-                        lineWidth: elevated ? palette.borderWidth + 0.5 : palette.borderWidth
-                    )
+                Group {
+                    if palette.isLiquidGlassActive && !elevated && !palette.increaseContrast {
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .strokeBorder(
+                                palette.specularBorderGradient,
+                                lineWidth: palette.borderWidth
+                            )
+                    } else {
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .stroke(
+                                elevated ? palette.strongBorder : palette.border,
+                                lineWidth: elevated ? palette.borderWidth + 0.5 : palette.borderWidth
+                            )
+                    }
+                }
             )
     }
 }
@@ -371,18 +381,16 @@ struct AgentMonitorSummaryPill: View {
                 .foregroundStyle(.primary)
                 .lineLimit(1)
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 9)
         .padding(.vertical, 4)
-        .background(
-            Capsule()
-                .fill(palette.cardFill)
-        )
-        .overlay(
-            Capsule()
-                .stroke(
-                    tone == .attention ? toneColor.opacity(0.7) : palette.border,
-                    lineWidth: palette.borderWidth
-                )
+        .agentLiquidGlassCapsule(
+            palette: palette,
+            interactive: false,
+            tint: tone == .attention
+                ? toneColor.opacity(0.20)
+                : (tone == .accent ? palette.accent.opacity(0.16) : nil),
+            fallbackFill: palette.cardFill,
+            fallbackBorder: tone == .attention ? toneColor.opacity(0.7) : palette.border
         )
         .accessibilityElement(children: .combine)
     }
@@ -468,20 +476,26 @@ struct AgentMonitorHeaderIconButton: View {
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(isActive ? palette.accent : Color.primary)
                 .frame(width: 28, height: 24)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(
-                            isActive
-                                ? palette.accent.opacity(0.16)
-                                : (isHovered ? palette.subtleFill : Color.clear)
-                        )
+                .agentLiquidGlassRoundedRect(
+                    cornerRadius: 8,
+                    palette: palette,
+                    interactive: true,
+                    tint: isActive ? palette.accent.opacity(0.22) : nil,
+                    fallbackFill: isActive
+                        ? palette.accent.opacity(0.16)
+                        : (isHovered ? palette.subtleFill : Color.clear),
+                    fallbackBorder: showsFocusRing ? palette.accent : palette.border
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .stroke(
-                            showsFocusRing ? palette.accent : palette.border,
-                            lineWidth: showsFocusRing ? (palette.increaseContrast ? 3 : 2) : palette.borderWidth
-                        )
+                    Group {
+                        if showsFocusRing {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(
+                                    palette.accent,
+                                    lineWidth: palette.increaseContrast ? 3 : 2
+                                )
+                        }
+                    }
                 )
         }
         .buttonStyle(.plain)
@@ -566,7 +580,7 @@ struct AgentMonitorEmptyStateView: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(palette.border, lineWidth: palette.borderWidth)
+                .strokeBorder(palette.specularBorderGradient, lineWidth: palette.borderWidth)
         )
         .accessibilityElement(children: .combine)
         .accessibilityLabel(Text("\(title)。\(message)"))

@@ -33,9 +33,11 @@ struct AgentMonitorPanelRootView: View {
                     isLocked: model.isScreenLocked
                 ) {
                     ZStack {
-                        Color(nsColor: .windowBackgroundColor)
-                            .opacity(palette.glassTintOpacity)
-                            .ignoresSafeArea()
+                        if palette.glassTintOpacity > 0 {
+                            Color(nsColor: .windowBackgroundColor)
+                                .opacity(palette.glassTintOpacity)
+                                .ignoresSafeArea()
+                        }
 
                         AgentMonitorMainContentView(
                             model: model,
@@ -92,17 +94,9 @@ struct AgentMonitorMainContentView: View {
             )
 
             Divider()
-                .overlay(palette.border)
+                .overlay(palette.divider)
 
             AgentMonitorSectionPicker(model: model, palette: palette)
-
-            if let banner = model.banner {
-                AgentMonitorBannerView(
-                    banner: banner,
-                    palette: palette,
-                    onDismiss: { model.dismissBanner() }
-                )
-            }
 
             Group {
                 switch model.selectedSection {
@@ -162,88 +156,111 @@ struct AgentMonitorHeaderView: View {
                     Text("Agent 监控")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.primary)
+                        .lineLimit(1)
                     Text("只读任务状态投影")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
+                .fixedSize(horizontal: true, vertical: false)
                 .accessibilityElement(children: .combine)
                 .accessibilityAddTraits(.isHeader)
 
                 Spacer(minLength: 8)
 
-                AgentMonitorHeaderIconButton(
-                    systemName: model.isAllMuted ? "speaker.slash.fill" : "speaker.wave.2",
-                    label: model.isAllMuted ? "取消静音所有通知" : "静音所有通知",
-                    valueText: model.isAllMuted ? "已静音" : "未静音",
-                    isActive: model.isAllMuted,
-                    palette: palette
+                AgentMonitorGlassControlGroup(
+                    spacing: 6,
+                    reduceTransparency: palette.reduceTransparency
                 ) {
-                    withOptionalMotion(reduceMotion) {
-                        model.toggleAllMuted()
+                    HStack(spacing: 6) {
+                        AgentMonitorHeaderIconButton(
+                            systemName: model.isAllMuted ? "speaker.slash.fill" : "speaker.wave.2",
+                            label: model.isAllMuted ? "取消静音所有通知" : "静音所有通知",
+                            valueText: model.isAllMuted ? "已静音" : "未静音",
+                            isActive: model.isAllMuted,
+                            palette: palette
+                        ) {
+                            withOptionalMotion(reduceMotion) {
+                                model.toggleAllMuted()
+                            }
+                        }
+                        .help("静音本地提醒；不影响采集、待处理计数和未读")
+
+                        AgentMonitorHeaderIconButton(
+                            systemName: "gearshape",
+                            label: "监控面板设置",
+                            valueText: nil,
+                            isActive: model.activeOverlay == .settings,
+                            palette: palette
+                        ) {
+                            withOptionalMotion(reduceMotion) {
+                                model.openOverlay(.settings)
+                            }
+                        }
+                        .help("监控面板设置")
+
+                        Button(action: onOpenOpenUU) {
+                            Label("打开 OpenUU", systemImage: "arrow.up.forward.app")
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        .agentLiquidGlassButtonStyle(prominent: false, palette: palette)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .accessibilityLabel("打开 OpenUU 主窗口")
+                        .accessibilityHint("调用原 OpenUU 主窗口入口，不改变 Dock 偏好")
+                        .help("打开原 OpenUU 主窗口")
                     }
                 }
-                .help("静音本地提醒；不影响采集、待处理计数和未读")
-
-                AgentMonitorHeaderIconButton(
-                    systemName: "gearshape",
-                    label: "监控面板设置",
-                    valueText: nil,
-                    isActive: model.activeOverlay == .settings,
-                    palette: palette
-                ) {
-                    withOptionalMotion(reduceMotion) {
-                        model.openOverlay(.settings)
-                    }
-                }
-                .help("监控面板设置")
-
-                Button(action: onOpenOpenUU) {
-                    Label("打开 OpenUU", systemImage: "arrow.up.forward.app")
-                        .font(.system(size: 12, weight: .medium))
-                        .lineLimit(1)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .accessibilityLabel("打开 OpenUU 主窗口")
-                .accessibilityHint("调用原 OpenUU 主窗口入口，不改变 Dock 偏好")
-                .help("打开原 OpenUU 主窗口")
             }
+            .frame(height: 34)
 
-            HStack(spacing: 8) {
-                AgentMonitorSummaryPill(
-                    icon: "desktopcomputer",
-                    text: "\(model.onlineDeviceCount) 台设备在线",
-                    tone: .neutral,
-                    palette: palette
-                )
-                .accessibilityLabel("\(model.onlineDeviceCount) 台设备在线")
-
-                AgentMonitorSummaryPill(
-                    icon: "bell.badge",
-                    text: "\(model.actionableCount) 项待处理",
-                    tone: model.actionableCount > 0 ? .attention : .neutral,
-                    palette: palette
-                )
-                .accessibilityLabel("\(model.actionableCount) 项待处理，仅统计待批准或待回复")
-
-                if model.unreadCount > 0 {
+            AgentMonitorGlassControlGroup(
+                spacing: 8,
+                reduceTransparency: palette.reduceTransparency
+            ) {
+                HStack(spacing: 8) {
                     AgentMonitorSummaryPill(
-                        icon: "envelope.badge",
-                        text: "\(model.unreadCount) 条未读",
-                        tone: .accent,
+                        icon: "desktopcomputer",
+                        text: "\(model.onlineDeviceCount) 台设备在线",
+                        tone: .neutral,
                         palette: palette
                     )
-                    .accessibilityLabel("\(model.unreadCount) 条未读")
+                    .monospacedDigit()
+                    .accessibilityLabel("\(model.onlineDeviceCount) 台设备在线")
 
-                    Button("全部已读") {
-                        model.markAllTasksRead()
+                    AgentMonitorSummaryPill(
+                        icon: "bell.badge",
+                        text: "\(model.actionableCount) 项待处理",
+                        tone: model.actionableCount > 0 ? .attention : .neutral,
+                        palette: palette
+                    )
+                    .monospacedDigit()
+                    .accessibilityLabel("\(model.actionableCount) 项待处理，仅统计待批准或待回复")
+
+                    if model.unreadCount > 0 {
+                        AgentMonitorSummaryPill(
+                            icon: "envelope.badge",
+                            text: "\(model.unreadCount) 条未读",
+                            tone: .accent,
+                            palette: palette
+                        )
+                        .monospacedDigit()
+                        .accessibilityLabel("\(model.unreadCount) 条未读")
+
+                        Button("全部已读") {
+                            model.markAllTasksRead()
+                        }
+                        .buttonStyle(.link)
+                        .font(.system(size: 11))
+                        .lineLimit(1)
+                        .fixedSize()
+                        .accessibilityLabel("将所有未读任务标为已读")
                     }
-                    .buttonStyle(.link)
-                    .font(.system(size: 11))
-                    .accessibilityLabel("将所有未读任务标为已读")
-                }
 
-                Spacer(minLength: 0)
+                    Spacer(minLength: 0)
+                }
+                .frame(height: 24)
             }
         }
         .padding(.horizontal, 14)
@@ -255,6 +272,9 @@ struct AgentMonitorHeaderView: View {
 struct AgentMonitorSectionPicker: View {
     @ObservedObject var model: AgentMonitorPanelModel
     let palette: AgentMonitorSurfacePalette
+
+    @Namespace private var sectionSelectionNamespace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var selection: Binding<AgentMonitorPanelSection> {
         Binding(
@@ -275,18 +295,79 @@ struct AgentMonitorSectionPicker: View {
     }
 
     var body: some View {
-        Picker("面板区域", selection: selection) {
-            ForEach(AgentMonitorPanelSection.allCases) { section in
-                Label(label(for: section), systemImage: section.symbolName)
-                    .tag(section)
+        if #available(macOS 26.0, *), palette.isLiquidGlassActive {
+            GlassEffectContainer(spacing: 4) {
+                HStack(spacing: 3) {
+                    ForEach(AgentMonitorPanelSection.allCases) { section in
+                        let isSelected = model.selectedSection == section
+                        Button {
+                            withOptionalMotion(reduceMotion) {
+                                model.selectSection(section)
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: section.symbolName)
+                                    .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
+                                Text(label(for: section))
+                                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                                    .monospacedDigit()
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                            }
+                            .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 26)
+                            .padding(.horizontal, 6)
+                            .background {
+                                if isSelected {
+                                    Capsule()
+                                        .fill(Color.clear)
+                                        .glassEffect(.regular.interactive(), in: Capsule())
+                                        .matchedGeometryEffect(
+                                            id: "agent-monitor-section-pill",
+                                            in: sectionSelectionNamespace
+                                        )
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .frame(maxWidth: .infinity)
+                        .contentShape(Capsule())
+                        .accessibilityLabel(Text(section.displayName))
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
+                }
+                .padding(3)
+                .frame(height: 32)
+                .background(
+                    Capsule()
+                        .fill(palette.subtleFill)
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(palette.specularBorderGradient, lineWidth: palette.borderWidth)
+                )
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("面板区域")
+            .accessibilityValue(Text(model.selectedSection.displayName))
+        } else {
+            Picker("面板区域", selection: selection) {
+                ForEach(AgentMonitorPanelSection.allCases) { section in
+                    Label(label(for: section), systemImage: section.symbolName)
+                        .tag(section)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(height: 28)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .accessibilityLabel("面板区域")
+            .accessibilityValue(Text(model.selectedSection.displayName))
         }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .accessibilityLabel("面板区域")
-        .accessibilityValue(Text(model.selectedSection.displayName))
     }
 }
 

@@ -1611,12 +1611,29 @@ struct AgentMonitorEntryTests {
         )
         require(glassSource != nil, "must be able to inspect the panel glass source")
         require(
+            glassSource?.contains("NSGlassEffectView") == true,
+            "macOS 26+ panel must host content in native AppKit NSGlassEffectView"
+        )
+        require(
             glassSource?.contains(".glassEffect(") == true,
             "macOS 26+ panel must use real Liquid Glass glassEffect"
         )
         require(
             glassSource?.contains("NSVisualEffectView") == true,
             "Reduce Transparency and older macOS must keep native NSVisualEffectView fallback"
+        )
+        let controllerSource = try? String(
+            contentsOfFile: panelDirectory.appendingPathComponent("AgentMonitorPanelController.swift").path,
+            encoding: .utf8
+        )
+        require(
+            controllerSource?.contains("AgentMonitorPanelGlassHostView") == true,
+            "panel controller must wrap hosting view in AgentMonitorPanelGlassHostView"
+        )
+        require(
+            controllerSource?.contains("lockedPanelSize") == true
+                && glassSource?.contains("intrinsicContentSize") == true,
+            "panel controller and glass host must lock panel dimensions against SwiftUI/AppKit size drift"
         )
         let panelSource = try? String(
             contentsOfFile: panelDirectory.appendingPathComponent("AgentMonitorPanelView.swift").path,
@@ -1626,6 +1643,22 @@ struct AgentMonitorEntryTests {
         require(
             panelSource?.contains("mainTintOpacity") == false,
             "panel root must not overlay the old opaque main tint"
+        )
+        require(
+            panelSource?.contains("if let banner = model.banner") == false,
+            "top runtime status banner must stay removed from Agent Monitor panel header"
+        )
+        let runtimeCoordinatorSource = try? String(
+            contentsOfFile: URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("Sources/OpenUUApp/App/AgentMonitorRuntimeCoordinator.swift")
+                .path,
+            encoding: .utf8
+        )
+        require(
+            runtimeCoordinatorSource?.contains("已同步真实任务状态投影") == false,
+            "runtime coordinator must not emit top projection sync count banners"
         )
 
         let frameJSON = """
@@ -4741,7 +4774,26 @@ struct AgentMonitorEntryTests {
         )
         require(projNote != nil, "project note must save")
         require(projNote!.syncedToHostAt != nil, "saved note must mark syncedToHostAt when Host sync succeeds")
-        require(projNote!.copyableText.contains("优化通知交互") && projNote!.copyableText.contains("点击横幅后直接定位到审批卡片"))
+        require(
+            projNote!.copyableText == "点击横幅后直接定位到审批卡片",
+            "one-click copy must copy note content only without title, got: \(projNote!.copyableText)"
+        )
+        require(
+            !projNote!.copyableText.contains("优化通知交互"),
+            "one-click copy must not include note title"
+        )
+        let titleOnlyNote = AgentMonitorNote(
+            hostKey: hostKey,
+            hostDisplayName: "Mac Mini",
+            scope: .project,
+            projectName: "OpenUU",
+            title: "仅标题记事本",
+            content: "   \n  "
+        )
+        require(
+            titleOnlyNote.copyableText.isEmpty,
+            "one-click copy for title-only note must return empty string rather than falling back to title"
+        )
         require(hostModel.notes.count == 1 && hostModel.notes[0].id == projNote!.id, "Host must receive synced project note")
 
         let sessNote = model.saveNote(
@@ -4771,6 +4823,106 @@ struct AgentMonitorEntryTests {
             includingPropertiesForKeys: nil
         )) ?? []
         require(mirrorFiles.count == 2, "Host must write readable Markdown mirror files for synced notes")
+        require(
+            projNote!.targetDisplayLabel == "Codex · OpenUU",
+            "note target display label must follow Coding Agent · Project order, got: \(projNote!.targetDisplayLabel)"
+        )
+        require(
+            sessNote!.targetDisplayLabel == "Antigravity · OpenUU · 修复轮次显示",
+            "session note target display label must follow Coding Agent · Project · Session order, got: \(sessNote!.targetDisplayLabel)"
+        )
+
+        // 2b. Optional associations (allow unassociated notes) & controlled-host selection defaults
+        let noteRoutingModel = AgentMonitorPanelModel(
+            snapshot: AgentMonitorSnapshot.waitingForRuntime(now: now),
+            now: now
+        )
+        let hostDeviceA = "dev-host-alpha"
+        let hostDeviceB = "dev-host-beta"
+        noteRoutingModel.registerHostDisplayAlias(deviceID: hostDeviceA, alias: "Mac Studio")
+        noteRoutingModel.registerHostDisplayAlias(deviceID: hostDeviceB, alias: "MacBook Pro")
+
+        // Single connected controlled host -> defaults to syncing to that host, with optional associations empty
+        noteRoutingModel.setConnectedRemoteDeviceIDs([hostDeviceA])
+        noteRoutingModel.openNoteComposer()
+        require(
+            noteRoutingModel.noteDraft?.hostDeviceID == hostDeviceA
+                && noteRoutingModel.noteDraft?.hostDisplayName == "Mac Studio"
+                && noteRoutingModel.noteDraft?.requiresHostSelection == false,
+            "single connected controlled host must be selected by default when creating a note"
+        )
+        require(
+            noteRoutingModel.noteDraft?.source == nil
+                && noteRoutingModel.noteDraft?.projectName.isEmpty == true
+                && noteRoutingModel.noteDraft?.sessionName.isEmpty == true,
+            "new note composer from Notes tab must keep Coding Agent, project, and session optional/empty"
+        )
+
+        // Multiple connected controlled hosts -> requires explicit user selection at creation time
+        noteRoutingModel.setConnectedRemoteDeviceIDs([hostDeviceA, hostDeviceB])
+        noteRoutingModel.openNoteComposer()
+        require(
+            noteRoutingModel.noteDraft?.hostKey.isEmpty == true
+                && noteRoutingModel.noteDraft?.hostDeviceID == nil
+                && noteRoutingModel.noteDraft?.requiresHostSelection == true,
+            "multiple connected controlled hosts must prompt explicit target host selection at creation time"
+        )
+
+        // Unassociated local-only note (no Coding Agent, no project, no session, no sync host)
+        var syncedTargetDeviceIDs: [String?] = []
+        noteRoutingModel.onNoteSyncRequested = { _, _, targetDeviceID in
+            syncedTargetDeviceIDs.append(targetDeviceID)
+            return true
+        }
+        let unassociatedNote = noteRoutingModel.saveNote(
+            hostKey: "",
+            hostDeviceID: nil,
+            hostDisplayName: "",
+            source: nil,
+            projectName: "",
+            sessionName: nil,
+            taskID: nil,
+            title: "随手记",
+            content: "先记录一个不关联任何项目与会话的想法",
+            now: now
+        )
+        require(unassociatedNote != nil, "unassociated note must save")
+        require(
+            unassociatedNote!.scope == .general
+                && unassociatedNote!.source == nil
+                && unassociatedNote!.projectName.isEmpty
+                && unassociatedNote!.sessionName == nil
+                && unassociatedNote!.targetDisplayLabel == "未关联"
+                && !unassociatedNote!.hasSyncTargetHost,
+            "unassociated note must allow empty Coding Agent/project/session and local-only storage"
+        )
+        require(syncedTargetDeviceIDs.isEmpty, "local-only note must not trigger host sync")
+        noteRoutingModel.syncPendingNotesToHost(
+            hostKey: AgentMonitorRuntimeAlias.host(hostDeviceA),
+            hostDeviceID: hostDeviceA
+        )
+        require(syncedTargetDeviceIDs.isEmpty, "syncPendingNotesToHost must not sync local-only notes")
+
+        // Explicit host selection (Host B) with only Coding Agent associated
+        let agentOnlyNote = noteRoutingModel.saveNote(
+            hostKey: AgentMonitorRuntimeAlias.host(hostDeviceB),
+            hostDeviceID: hostDeviceB,
+            hostDisplayName: "MacBook Pro",
+            source: .codex,
+            projectName: "",
+            sessionName: nil,
+            taskID: nil,
+            title: "Codex 通用提示词",
+            content: "只关联 Coding Agent 并同步至指定被控端",
+            now: now.addingTimeInterval(1)
+        )
+        require(
+            agentOnlyNote != nil
+                && agentOnlyNote!.targetDisplayLabel == "Codex"
+                && agentOnlyNote!.hostDeviceID == hostDeviceB
+                && syncedTargetDeviceIDs == [hostDeviceB],
+            "note with explicit target host must sync specifically to that controlled host"
+        )
 
         // 3. Coding Agent list sorting: 待处理 > 运行中 > 已结束(未消红点) > 无任务/已消红点无其他进行中任务
         let sortModel = AgentMonitorPanelModel(
