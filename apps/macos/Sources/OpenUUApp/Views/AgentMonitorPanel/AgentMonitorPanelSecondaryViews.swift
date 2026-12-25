@@ -490,9 +490,11 @@ struct AgentMonitorApprovalRequestCard: View {
                 ? "已过期"
                 : "等待决定"
         case .confirming(let choice):
-            return "待确认\(choice.displayName)"
+            let label = item.selectedOptionLabel ?? choice.displayName
+            return "待确认「\(label)」"
         case .sending(let choice):
-            return "发送\(choice.displayName)中"
+            let label = item.selectedOptionLabel ?? choice.displayName
+            return "发送「\(label)」中"
         case .resolved(_, let status):
             return status.displayName
         case .localFailure:
@@ -520,17 +522,24 @@ struct AgentMonitorApprovalRequestCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        let contentText = item.request.displayContent
+        let isPending = item.state == .pending && !item.request.isExpired(at: model.referenceTime)
+        VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(item.request.displayTitle)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                    Text("\(item.request.kind.displayName) · \(item.request.title)")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                HStack(spacing: 6) {
+                    Image(systemName: item.request.kind.symbolName)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(isPending ? palette.statusAttention : palette.accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("待审批请求 · \(item.request.title)")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        Text("\(item.request.kind.displayName) · \(expiryText)")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
                 Spacer(minLength: 4)
                 AgentMonitorStatusChip(
@@ -540,83 +549,110 @@ struct AgentMonitorApprovalRequestCard: View {
                 )
             }
 
-            if !item.request.detail.isEmpty {
-                Text(item.request.detail)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.primary)
-                    .textSelection(.disabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(palette.subtleFill.opacity(0.75))
-                    )
-            }
-
-            HStack(alignment: .top, spacing: 12) {
-                AgentMonitorMetadataItem(
-                    label: "来源主机",
-                    value: item.request.hostAlias ?? "当前被控端"
+            Text(contentText.isEmpty ? "无法获取待审批内容，请前往查看。" : contentText)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.primary)
+                .textSelection(.disabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(palette.subtleFill.opacity(0.85))
                 )
-                AgentMonitorMetadataItem(
-                    label: "有效期",
-                    value: expiryText
-                )
-            }
 
             approvalActions
-
-            Text("仅显示审批类型、标题与脱敏摘要；不读取或传输完整会话、提示词、路径与工具输出。")
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
-        .agentCard(palette: palette)
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(isPending ? palette.statusAttention.opacity(0.11) : palette.cardFill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(
+                    isPending ? palette.statusAttention.opacity(0.45) : palette.border,
+                    lineWidth: isPending ? 1.2 : palette.borderWidth
+                )
+        )
         .accessibilityElement(children: .contain)
     }
 
     @ViewBuilder
     private var approvalActions: some View {
+        let options = item.request.resolvedOptions
+        let isExpired = item.request.isExpired(at: model.referenceTime)
         switch item.state {
         case .pending:
-            HStack(spacing: 8) {
-                Button {
-                    _ = model.beginApprovalDecision(item.id, choice: .approve)
-                } label: {
-                    Label("批准…", systemImage: "checkmark")
-                        .font(.system(size: 11, weight: .medium))
+            let executableOptions = options.filter { $0.choice != nil }
+            let infoOnlyOptions = options.filter { $0.choice == nil }
+            VStack(alignment: .leading, spacing: 6) {
+                if !executableOptions.isEmpty {
+                    HStack(spacing: 8) {
+                        ForEach(executableOptions) { option in
+                            if let choice = option.choice {
+                                if choice == .approve {
+                                    Button {
+                                        _ = model.beginApprovalDecision(
+                                            item.id,
+                                            choice: choice,
+                                            optionLabel: option.label
+                                        )
+                                    } label: {
+                                        Label(option.label, systemImage: "checkmark")
+                                            .font(.system(size: 11, weight: .medium))
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                    .disabled(!model.hasActiveApprovalGrant || isExpired)
+                                } else {
+                                    Button {
+                                        _ = model.beginApprovalDecision(
+                                            item.id,
+                                            choice: choice,
+                                            optionLabel: option.label
+                                        )
+                                    } label: {
+                                        Label(option.label, systemImage: "xmark")
+                                            .font(.system(size: 11, weight: .medium))
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .disabled(!model.hasActiveApprovalGrant || isExpired)
+                                }
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(
-                    !model.hasActiveApprovalGrant
-                        || item.request.isExpired(at: model.referenceTime)
-                )
-
-                Button {
-                    _ = model.beginApprovalDecision(item.id, choice: .deny)
-                } label: {
-                    Label("拒绝…", systemImage: "xmark")
-                        .font(.system(size: 11, weight: .medium))
+                if !infoOnlyOptions.isEmpty {
+                    HStack(spacing: 6) {
+                        Text("请求选项：")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                        ForEach(infoOnlyOptions) { option in
+                            Text(option.label)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(palette.subtleFill)
+                                )
+                        }
+                    }
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(
-                    !model.hasActiveApprovalGrant
-                        || item.request.isExpired(at: model.referenceTime)
-                )
-
-                Spacer(minLength: 0)
-            }
-            if !model.hasActiveApprovalGrant {
-                Text("当前没有有效的远程审批授权，不能发送决定。")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
+                if !model.hasActiveApprovalGrant {
+                    Text("当前设备未开启远程审批授权，可在「授权」页为该设备开启后操作。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
             }
         case .confirming(let choice):
+            let selectedLabel = item.selectedOptionLabel ?? choice.displayName
             VStack(alignment: .leading, spacing: 6) {
-                Text("确认\(choice.displayName)该请求？发送后不会自动重试。")
+                Text("确认选择「\(selectedLabel)」？发送后不会自动重试。")
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -624,7 +660,7 @@ struct AgentMonitorApprovalRequestCard: View {
                     Button {
                         _ = model.confirmApprovalDecision(item.id)
                     } label: {
-                        Text("确认\(choice.displayName)")
+                        Text("确认「\(selectedLabel)」")
                             .font(.system(size: 11, weight: .medium))
                     }
                     .buttonStyle(.borderedProminent)
@@ -683,18 +719,10 @@ struct AgentMonitorAuthorizationsSection: View {
                     Text("逐设备监控授权")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.primary)
-                    Text("同一台设备仅展示一条当前连接中的授权记录，状态与有效期跟随 OpenUU 连接；远程审批由主控端按设备单独确认并持久化保存。")
+                    Text("同一台设备仅展示一条当前连接中的授权记录，状态与有效期跟随 OpenUU 连接；远程审批开关按设备单独确认并持久化保存，具体审批请求请在对应会话详情顶部操作。")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                }
-
-                ForEach(model.approvalItems) { item in
-                    AgentMonitorApprovalRequestCard(
-                        model: model,
-                        item: item,
-                        palette: palette
-                    )
                 }
 
                 let deviceItems = model.deviceAuthorizations

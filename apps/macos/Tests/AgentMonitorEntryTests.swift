@@ -4466,7 +4466,36 @@ struct AgentMonitorEntryTests {
         require(approvalEvent?.notificationBody.contains("OpenUU") == true)
         require(approvalEvent?.notificationBody.contains("修复远程审批") == true)
         require(approvalEvent?.notificationBody.contains("待审核") == true)
-        require(approvalEvent?.notificationBody.contains("等待审批（执行命令）") == true)
+        require(approvalEvent?.notificationBody.contains("内容：等待审批（执行命令）") == true)
+
+        // When waiting approval content is unavailable / generic placeholder, must show "请前往查看"
+        let tNoContent = now.addingTimeInterval(6)
+        let waitingNoContent = makeNotifTask(
+            id: "task-agy-nocontent",
+            source: .antigravity,
+            project: "OpenUU",
+            session: "未知审批内容会话",
+            phase: .waitingApproval,
+            coverage: "SQLite metadata (read-only)",
+            updatedAt: tNoContent
+        )
+        let snapNoContent = snapshot(
+            baseSample,
+            tasks: [initialCompleted, waitingAgy, completedCodex, waitingNoContent],
+            authorizations: [validAuth],
+            watermark: 12,
+            streamID: "stream-notif-1"
+        )
+        require(model.apply(snapshot: snapNoContent, now: tNoContent))
+        let noContentEvent = received.last(where: { $0.taskID == "task-agy-nocontent" })
+        require(noContentEvent != nil, "must emit notification even when approval detail is unavailable")
+        require(
+            noContentEvent?.notificationBody.contains("请前往查看") == true,
+            "missing approval content must display 请前往查看, got: \(noContentEvent?.notificationBody ?? "nil")"
+        )
+        require(noContentEvent?.notificationBody.contains("未知审批内容会话") == true)
+        require(noContentEvent?.notificationBody.contains("OpenUU") == true)
+        require(noContentEvent?.notificationBody.contains("Antigravity") == true)
 
         require(completedEvent?.notificationTitle == "Codex · 已完成")
         require(completedEvent?.notificationBody.contains("Codex") == true)
@@ -4478,13 +4507,13 @@ struct AgentMonitorEntryTests {
         let t3 = now.addingTimeInterval(7)
         let snap3 = snapshot(
             baseSample,
-            tasks: [initialCompleted, waitingAgy, completedCodex],
+            tasks: [initialCompleted, waitingAgy, completedCodex, waitingNoContent],
             authorizations: [validAuth],
-            watermark: 12,
+            watermark: 13,
             streamID: "stream-notif-1"
         )
         require(model.apply(snapshot: snap3, now: t3))
-        require(received.count == 2, "repeated snapshot must not duplicate notifications")
+        require(received.count == 3, "repeated snapshot must not duplicate notifications")
 
         // Muting suppresses notifications
         model.toggleAllMuted()
@@ -4499,13 +4528,13 @@ struct AgentMonitorEntryTests {
         )
         let snap4 = snapshot(
             baseSample,
-            tasks: [initialCompleted, completedAgy, completedCodex],
+            tasks: [initialCompleted, completedAgy, completedCodex, waitingNoContent],
             authorizations: [validAuth],
-            watermark: 13,
+            watermark: 14,
             streamID: "stream-notif-1"
         )
         require(model.apply(snapshot: snap4, now: t4))
-        require(received.count == 2, "isAllMuted must suppress system notifications")
+        require(received.count == 3, "isAllMuted must suppress system notifications")
 
         // Unmute and test focusTaskByID
         model.toggleAllMuted()

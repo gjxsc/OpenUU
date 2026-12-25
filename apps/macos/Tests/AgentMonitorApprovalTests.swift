@@ -150,6 +150,7 @@ struct AgentMonitorApprovalTests {
         run("approval socket server rejects invalid input and returns decision", testSocketServer)
         run("hook config install/uninstall preserves third-party hooks", testHookConfig)
         run("per-device remote approval persistence and deduplicated connection-bound authorizations", testPerDeviceApprovalPersistenceAndDeduplication)
+        run("session-scoped approval options & detail-top placement", testSessionScopedApprovalOptionsAndPlacement)
         print("AgentMonitorApprovalTests: all assertions passed!")
     }
 
@@ -1114,5 +1115,114 @@ struct AgentMonitorApprovalTests {
         )
         let merged = try JSONSerialization.jsonObject(with: Data(contentsOf: agyHooksURL)) as? [String: Any]
         require(merged?["existing-hook"] != nil, "existing third-party Antigravity hooks must be preserved")
+    }
+
+    static func testSessionScopedApprovalOptionsAndPlacement() throws {
+        // 1. Hook payload extracts request-provided options & safe content and round-trips via wire detail
+        let input: [String: Any] = [
+            "hook_event_name": "PermissionRequest",
+            "session_id": "sess-opts-01",
+            "turn_id": "turn-opts-01",
+            "tool_name": "Bash",
+            "message": "需要执行单元测试构建",
+            "options": [
+                ["label": "允许本次", "behavior": "allow"],
+                ["label": "本次会话始终允许", "behavior": "allow_always"],
+                ["label": "拒绝执行", "behavior": "deny"],
+            ],
+            "tool_input": ["command": "swift test"],
+            "cwd": "/Users/tester/OpenUU",
+        ]
+        let payload = AgentMonitorApprovalSanitizer.makeHookPayload(
+            from: try JSONSerialization.data(withJSONObject: input),
+            metadataStore: makeIsolatedMetadataStore(),
+            now: now
+        )
+        require(payload != nil, "hook input with options must produce valid payload")
+        let unwrapped = payload!
+        require(unwrapped.options.count == 3, "must preserve all 3 request-provided options")
+        require(unwrapped.options[0].label == "允许本次" && unwrapped.options[0].choice == .approve, "option 0 must map to approve")
+        require(unwrapped.options[1].label == "本次会话始终允许" && unwrapped.options[1].choice == .approve, "option 1 must map to approve")
+        require(unwrapped.options[2].label == "拒绝执行" && unwrapped.options[2].choice == .deny, "option 2 must map to deny")
+        require(unwrapped.detail.contains("需要执行单元测试构建"), "safe summary must be retained")
+
+        // Round-trip via ffiRequestJSON -> decodeRequestObject
+        let ffiData = Data((unwrapped.ffiRequestJSON ?? "").utf8)
+        let ffiObj = try JSONSerialization.jsonObject(with: ffiData) as? [String: Any]
+        var wireObj: [String: Any] = [
+            "approval_id": unwrapped.approvalID,
+            "task_id": unwrapped.taskID,
+            "turn_id": unwrapped.turnID,
+            "item_id": unwrapped.itemID,
+            "kind": unwrapped.kind.rawValue,
+            "title": unwrapped.title,
+            "detail": ffiObj?["detail"] as? String ?? unwrapped.detail,
+            "revision": 1,
+            "created_at_ms": unwrapped.createdAtMS,
+            "expires_at_ms": unwrapped.expiresAtMS,
+            "project_label": "OpenUU",
+            "task_label": "测试会话",
+        ]
+        let decoded = AgentMonitorApprovalWireCodec.decodeRequestObject(wireObj)
+        require(decoded != nil, "wire request with encoded options trailer must decode")
+        require(decoded!.resolvedOptions.map(\.label) == ["允许本次", "本次会话始终允许", "拒绝执行"], "decoded options must match request options")
+        require(!decoded!.displayContent.contains("[[options:"), "displayContent must strip wire trailer")
+        require(decoded!.displayContent.contains("需要执行单元测试构建"), "displayContent must retain request content")
+
+        // 2. Model matches approval items to session task (including 24-vs-32 char taskID prefix)
+        let fullCollectorTaskID = unwrapped.taskID + "abcd1234"
+        let hostAlias = "主机 dev00001"
+        let task = AgentMonitorTask(
+            id: fullCollectorTaskID,
+            source: .codex,
+            hostAlias: hostAlias,
+            projectAlias: "OpenUU",
+            sessionAlias: "测试会话",
+            phase: .running,
+            waitReason: nil,
+            confidence: .reported,
+            coverage: "Hook projection",
+            observedAt: now,
+            updatedAt: now,
+            lastProgressAt: now,
+            actionable: false,
+            stale: false,
+            resolution: .active,
+            authorizationID: "auth-1",
+            authorizationRevision: 1,
+            turns: [],
+            timeline: [],
+            projectLabel: "OpenUU",
+            taskLabel: "测试会话"
+        )
+        var snap = AgentMonitorSnapshot.waitingForRuntime(now: now)
+        snap.streamID = "stream-session-approval"
+        snap.tasks = [task]
+        let model = AgentMonitorPanelModel(snapshot: snap, now: now)
+        require(model.upsertApprovalRequest(decoded!), "approval request must insert")
+        let matchedItems = model.approvalItems(for: task)
+        require(matchedItems.count == 1, "approval item must match session task via taskID prefix")
+        require(model.hasPendingHighlight(task), "session with pending approval item must light up pending highlight")
+        require(model.beginApprovalDecision(decoded!.approvalID, choice: .approve, optionLabel: "允许本次"), "beginApprovalDecision must succeed")
+        require(
+            model.approvalItems(for: task).first?.selectedOptionLabel == "允许本次",
+            "selected option label must match exact option clicked"
+        )
+        require(model.focusTaskByID(decoded!.taskID), "focusTaskByID must jump to matched task via 24-char prefix")
+        require(model.selectedTaskID == fullCollectorTaskID, "selectedTaskID must match collector task ID")
+
+        // 3. Empty/generic approval detail falls back to 请前往查看 in macOS notification
+        var notifications: [AgentMonitorSystemNotificationEvent] = []
+        model.onSystemNotificationEvents = { notifications.append(contentsOf: $0) }
+        wireObj["approval_id"] = "apr_empty_detail_001"
+        wireObj["title"] = "工具确认"
+        wireObj["detail"] = ""
+        let emptyDetailReq = AgentMonitorApprovalWireCodec.decodeRequestObject(wireObj)!
+        require(model.upsertApprovalRequest(emptyDetailReq), "empty detail request must insert")
+        require(notifications.count == 1, "must emit 1 notification for empty detail request")
+        require(
+            notifications[0].notificationBody.contains("请前往查看"),
+            "approval request without concrete detail must notify 请前往查看, got: \(notifications[0].notificationBody)"
+        )
     }
 }

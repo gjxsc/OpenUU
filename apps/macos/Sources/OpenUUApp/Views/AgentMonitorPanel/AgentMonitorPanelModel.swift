@@ -1123,8 +1123,13 @@ final class AgentMonitorPanelModel: ObservableObject {
     }
 
     func hasPendingHighlight(_ task: AgentMonitorTask) -> Bool {
-        task.resolution == .active
-            && task.group == .pending
+        guard task.resolution == .active else {
+            return false
+        }
+        if approvalItems(for: task).contains(where: { $0.isActionable(at: referenceTime) }) {
+            return true
+        }
+        return task.group == .pending
             && !handledPendingTaskKeys.contains(pendingHighlightKey(for: task))
     }
 
@@ -1512,14 +1517,22 @@ final class AgentMonitorPanelModel: ObservableObject {
         return true
     }
 
+    func approvalItems(for task: AgentMonitorTask) -> [AgentMonitorApprovalItem] {
+        approvalItems.filter { item in
+            approvalRequestMatchesTask(item.request, task: task)
+        }
+    }
+
     func beginApprovalDecision(
         _ approvalID: String,
-        choice: AgentMonitorApprovalChoice
+        choice: AgentMonitorApprovalChoice,
+        optionLabel: String? = nil
     ) -> Bool {
         guard let index = approvalItems.firstIndex(where: { $0.id == approvalID }),
               approvalItems[index].isActionable(at: referenceTime) else {
             return false
         }
+        approvalItems[index].selectedOptionLabel = nonEmptyTrimmed(optionLabel) ?? choice.displayName
         approvalItems[index].state = .confirming(choice)
         return true
     }
@@ -1529,6 +1542,7 @@ final class AgentMonitorPanelModel: ObservableObject {
               approvalItems[index].isPendingConfirmation else {
             return
         }
+        approvalItems[index].selectedOptionLabel = nil
         approvalItems[index].state = .pending
     }
 
@@ -1656,8 +1670,44 @@ final class AgentMonitorPanelModel: ObservableObject {
             expiresAtMS: request.expiresAtMS,
             projectLabel: projectLabel,
             taskLabel: taskLabel,
-            hostAlias: hostAlias
+            hostAlias: hostAlias,
+            options: request.options
         )
+    }
+
+    private func approvalRequestMatchesTask(
+        _ request: AgentMonitorApprovalRequest,
+        task: AgentMonitorTask
+    ) -> Bool {
+        if task.id == request.taskID {
+            return true
+        }
+        if !request.taskID.isEmpty && !task.id.isEmpty,
+           request.taskID.hasPrefix("task:"),
+           task.id.hasPrefix("task:"),
+           (task.id.hasPrefix(request.taskID) || request.taskID.hasPrefix(task.id)) {
+            return true
+        }
+        if !request.turnID.isEmpty,
+           task.turns.contains(where: { $0.id == request.turnID }) {
+            return true
+        }
+        if task.resolution == .active,
+           let reqTaskLabel = nonEmptyTrimmed(request.taskLabel) {
+            let taskMatches = reqTaskLabel.caseInsensitiveCompare(task.displayTaskName) == .orderedSame
+                || reqTaskLabel.caseInsensitiveCompare(task.sessionAlias) == .orderedSame
+            if taskMatches {
+                if let reqProject = nonEmptyTrimmed(request.projectLabel) {
+                    if reqProject.caseInsensitiveCompare(task.displayProjectName) == .orderedSame
+                        || reqProject.caseInsensitiveCompare(task.projectAlias) == .orderedSame {
+                        return true
+                    }
+                } else {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private func matchingTask(
@@ -1666,9 +1716,19 @@ final class AgentMonitorPanelModel: ObservableObject {
         if let direct = snapshot.tasks.first(where: { $0.id == request.taskID }) {
             return direct
         }
-        return snapshot.tasks.first { task in
-            task.turns.contains(where: { $0.id == request.turnID })
+        if !request.taskID.isEmpty,
+           request.taskID.hasPrefix("task:"),
+           let prefixMatched = snapshot.tasks.first(where: {
+               $0.id.hasPrefix(request.taskID) || request.taskID.hasPrefix($0.id)
+           }) {
+            return prefixMatched
         }
+        if let turnMatched = snapshot.tasks.first(where: { task in
+            task.turns.contains(where: { $0.id == request.turnID })
+        }) {
+            return turnMatched
+        }
+        return snapshot.tasks.first(where: { approvalRequestMatchesTask(request, task: $0) })
     }
 
     var observerNegotiatedSafeMetadata: Bool {
@@ -2069,12 +2129,24 @@ final class AgentMonitorPanelModel: ObservableObject {
 
     @discardableResult
     func focusTaskByID(_ taskID: String) -> Bool {
-        guard let task = snapshot.tasks.first(where: { $0.id == taskID }) else {
-            selectedSection = .tasks
-            return false
+        if let task = snapshot.tasks.first(where: { $0.id == taskID }) {
+            focusTask(task)
+            return true
         }
-        focusTask(task)
-        return true
+        if taskID.hasPrefix("task:"),
+           let prefixTask = snapshot.tasks.first(where: {
+               $0.id.hasPrefix(taskID) || taskID.hasPrefix($0.id)
+           }) {
+            focusTask(prefixTask)
+            return true
+        }
+        if let item = approvalItems.first(where: { $0.request.taskID == taskID }),
+           let matched = matchingTask(for: item.request) {
+            focusTask(matched)
+            return true
+        }
+        selectedSection = .tasks
+        return false
     }
 
     private func focusTask(_ task: AgentMonitorTask) {
@@ -3055,6 +3127,11 @@ final class AgentMonitorPanelModel: ObservableObject {
                 guard recordSystemNotificationDedupeKey(dedupeKey) else {
                     continue
                 }
+                let activeApprovalContent = approvalItems(for: task)
+                    .first(where: { $0.isActionable(at: now) })
+                    .flatMap { approvalNotificationSummary(for: $0.request) }
+                let detailSummary = activeApprovalContent
+                    ?? cleanedWaitingDetailSummary(task.coverage)
                 events.append(
                     AgentMonitorSystemNotificationEvent(
                         dedupeKey: dedupeKey,
@@ -3065,7 +3142,7 @@ final class AgentMonitorPanelModel: ObservableObject {
                         source: task.source,
                         projectName: task.displayProjectName,
                         sessionName: task.displayTaskName,
-                        detailSummary: cleanedWaitingDetailSummary(task.coverage),
+                        detailSummary: detailSummary,
                         observedAt: task.updatedAt
                     )
                 )
@@ -3120,7 +3197,9 @@ final class AgentMonitorPanelModel: ObservableObject {
         guard !isAllMuted, !isScreenLocked else {
             return
         }
-        guard !isTaskMuted(request.taskID) else {
+        let matchedTask = matchingTask(for: request)
+        let targetTaskID = matchedTask?.id ?? request.taskID
+        guard !isTaskMuted(targetTaskID), !isTaskMuted(request.taskID) else {
             return
         }
         let dedupeKey = "approval|\(request.approvalID)"
@@ -3128,25 +3207,23 @@ final class AgentMonitorPanelModel: ObservableObject {
             return
         }
         recentlyNotifiedApprovalTaskIDs[request.taskID] = now
+        recentlyNotifiedApprovalTaskIDs[targetTaskID] = now
 
-        let matchingTask = snapshot.tasks.first(where: { $0.id == request.taskID })
-        let source = matchingTask?.source ?? .codex
-        let hostKey = matchingTask?.hostAlias ?? request.hostAlias ?? ""
+        let source = matchedTask?.source ?? .codex
+        let hostKey = matchedTask?.hostAlias ?? request.hostAlias ?? ""
         let hostDisplayName = hostKey.isEmpty ? "" : displayHostName(forHostAlias: hostKey)
-        let projectName = matchingTask?.displayProjectName
+        let projectName = matchedTask?.displayProjectName
             ?? nonEmptyTrimmed(request.projectLabel)
             ?? "未命名项目"
-        let sessionName = matchingTask?.displayTaskName
+        let sessionName = matchedTask?.displayTaskName
             ?? nonEmptyTrimmed(request.taskLabel)
             ?? "当前会话"
-        let detail = cleanedWaitingDetailSummary(
-            nonEmptyTrimmed(request.title) ?? nonEmptyTrimmed(request.detail) ?? request.kind.displayName
-        )
+        let detail = approvalNotificationSummary(for: request)
 
         let event = AgentMonitorSystemNotificationEvent(
             dedupeKey: dedupeKey,
             kind: .waitingApproval,
-            taskID: request.taskID,
+            taskID: targetTaskID,
             hostKey: hostKey,
             hostDisplayName: hostDisplayName,
             source: source,
@@ -3156,6 +3233,18 @@ final class AgentMonitorPanelModel: ObservableObject {
             observedAt: request.createdAt
         )
         onSystemNotificationEvents?([event])
+    }
+
+    private func approvalNotificationSummary(
+        for request: AgentMonitorApprovalRequest
+    ) -> String? {
+        let title = nonEmptyTrimmed(request.title)
+        let content = cleanedWaitingDetailSummary(request.displayContent)
+        if let title, let content, title != content {
+            let combined = "\(title)：\(content)"
+            return combined.count > 100 ? String(combined.prefix(99)) + "…" : combined
+        }
+        return content ?? cleanedWaitingDetailSummary(title)
     }
 
     private func waitingNotificationFingerprint(for task: AgentMonitorTask) -> String {
@@ -3173,9 +3262,10 @@ final class AgentMonitorPanelModel: ObservableObject {
         return "ts:\(Int(task.updatedAt.timeIntervalSince1970))"
     }
 
-    private func cleanedWaitingDetailSummary(_ raw: String?) -> String? {
+    func cleanedWaitingDetailSummary(_ raw: String?) -> String? {
         guard let raw else { return nil }
-        var text = raw
+        let stripped = AgentMonitorApprovalOptionCodec.parseDetail(raw).content
+        var text = stripped
             .replacingOccurrences(of: "\r\n", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: "\t", with: " ")
@@ -3184,18 +3274,38 @@ final class AgentMonitorPanelModel: ObservableObject {
         for separator in [" · ", " - "] {
             if let range = text.range(of: separator),
                text[..<range.lowerBound].lowercased().contains("read-only")
-                || text[..<range.lowerBound].lowercased().contains("sqlite") {
+                || text[..<range.lowerBound].lowercased().contains("sqlite")
+                || text[..<range.lowerBound].lowercased().contains("jsonl") {
                 let tail = text[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
                 if !tail.isEmpty {
                     text = tail
                 }
             }
         }
-        if text.lowercased() == "sqlite metadata (read-only)" {
+        let lowered = text.lowercased()
+        let genericPlaceholders: Set<String> = [
+            "sqlite metadata (read-only)",
+            "jsonl metadata (read-only)",
+            "json metadata (read-only)",
+            "read-only",
+            "hook projection",
+            "等待审批",
+            "等待批准",
+            "等待回复",
+            "等待审批 · antigravity",
+            "等待回复 · antigravity",
+            "等待审批 · 操作确认",
+            "等待回复 · 等待回复",
+            "waiting_approval",
+            "waiting_input",
+            "操作确认",
+            "工具确认",
+        ]
+        if genericPlaceholders.contains(lowered) {
             return nil
         }
-        if text.count > 80 {
-            return String(text.prefix(79)) + "…"
+        if text.count > 100 {
+            return String(text.prefix(99)) + "…"
         }
         return text
     }

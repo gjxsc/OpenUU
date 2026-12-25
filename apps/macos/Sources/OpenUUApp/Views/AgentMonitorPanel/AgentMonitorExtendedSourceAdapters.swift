@@ -1888,12 +1888,58 @@ struct AgentMonitorAntigravityAdapter: AgentMonitorReadOnlySourceAdapter {
                 }
             }
         }
-        // For ask_question, show the first question's sanitized summary.
+        // For ask_question, show the first question's sanitized summary and options.
         if let questions = obj["questions"] as? [[String: Any]],
-           let firstQ = questions.first?["question"] as? String {
-            let clean = sanitizeSafeWireCoverage(firstQ, fallback: "")
-            if !clean.isEmpty {
-                return clean
+           let first = questions.first,
+           let firstQ = first["question"] as? String {
+            var pieces: [String] = []
+            let cleanQ = sanitizeSafeWireCoverage(firstQ, fallback: "")
+            if !cleanQ.isEmpty {
+                pieces.append(cleanQ)
+            }
+            if let opts = first["options"] as? [String], !opts.isEmpty {
+                let cleanOpts = opts.prefix(4).compactMap { opt -> String? in
+                    let c = sanitizeSafeWireCoverage(opt, fallback: "")
+                    return c.isEmpty ? nil : c
+                }
+                if !cleanOpts.isEmpty {
+                    pieces.append("选项(" + cleanOpts.joined(separator: "·") + ")")
+                }
+            }
+            if !pieces.isEmpty {
+                let combined = sanitizeSafeWireCoverage(pieces.joined(separator: " · "), fallback: "")
+                if !combined.isEmpty {
+                    return combined
+                }
+            }
+        }
+        // For notify_user reviewing artifacts, show basenames of PathsToReview or concise Message.
+        if let reviewPaths = obj["PathsToReview"] as? [String], !reviewPaths.isEmpty {
+            let bases = reviewPaths.prefix(3).compactMap {
+                AgentMonitorAdapterSanitizer.basename($0)
+            }
+            if !bases.isEmpty {
+                let clean = sanitizeSafeWireCoverage(bases.joined(separator: " "), fallback: "")
+                if !clean.isEmpty {
+                    return clean
+                }
+            }
+        }
+        if let message = obj["Message"] as? String {
+            let firstLine = message
+                .split(whereSeparator: \.isNewline)
+                .first
+                .map(String.init) ?? ""
+            let lower = firstLine.lowercased()
+            if !firstLine.isEmpty
+                && !lower.contains("://")
+                && !lower.contains("bearer ")
+                && !firstLine.contains("/Users/")
+                && !firstLine.contains("/Volumes/") {
+                let clean = sanitizeSafeWireCoverage(firstLine, fallback: "")
+                if !clean.isEmpty {
+                    return clean
+                }
             }
         }
         // For run_command without toolSummary, show only the safe command verb/subcommand

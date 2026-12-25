@@ -1742,8 +1742,66 @@ struct AgentMonitorTaskDetailContent: View {
     }
 
     var body: some View {
+        let taskApprovals = model.approvalItems(for: task)
+        let waitingDetail = model.cleanedWaitingDetailSummary(task.coverage)
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
+                if !taskApprovals.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(taskApprovals) { item in
+                            AgentMonitorApprovalRequestCard(
+                                model: model,
+                                item: item,
+                                palette: palette
+                            )
+                        }
+                    }
+                } else if task.resolution == .active
+                    && (task.phase == .waitingApproval || task.phase == .waitingInput) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Image(systemName: task.phase == .waitingApproval ? "hand.raised.fill" : "questionmark.bubble.fill")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(palette.statusAttention)
+                            Text(task.phase == .waitingApproval ? "待审批提示（只读提醒）" : "待回复提示（只读提醒）")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.primary)
+                            Spacer(minLength: 4)
+                            if let host = model.controlledHostSummaries.first(where: { $0.hostKey == task.hostAlias }),
+                               let agent = host.agents.first(where: { $0.source == task.source }),
+                               model.runningApp(hostKey: host.hostKey, source: task.source) != nil {
+                                AgentMonitorCompactActionButton(
+                                    title: "打开此应用",
+                                    systemImage: "arrow.up.forward.app",
+                                    palette: palette,
+                                    accessibilityLabel: "打开此应用：\(agent.displayName)",
+                                    help: "前往 \(host.displayName) 的 \(agent.displayName) 查看并处理"
+                                ) {
+                                    _ = model.openRemoteApp(for: agent, host: host)
+                                }
+                            }
+                        }
+                        Text(waitingDetail ?? "无法获取待审批内容，请前往查看。")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("仅做状态提醒与内容摘要展示，不拦截或修改工具运行；请前往对应应用确认。")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(palette.statusAttention.opacity(0.12))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(palette.statusAttention.opacity(0.4), lineWidth: 1.1)
+                    )
+                }
+
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(alignment: .top, spacing: 8) {
                         VStack(alignment: .leading, spacing: 4) {
@@ -1785,38 +1843,6 @@ struct AgentMonitorTaskDetailContent: View {
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
-
-                    if task.resolution == .active
-                        && (task.phase == .waitingApproval || task.phase == .waitingInput) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                Image(systemName: task.phase == .waitingApproval ? "hand.raised.fill" : "questionmark.bubble.fill")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(palette.statusAttention)
-                                Text(task.phase == .waitingApproval ? "待审批内容（只读提醒）" : "待回复内容（只读提醒）")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundStyle(.primary)
-                            }
-                            Text(task.coverage)
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.primary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            Text("仅做状态提醒与内容摘要展示，不拦截或修改工具运行；可点击上方「打开此应用」前往本机确认。")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(9)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .fill(palette.statusAttention.opacity(0.12))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .strokeBorder(palette.statusAttention.opacity(0.35), lineWidth: 1)
-                        )
-                    }
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
@@ -1836,7 +1862,11 @@ struct AgentMonitorTaskDetailContent: View {
                         }
                         Spacer(minLength: 0)
                     }
-                    Text("只读监控：仅支持本地静音/已读，不提供审批、回复、命令或文件操作；无正文与路径数据。")
+                    Text(
+                        taskApprovals.isEmpty
+                            ? "只读监控：仅支持本地静音/已读；无正文与路径数据。"
+                            : "当前会话有待处理审批请求，请在顶部按请求提供的选项操作。"
+                    )
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

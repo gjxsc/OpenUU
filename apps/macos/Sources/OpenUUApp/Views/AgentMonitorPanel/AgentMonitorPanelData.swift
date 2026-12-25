@@ -874,12 +874,14 @@ struct AgentMonitorSystemNotificationEvent: Equatable, Sendable {
 
     var notificationBody: String {
         let base = "\(source.displayName)｜项目「\(projectName)」｜会话「\(sessionName)」\(kind.stateLabel)"
-        if kind != .completed,
-           let detail = detailSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !detail.isEmpty {
-            return "\(base)：\(detail)"
+        if kind == .completed {
+            return base
         }
-        return base
+        if let detail = detailSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !detail.isEmpty {
+            return "\(base)｜内容：\(detail)"
+        }
+        return "\(base)｜请前往查看"
     }
 }
 
