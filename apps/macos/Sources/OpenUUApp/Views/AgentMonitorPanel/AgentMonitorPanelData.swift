@@ -1402,6 +1402,7 @@ struct AgentMonitorEntryPreferences: Equatable, Sendable {
     /// from the status item by default. An explicit stored `false` still
     /// restores the upstream status menu and click behavior.
     static let defaultMonitoringEnabled = true
+    static let defaultAllowToolDisplayTitles = true
 
     var monitoringEnabled: Bool
     var leftClickOpensMenu: Bool
@@ -1412,7 +1413,7 @@ struct AgentMonitorEntryPreferences: Equatable, Sendable {
     init(
         monitoringEnabled: Bool = true,
         leftClickOpensMenu: Bool = false,
-        allowToolDisplayTitles: Bool = false,
+        allowToolDisplayTitles: Bool = AgentMonitorEntryPreferences.defaultAllowToolDisplayTitles,
         hideSessionTitles: Bool = false,
         remoteApprovalAuthorizedDeviceIDs: Set<String> = []
     ) {
@@ -1481,13 +1482,14 @@ struct AgentMonitorEntryPreferences: Equatable, Sendable {
 
     static func load(from defaults: UserDefaults = .standard) -> AgentMonitorEntryPreferences {
         let storedMonitoring = defaults.object(forKey: monitoringEnabledKey) as? Bool
+        let storedAllowTitles = defaults.object(forKey: allowToolDisplayTitlesKey) as? Bool
         let storedApprovalDevices = defaults.stringArray(
             forKey: remoteApprovalAuthorizedDeviceIDsKey
         ) ?? []
         return AgentMonitorEntryPreferences(
             monitoringEnabled: storedMonitoring ?? Self.defaultMonitoringEnabled,
             leftClickOpensMenu: defaults.bool(forKey: leftClickOpensMenuKey),
-            allowToolDisplayTitles: defaults.bool(forKey: allowToolDisplayTitlesKey),
+            allowToolDisplayTitles: storedAllowTitles ?? Self.defaultAllowToolDisplayTitles,
             hideSessionTitles: defaults.bool(forKey: hideSessionTitlesKey),
             remoteApprovalAuthorizedDeviceIDs: Set(storedApprovalDevices)
         )

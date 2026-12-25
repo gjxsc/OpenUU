@@ -667,7 +667,6 @@ struct AgentMonitorHierarchyTaskList: View {
     let reduceMotion: Bool
 
     @State private var collapsedProjectIDs: Set<String> = []
-    @State private var collapsedSessionIDs: Set<String> = []
 
     private var tasks: [AgentMonitorTask] {
         model.hierarchyTasks(hostKey: host.hostKey, source: agent.source)
@@ -718,8 +717,7 @@ struct AgentMonitorHierarchyTaskList: View {
                             project: project,
                             palette: palette,
                             reduceMotion: reduceMotion,
-                            collapsedProjectIDs: $collapsedProjectIDs,
-                            collapsedSessionIDs: $collapsedSessionIDs
+                            collapsedProjectIDs: $collapsedProjectIDs
                         )
                     }
                 }
@@ -737,7 +735,6 @@ struct AgentMonitorTaskProjectGroupView: View {
     let palette: AgentMonitorSurfacePalette
     let reduceMotion: Bool
     @Binding var collapsedProjectIDs: Set<String>
-    @Binding var collapsedSessionIDs: Set<String>
 
     @FocusState private var isFocused: Bool
     @State private var isHovered = false
@@ -823,8 +820,7 @@ struct AgentMonitorTaskProjectGroupView: View {
                         model: model,
                         session: session,
                         palette: palette,
-                        reduceMotion: reduceMotion,
-                        collapsedSessionIDs: $collapsedSessionIDs
+                        reduceMotion: reduceMotion
                     )
                 }
             }
@@ -849,149 +845,56 @@ struct AgentMonitorTaskSessionGroupView: View {
     let session: AgentMonitorTaskSessionNode
     let palette: AgentMonitorSurfacePalette
     let reduceMotion: Bool
-    @Binding var collapsedSessionIDs: Set<String>
 
     @FocusState private var isFocused: Bool
     @State private var isHovered = false
     @Environment(\.agentMonitorShowsKeyboardFocus) private var showsKeyboardFocus
 
-    private var isCollapsed: Bool {
-        collapsedSessionIDs.contains(session.id)
+    private var primaryTask: AgentMonitorTask? {
+        if let selectedID = model.selectedTaskID,
+           let selected = session.tasks.first(where: { $0.id == selectedID }) {
+            return selected
+        }
+        return session.tasks.first
     }
 
     private var showsFocusRing: Bool {
         showsKeyboardFocus && isFocused
     }
 
-    private var highlights: AgentMonitorHighlightCounts {
-        model.highlightCounts(for: session.tasks)
-    }
-
-    private var containsSelectedTask: Bool {
+    private var isSelected: Bool {
         guard let selectedTaskID = model.selectedTaskID else {
             return false
         }
         return session.tasks.contains(where: { $0.id == selectedTaskID })
     }
 
-    var body: some View {
-        VStack(spacing: 1) {
-            Button {
-                withOptionalMotion(reduceMotion) {
-                    if isCollapsed {
-                        collapsedSessionIDs.remove(session.id)
-                    } else {
-                        collapsedSessionIDs.insert(session.id)
-                    }
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                        .font(.system(size: 7.5, weight: .bold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 7)
-                        .accessibilityHidden(true)
-                    Image(systemName: "text.bubble")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(containsSelectedTask ? palette.accent : .secondary)
-                        .accessibilityHidden(true)
-                    Text(session.title)
-                        .font(.system(size: 11, weight: containsSelectedTask ? .semibold : .medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Spacer(minLength: 2)
-                    AgentMonitorHighlightDots(
-                        counts: highlights,
-                        palette: palette
-                    )
-                }
-                .padding(.leading, 12)
-                .padding(.trailing, 7)
-                .padding(.vertical, 4)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(
-                            showsFocusRing ? palette.accent : Color.clear,
-                            lineWidth: showsFocusRing
-                                ? (palette.increaseContrast ? 2.5 : 1.5)
-                                : 0
-                        )
-                )
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .focusable()
-            .focused($isFocused)
-            .onHover { isHovered = $0 }
-            .accessibilityLabel(
-                Text(
-                    "会话 \(session.title)，\(session.tasks.count) 个任务，\(highlights.accessibilityText)，\(isCollapsed ? "已折叠" : "已展开")"
-                )
-            )
-            .accessibilityHint(Text(isCollapsed ? "展开该会话的任务列表" : "折叠该会话的任务列表"))
-            .help(isCollapsed ? "展开会话" : "折叠会话")
-
-            if !isCollapsed {
-                ForEach(Array(session.tasks.enumerated()), id: \.element.id) { index, task in
-                    AgentMonitorTaskTreeLeafRow(
-                        model: model,
-                        task: task,
-                        sessionTitle: session.title,
-                        taskIndex: index,
-                        taskCount: session.tasks.count,
-                        palette: palette,
-                        reduceMotion: reduceMotion
-                    )
-                }
-            }
-        }
-        .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(isHovered ? palette.subtleFill.opacity(0.75) : Color.clear)
-        )
-    }
-}
-
-struct AgentMonitorTaskTreeLeafRow: View {
-    @ObservedObject var model: AgentMonitorPanelModel
-    let task: AgentMonitorTask
-    let sessionTitle: String
-    let taskIndex: Int
-    let taskCount: Int
-    let palette: AgentMonitorSurfacePalette
-    let reduceMotion: Bool
-
-    @FocusState private var isFocused: Bool
-    @State private var isHovered = false
-    @Environment(\.agentMonitorShowsKeyboardFocus) private var showsKeyboardFocus
-
-    private var isSelected: Bool {
-        model.selectedTaskID == task.id
-    }
-
-    private var showsFocusRing: Bool {
-        showsKeyboardFocus && isFocused
-    }
-
-    private var leafTitle: String {
-        if taskCount > 1 {
-            return "任务 \(taskIndex + 1) · \(task.phase.displayName)"
-        }
-        return task.phase.displayName
-    }
-
     private var relativeTime: String {
-        AgentMonitorRelativeTime.string(
+        guard let task = primaryTask else {
+            return ""
+        }
+        return AgentMonitorRelativeTime.string(
             from: task.updatedAt,
             to: model.referenceTime
         )
     }
 
+    private var statusSubtitle: String {
+        guard let task = primaryTask else {
+            return ""
+        }
+        if task.needsReview(at: model.referenceTime) {
+            return "\(task.phase.displayName) · \(relativeTime) · 需复查"
+        }
+        return "\(task.phase.displayName) · \(relativeTime)"
+    }
+
     private var accessibilityText: String {
+        guard let task = primaryTask else {
+            return "会话 \(session.title)"
+        }
         var parts: [String] = [
-            "\(sessionTitle) 会话下第 \(taskIndex + 1) 个任务",
+            "会话 \(session.title)",
             task.phase.displayName,
             relativeTime,
         ]
@@ -1011,93 +914,93 @@ struct AgentMonitorTaskTreeLeafRow: View {
     }
 
     var body: some View {
-        Button {
-            withOptionalMotion(reduceMotion) {
-                model.selectTask(task.id)
-            }
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: task.phase.symbolName)
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(agentPhaseColor(task.phase, palette: palette))
-                    .frame(width: 11)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(leafTitle)
-                        .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Text(
-                        task.needsReview(at: model.referenceTime)
-                            ? "\(relativeTime) · 需复查"
-                            : relativeTime
-                    )
-                    .font(.system(size: 9))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+        if let task = primaryTask {
+            Button {
+                withOptionalMotion(reduceMotion) {
+                    model.selectTask(task.id)
                 }
-                Spacer(minLength: 2)
-                if model.isTaskUnread(task.id) {
-                    Circle()
-                        .fill(palette.accent)
-                        .frame(width: 5, height: 5)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: task.phase.symbolName)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(agentPhaseColor(task.phase, palette: palette))
+                        .frame(width: 12)
                         .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text(session.title)
+                            .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Text(statusSubtitle)
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    Spacer(minLength: 2)
+                    if model.isTaskUnread(task.id) {
+                        Circle()
+                            .fill(palette.accent)
+                            .frame(width: 5, height: 5)
+                            .accessibilityHidden(true)
+                    }
+                    if model.isTaskMuted(task.id) {
+                        Image(systemName: "speaker.slash.fill")
+                            .font(.system(size: 8.5))
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
+                    ForEach(model.highlights(for: task), id: \.rawValue) { highlight in
+                        Circle()
+                            .fill(agentHighlightColor(highlight, palette: palette))
+                            .frame(width: 6.5, height: 6.5)
+                            .overlay(
+                                Circle()
+                                    .stroke(Color.black.opacity(0.18), lineWidth: 0.5)
+                            )
+                            .accessibilityHidden(true)
+                    }
                 }
-                if model.isTaskMuted(task.id) {
-                    Image(systemName: "speaker.slash.fill")
-                        .font(.system(size: 8.5))
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-                }
-                ForEach(model.highlights(for: task), id: \.rawValue) { highlight in
-                    Circle()
-                        .fill(agentHighlightColor(highlight, palette: palette))
-                        .frame(width: 6.5, height: 6.5)
-                        .overlay(
-                            Circle()
-                                .stroke(Color.black.opacity(0.18), lineWidth: 0.5)
+                .padding(.leading, 14)
+                .padding(.trailing, 8)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(
+                            isSelected
+                                ? palette.selectedFill
+                                : (isHovered ? palette.subtleFill.opacity(0.75) : Color.clear)
                         )
-                        .accessibilityHidden(true)
-                }
+                        .padding(.horizontal, 4)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .stroke(
+                            showsFocusRing
+                                ? palette.accent
+                                : (isSelected ? palette.accent.opacity(0.7) : Color.clear),
+                            lineWidth: showsFocusRing
+                                ? (palette.increaseContrast ? 2.5 : 1.5)
+                                : 1
+                        )
+                        .padding(.horizontal, 4)
+                        .allowsHitTesting(false)
+                )
+                .contentShape(Rectangle())
             }
-            .padding(.leading, 22)
-            .padding(.trailing, 7)
-            .padding(.vertical, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(
-                        isSelected
-                            ? palette.selectedFill
-                            : (isHovered ? palette.subtleFill.opacity(0.7) : Color.clear)
-                    )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .stroke(
-                        showsFocusRing
-                            ? palette.accent
-                            : (isSelected ? palette.accent.opacity(0.7) : Color.clear),
-                        lineWidth: showsFocusRing
-                            ? (palette.increaseContrast ? 2.5 : 1.5)
-                            : 1
-                    )
-                    .padding(.horizontal, 4)
-                    .allowsHitTesting(false)
-            )
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .focusable()
+            .focused($isFocused)
+            .onHover { isHovered = $0 }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(accessibilityText))
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+            .accessibilityHint(Text("查看该会话的状态、详情与时间线"))
+            .help("查看会话详情")
         }
-        .buttonStyle(.plain)
-        .focusable()
-        .focused($isFocused)
-        .onHover { isHovered = $0 }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(accessibilityText))
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .accessibilityHint(Text("查看该任务的阶段、轮次与时间线"))
-        .help("查看任务阶段、轮次与时间线")
     }
 }
 

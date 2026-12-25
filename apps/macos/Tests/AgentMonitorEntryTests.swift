@@ -325,12 +325,12 @@ struct AgentMonitorEntryTests {
         let reloadedDisabled = AgentMonitorEntryPreferences.load(from: defaults)
         require(!reloadedDisabled.monitoringEnabled && reloadedDisabled.leftClickOpensMenu,
                 "explicit disable must persist and restore upstream menu behavior")
-        require(!initial.allowToolDisplayTitles, "tool display titles must be unauthorized by default")
+        require(initial.allowToolDisplayTitles, "tool display titles must default on so session names display out of the box")
         require(!initial.hideSessionTitles, "session title hide switch must default off")
         let titled = reloadedDisabled
-            .settingAllowToolDisplayTitles(true)
+            .settingAllowToolDisplayTitles(false)
             .settingHideSessionTitles(true)
-        require(titled.allowToolDisplayTitles && titled.hideSessionTitles)
+        require(!titled.allowToolDisplayTitles && titled.hideSessionTitles)
         titled.save(to: defaults)
         let reloadedTitled = AgentMonitorEntryPreferences.load(from: defaults)
         require(reloadedTitled == titled, "title authorization and hide switch must persist")

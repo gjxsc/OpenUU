@@ -136,7 +136,7 @@ final class AgentMonitorPanelModel: ObservableObject {
             onLeftClickPreferenceChanged?(leftClickOpensMenuPreference)
         }
     }
-    @Published var allowToolDisplayTitlesPreference: Bool = false {
+    @Published var allowToolDisplayTitlesPreference: Bool = AgentMonitorEntryPreferences.defaultAllowToolDisplayTitles {
         didSet {
             guard oldValue != allowToolDisplayTitlesPreference else {
                 return

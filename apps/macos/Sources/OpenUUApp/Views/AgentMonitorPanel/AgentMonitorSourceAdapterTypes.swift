@@ -257,22 +257,35 @@ enum AgentMonitorAdapterSanitizer {
         guard let raw else {
             return nil
         }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains("\0") else {
+        guard !raw.contains("\0") else {
             return nil
         }
-        // Single-line labels only: never accept newlines or control characters.
-        for scalar in trimmed.unicodeScalars {
+        // Collapse line breaks into single spaces, while rejecting non-whitespace
+        // control characters and hidden format characters.
+        var normalized = ""
+        normalized.reserveCapacity(min(raw.count, maxLabelBytes * 2))
+        for scalar in raw.unicodeScalars {
             switch scalar.properties.generalCategory {
-            case .control, .lineSeparator, .paragraphSeparator:
-                return nil
+            case .lineSeparator, .paragraphSeparator:
+                normalized.append(" ")
+            case .control:
+                if scalar == "\n" || scalar == "\r" || scalar == "\t" {
+                    normalized.append(" ")
+                } else {
+                    return nil
+                }
             case .format:
                 if scalar.value != 0x200D {
                     return nil
                 }
+                normalized.unicodeScalars.append(scalar)
             default:
-                break
+                normalized.unicodeScalars.append(scalar)
             }
+        }
+        let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return nil
         }
         // Reuse the strict metadata sanitizer so path-like or URL-like values
         // are rejected instead of being rewritten into a partial path.
