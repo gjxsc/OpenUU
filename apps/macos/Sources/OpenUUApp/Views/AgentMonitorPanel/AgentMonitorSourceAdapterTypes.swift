@@ -69,7 +69,8 @@ struct AgentMonitorAdapterRecord: Codable, Equatable, Sendable {
         lastProgressAtMs: UInt64,
         nowMs: UInt64,
         actionable: Bool = false,
-        stale: Bool = false
+        stale: Bool = false,
+        turnNumber: Int? = nil
     ) {
         let safeUpdated = min(max(1, updatedAtMs), max(1, nowMs))
         let safeProgress = min(max(1, lastProgressAtMs), safeUpdated)
@@ -85,7 +86,12 @@ struct AgentMonitorAdapterRecord: Codable, Equatable, Sendable {
         self.source = source
         self.hostAlias = hostAlias
         self.canonicalSessionID = "session:\(AgentMonitorAdapterSanitizer.hexDigest("\(source.rawValue)|\(sessionRawID)", prefix: 24))"
-        self.turnID = "turn:\(AgentMonitorAdapterSanitizer.hexDigest("\(source.rawValue)|\(sessionRawID)|\(turnRawID)", prefix: 24))"
+        let turnDigest = AgentMonitorAdapterSanitizer.hexDigest("\(source.rawValue)|\(sessionRawID)|\(turnRawID)", prefix: 24)
+        if let turnNumber, turnNumber > 0 {
+            self.turnID = AgentMonitorTurnNumberCodec.encode(turnNumber: turnNumber, digest: turnDigest)
+        } else {
+            self.turnID = "turn:\(turnDigest)"
+        }
         self.taskID = "task:\(AgentMonitorAdapterSanitizer.hexDigest("\(source.rawValue)|\(sessionRawID)|\(turnRawID)", prefix: 32))"
         self.projectAlias = "\(source.displayName) 项目 #\(AgentMonitorAdapterSanitizer.shortDigest(projectIdentity, prefix: 8))"
         self.sessionAlias = "会话 #\(AgentMonitorAdapterSanitizer.shortDigest("\(source.rawValue)|\(sessionRawID)", prefix: 8))"

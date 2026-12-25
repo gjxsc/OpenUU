@@ -762,8 +762,8 @@ struct AgentMonitorTask: Identifiable, Codable, Equatable, Sendable {
     var resolution: AgentMonitorTaskResolution
     let authorizationID: String
     let authorizationRevision: Int
-    let turns: [AgentMonitorTurn]
-    let timeline: [AgentMonitorTimelineEvent]
+    var turns: [AgentMonitorTurn]
+    var timeline: [AgentMonitorTimelineEvent]
     var projectLabel: String? = nil
     var taskLabel: String? = nil
 
@@ -882,6 +882,329 @@ struct AgentMonitorSystemNotificationEvent: Equatable, Sendable {
             return "\(base)｜内容：\(detail)"
         }
         return "\(base)｜请前往查看"
+    }
+}
+
+// MARK: - Turn Number Wire Codec
+
+enum AgentMonitorTurnNumberCodec {
+    static func encode(turnNumber: Int, digest: String) -> String {
+        guard turnNumber > 0 else {
+            return "turn:\(digest)"
+        }
+        return "turn:n\(turnNumber):\(digest)"
+    }
+
+    static func decodeTurnNumber(from turnID: String) -> Int? {
+        let trimmed = turnID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.hasPrefix("turn:n") {
+            let rest = trimmed.dropFirst("turn:n".count)
+            if let colon = rest.firstIndex(of: ":") {
+                let digits = rest[..<colon]
+                if let value = Int(digits), value > 0, value <= 10_000 {
+                    return value
+                }
+            }
+        }
+        if trimmed.hasPrefix("turn-") {
+            let tail = trimmed.dropFirst("turn-".count)
+            if let value = Int(tail), value > 0, value <= 10_000 {
+                return value
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - Agent Monitor Notepad (Project & Session Scoped, Host-Synced)
+
+enum AgentMonitorNoteScope: String, Codable, Equatable, Sendable, CaseIterable, Identifiable {
+    case project
+    case session
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .project: return "项目"
+        case .session: return "会话"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .project: return "folder"
+        case .session: return "bubble.left.and.text.bubble.right"
+        }
+    }
+}
+
+enum AgentMonitorNoteFilter: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case active
+    case completed
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .all: return "全部"
+        case .active: return "进行中"
+        case .completed: return "已完成"
+        }
+    }
+}
+
+struct AgentMonitorNote: Identifiable, Codable, Equatable, Sendable {
+    let id: String
+    let hostKey: String
+    let hostDeviceID: String?
+    let hostDisplayName: String
+    let scope: AgentMonitorNoteScope
+    let source: AgentMonitorSource?
+    let projectName: String
+    let sessionName: String?
+    let taskID: String?
+    var title: String
+    var content: String
+    var isCompleted: Bool
+    var completedAt: Date?
+    let createdAt: Date
+    var updatedAt: Date
+    var syncedToHostAt: Date?
+
+    init(
+        id: String = "note-\(UUID().uuidString.lowercased())",
+        hostKey: String,
+        hostDeviceID: String? = nil,
+        hostDisplayName: String,
+        scope: AgentMonitorNoteScope,
+        source: AgentMonitorSource? = nil,
+        projectName: String,
+        sessionName: String? = nil,
+        taskID: String? = nil,
+        title: String,
+        content: String,
+        isCompleted: Bool = false,
+        completedAt: Date? = nil,
+        createdAt: Date = Date(),
+        updatedAt: Date = Date(),
+        syncedToHostAt: Date? = nil
+    ) {
+        self.id = id
+        self.hostKey = hostKey
+        self.hostDeviceID = hostDeviceID
+        self.hostDisplayName = hostDisplayName
+        self.scope = scope
+        self.source = source
+        self.projectName = projectName
+        self.sessionName = sessionName
+        self.taskID = taskID
+        self.title = title
+        self.content = content
+        self.isCompleted = isCompleted
+        self.completedAt = completedAt
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.syncedToHostAt = syncedToHostAt
+    }
+
+    var targetDisplayLabel: String {
+        switch scope {
+        case .project:
+            return "项目：\(projectName)"
+        case .session:
+            if let sessionName, !sessionName.isEmpty {
+                return "\(projectName) · \(sessionName)"
+            }
+            return "项目：\(projectName)"
+        }
+    }
+
+    var copyableText: String {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedTitle.isEmpty {
+            return trimmedContent
+        }
+        if trimmedContent.isEmpty {
+            return trimmedTitle
+        }
+        return "\(trimmedTitle)\n\n\(trimmedContent)"
+    }
+}
+
+struct AgentMonitorNoteSyncEnvelope: Codable, Equatable, Sendable {
+    enum Action: String, Codable, Equatable, Sendable {
+        case upsert
+        case delete
+    }
+
+    static let hashPrefix = "openuu-agent-note-v1:"
+    static let ackHashPrefix = "openuu-agent-note-ack-v1:"
+
+    let version: Int
+    let action: Action
+    let note: AgentMonitorNote?
+    let noteID: String
+    let sentAtMS: UInt64
+
+    init(
+        action: Action,
+        note: AgentMonitorNote? = nil,
+        noteID: String,
+        sentAt: Date = Date()
+    ) {
+        self.version = 1
+        self.action = action
+        self.note = note
+        self.noteID = noteID
+        self.sentAtMS = UInt64(max(1, sentAt.timeIntervalSince1970 * 1_000))
+    }
+
+    var encodedJSON: String? {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .millisecondsSince1970
+        guard let data = try? encoder.encode(self) else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func decode(from json: String) -> AgentMonitorNoteSyncEnvelope? {
+        guard let data = json.data(using: .utf8),
+              data.count <= 256 * 1024 else {
+            return nil
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .millisecondsSince1970
+        return try? decoder.decode(AgentMonitorNoteSyncEnvelope.self, from: data)
+    }
+}
+
+struct AgentMonitorNoteSyncAck: Codable, Equatable, Sendable {
+    let noteID: String
+    let receivedAtMS: UInt64
+
+    var encodedJSON: String? {
+        guard let data = try? JSONEncoder().encode(self) else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func decode(from json: String) -> AgentMonitorNoteSyncAck? {
+        guard let data = json.data(using: .utf8),
+              data.count <= 4 * 1024 else {
+            return nil
+        }
+        return try? JSONDecoder().decode(AgentMonitorNoteSyncAck.self, from: data)
+    }
+}
+
+enum AgentMonitorNoteStore {
+    static var defaultFileURL: URL {
+        let base: URL
+        if let custom = ProcessInfo.processInfo.environment["OPENUU_CONFIG_DIR"],
+           !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            base = URL(fileURLWithPath: custom, isDirectory: true)
+        } else {
+            let appSupport = FileManager.default.urls(
+                for: .applicationSupportDirectory,
+                in: .userDomainMask
+            ).first ?? URL(fileURLWithPath: NSHomeDirectory())
+                .appendingPathComponent("Library/Application Support", isDirectory: true)
+            base = appSupport.appendingPathComponent("openuu", isDirectory: true)
+        }
+        return base
+            .appendingPathComponent("agent-monitor", isDirectory: true)
+            .appendingPathComponent("notes.json")
+    }
+
+    static func load(from url: URL = defaultFileURL) -> [AgentMonitorNote] {
+        guard let data = try? Data(contentsOf: url),
+              data.count <= 4 * 1024 * 1024 else {
+            return []
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .millisecondsSince1970
+        return (try? decoder.decode([AgentMonitorNote].self, from: data)) ?? []
+    }
+
+    static func save(_ notes: [AgentMonitorNote], to url: URL = defaultFileURL) {
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .millisecondsSince1970
+        guard let data = try? encoder.encode(notes) else {
+            return
+        }
+        try? data.write(to: url, options: [.atomic])
+    }
+
+    /// Writes a human-readable Markdown mirror on the controlled host so synced notes
+    /// are also directly accessible on disk.
+    static func writeHostMarkdownMirror(
+        _ note: AgentMonitorNote,
+        baseDirectory: URL? = nil
+    ) {
+        let root = baseDirectory ?? defaultFileURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("notes-synced", isDirectory: true)
+        let safeProject = sanitizeFilenameComponent(note.projectName, fallback: "project")
+        let safeID = sanitizeFilenameComponent(note.id, fallback: "note")
+        let projectDir = root.appendingPathComponent(safeProject, isDirectory: true)
+        try? FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
+        let fileURL = projectDir.appendingPathComponent("\(safeID).md")
+        let statusText = note.isCompleted ? "已完成" : "进行中"
+        var lines: [String] = [
+            "# \(note.title.isEmpty ? note.targetDisplayLabel : note.title)",
+            "",
+            "- 范围：\(note.scope.displayName)",
+            "- 项目：\(note.projectName)",
+        ]
+        if let sessionName = note.sessionName, !sessionName.isEmpty {
+            lines.append("- 会话：\(sessionName)")
+        }
+        if let source = note.source {
+            lines.append("- Coding Agent：\(source.displayName)")
+        }
+        lines.append("- 状态：\(statusText)")
+        lines.append("")
+        lines.append(note.content)
+        lines.append("")
+        if let data = lines.joined(separator: "\n").data(using: .utf8) {
+            try? data.write(to: fileURL, options: [.atomic])
+        }
+    }
+
+    static func removeHostMarkdownMirror(
+        noteID: String,
+        projectName: String?,
+        baseDirectory: URL? = nil
+    ) {
+        let root = baseDirectory ?? defaultFileURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("notes-synced", isDirectory: true)
+        let safeID = sanitizeFilenameComponent(noteID, fallback: "note")
+        if let projectName {
+            let safeProject = sanitizeFilenameComponent(projectName, fallback: "project")
+            let url = root
+                .appendingPathComponent(safeProject, isDirectory: true)
+                .appendingPathComponent("\(safeID).md")
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    private static func sanitizeFilenameComponent(_ raw: String, fallback: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_ ."))
+        let cleaned = raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
+        let str = String(cleaned).trimmingCharacters(in: .whitespacesAndNewlines)
+        return str.isEmpty ? fallback : String(str.prefix(64))
     }
 }
 

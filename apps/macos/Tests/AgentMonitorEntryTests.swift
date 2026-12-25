@@ -4544,6 +4544,298 @@ struct AgentMonitorEntryTests {
         require(model.selectedTaskID == "task-agy-1")
     }
 
+    static func testMultiTurnAccumulationNotepadAndAgentSorting() {
+        let now = Date(timeIntervalSince1970: 1_776_100_000)
+        let hostDeviceID = "dev-sort-01"
+        let hostKey = AgentMonitorRuntimeAlias.host(hostDeviceID)
+
+        // 1. Turn number codec + Projection wire multi-turn decoding & accumulation
+        let encodedTurn5 = AgentMonitorTurnNumberCodec.encode(turnNumber: 5, digest: "abcdef0123456789")
+        require(AgentMonitorTurnNumberCodec.decodeTurnNumber(from: encodedTurn5) == 5, "must decode encoded turn number 5")
+
+        let validAuth = AgentMonitorAuthorization(
+            id: "auth-r17",
+            deviceAlias: "Mac Mini",
+            hostAlias: hostKey,
+            direction: .hostToObserver,
+            purpose: .statusProjection,
+            revision: 1,
+            issuedAt: now.addingTimeInterval(-300),
+            expiresAt: now.addingTimeInterval(3600),
+            scopes: ["status.read", "metadata.read"],
+            isMuted: false,
+            revokedAt: nil,
+            revokedReason: nil,
+            runtimeRole: .observer,
+            hostDeviceID: hostDeviceID
+        )
+        let wireContext = AgentMonitorProjectionMappingContext(
+            authorizations: [validAuth],
+            connection: AgentMonitorSnapshot.waitingForRuntime(now: now).connection,
+            now: now,
+            allowsSafeMetadata: true
+        )
+        let t1Ms = UInt64((now.addingTimeInterval(-120).timeIntervalSince1970) * 1_000)
+        let t2Ms = UInt64((now.addingTimeInterval(-60).timeIntervalSince1970) * 1_000)
+        let t3Ms = UInt64((now.addingTimeInterval(-10).timeIntervalSince1970) * 1_000)
+        let wireSnapshotJSON = """
+        {
+          "stream_id": "stream-turns-1",
+          "watermark": 10,
+          "earliest_replayable": 1,
+          "generated_at_ms": \(t3Ms),
+          "sources": [
+            {"source": "codex", "status": "ok", "host_version": "Codex", "coverage": "Codex JSONL", "confidence": "reported", "observed_at_ms": \(t3Ms)},
+            {"source": "antigravity", "status": "ok", "host_version": "Antigravity", "coverage": "SQLite", "confidence": "reported", "observed_at_ms": \(t3Ms)}
+          ],
+          "records": [
+            {
+              "task_id": "task:codex-turn-1",
+              "canonical_session_id": "session:codex-multi",
+              "turn_id": "turn:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "source": "codex",
+              "host_alias": "\(hostKey)",
+              "project_alias": "OpenUU",
+              "session_alias": "会话 #multi",
+              "phase": "completed",
+              "wait_reason": "unspecified",
+              "confidence": "reported",
+              "coverage": "Codex JSONL",
+              "observed_at_ms": \(t1Ms),
+              "updated_at_ms": \(t1Ms),
+              "last_progress_at_ms": \(t1Ms),
+              "actionable": false,
+              "stale": false
+            },
+            {
+              "task_id": "task:codex-turn-2",
+              "canonical_session_id": "session:codex-multi",
+              "turn_id": "turn:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "source": "codex",
+              "host_alias": "\(hostKey)",
+              "project_alias": "OpenUU",
+              "session_alias": "会话 #multi",
+              "phase": "running",
+              "wait_reason": "unspecified",
+              "confidence": "reported",
+              "coverage": "Codex JSONL",
+              "observed_at_ms": \(t2Ms),
+              "updated_at_ms": \(t2Ms),
+              "last_progress_at_ms": \(t2Ms),
+              "actionable": false,
+              "stale": false
+            },
+            {
+              "task_id": "task:agy-turn-5",
+              "canonical_session_id": "session:agy-single",
+              "turn_id": "\(encodedTurn5)",
+              "source": "antigravity",
+              "host_alias": "\(hostKey)",
+              "project_alias": "OpenUU",
+              "session_alias": "会话 #agy",
+              "phase": "running",
+              "wait_reason": "unspecified",
+              "confidence": "reported",
+              "coverage": "SQLite",
+              "observed_at_ms": \(t3Ms),
+              "updated_at_ms": \(t3Ms),
+              "last_progress_at_ms": \(t3Ms),
+              "actionable": false,
+              "stale": false
+            }
+          ]
+        }
+        """
+        let wireDecoder = JSONDecoder()
+        wireDecoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decodedWire = try? wireDecoder.decode(
+            AgentMonitorProjectionSnapshotPayload.self,
+            from: Data(wireSnapshotJSON.utf8)
+        )
+        require(decodedWire != nil, "multi-turn wire snapshot must decode")
+        let mappedSnap = AgentMonitorProjectionWireMapper.mapSnapshot(decodedWire!, context: wireContext)
+        require(mappedSnap != nil, "multi-turn snapshot must map")
+
+        let model = AgentMonitorPanelModel(
+            snapshot: AgentMonitorSnapshot.waitingForRuntime(now: now),
+            now: now
+        )
+        require(model.apply(snapshot: mappedSnap!, now: now))
+        let codexTask2 = model.snapshot.tasks.first(where: { $0.id == "task:codex-turn-2" })!
+        let codexTurns = model.sessionTurns(for: codexTask2)
+        require(codexTurns.map(\.number) == [1, 2], "Codex multi-turn session must report turns [1, 2], got \(codexTurns.map(\.number))")
+
+        let agyTask = model.snapshot.tasks.first(where: { $0.id == "task:agy-turn-5" })!
+        let agyTurns = model.sessionTurns(for: agyTask)
+        require(agyTurns.map(\.number) == [5], "Antigravity encoded turn 5 must report turn 5, got \(agyTurns.map(\.number))")
+
+        // Next snapshot advances Antigravity to turn 6; model must accumulate turns [5, 6]!
+        let encodedTurn6 = AgentMonitorTurnNumberCodec.encode(turnNumber: 6, digest: "fedcba9876543210")
+        let t4 = now.addingTimeInterval(5)
+        let agyTask6 = AgentMonitorTask(
+            id: "task:agy-turn-6",
+            source: .antigravity,
+            hostAlias: hostKey,
+            projectAlias: "OpenUU",
+            sessionAlias: "会话 #agy",
+            phase: .completed,
+            waitReason: nil,
+            confidence: .reported,
+            coverage: "SQLite",
+            observedAt: t4,
+            updatedAt: t4,
+            lastProgressAt: t4,
+            actionable: false,
+            stale: false,
+            resolution: .active,
+            authorizationID: validAuth.id,
+            authorizationRevision: validAuth.revision,
+            turns: [AgentMonitorTurn(id: encodedTurn6, number: 6, phase: .completed, waitReason: nil, startedAt: t4, endedAt: t4, confidence: .reported)],
+            timeline: []
+        )
+        var snapNext = mappedSnap!
+        snapNext.watermark = 11
+        snapNext.tasks = [codexTask2, agyTask6]
+        require(model.apply(snapshot: snapNext, now: t4))
+        let agyAccumulated = model.sessionTurns(for: agyTask6)
+        require(agyAccumulated.map(\.number) == [5, 6], "Antigravity turns must accumulate across snapshots [5, 6], got \(agyAccumulated.map(\.number))")
+
+        // 2. Notepad CRUD, persistence, Host sync, completion toggle, and one-click copy text
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("openuu-notes-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let observerNotesURL = tempDir.appendingPathComponent("observer-notes.json")
+        let hostNotesURL = tempDir.appendingPathComponent("host-notes.json")
+        let hostMirrorDir = tempDir.appendingPathComponent("notes-synced", isDirectory: true)
+
+        model.enableNotePersistence(at: observerNotesURL)
+        let hostModel = AgentMonitorPanelModel(
+            snapshot: AgentMonitorSnapshot.waitingForRuntime(now: now),
+            now: now
+        )
+        hostModel.enableNotePersistence(at: hostNotesURL)
+
+        var syncedEnvelopes: [AgentMonitorNoteSyncEnvelope] = []
+        model.onNoteSyncRequested = { envelope, _, _ in
+            syncedEnvelopes.append(envelope)
+            return hostModel.applyIncomingSyncedNote(
+                envelope,
+                writeHostMirror: true,
+                mirrorDirectory: hostMirrorDir,
+                now: now
+            )
+        }
+
+        let projNote = model.saveNote(
+            scope: .project,
+            hostKey: hostKey,
+            hostDeviceID: hostDeviceID,
+            hostDisplayName: "Mac Mini",
+            source: .codex,
+            projectName: "OpenUU",
+            sessionName: nil,
+            taskID: nil,
+            title: "优化通知交互",
+            content: "点击横幅后直接定位到审批卡片",
+            now: now
+        )
+        require(projNote != nil, "project note must save")
+        require(projNote!.syncedToHostAt != nil, "saved note must mark syncedToHostAt when Host sync succeeds")
+        require(projNote!.copyableText.contains("优化通知交互") && projNote!.copyableText.contains("点击横幅后直接定位到审批卡片"))
+        require(hostModel.notes.count == 1 && hostModel.notes[0].id == projNote!.id, "Host must receive synced project note")
+
+        let sessNote = model.saveNote(
+            scope: .session,
+            hostKey: hostKey,
+            hostDeviceID: hostDeviceID,
+            hostDisplayName: "Mac Mini",
+            source: .antigravity,
+            projectName: "OpenUU",
+            sessionName: "修复轮次显示",
+            taskID: agyTask6.id,
+            title: "验证多轮累加",
+            content: "测试 Codex 和 Antigravity 轮次",
+            now: now.addingTimeInterval(2)
+        )
+        require(sessNote != nil && sessNote!.scope == .session)
+        require(model.toggleNoteCompleted(sessNote!.id, now: now.addingTimeInterval(4)))
+        require(model.notes.first(where: { $0.id == sessNote!.id })?.isCompleted == true, "toggleNoteCompleted must mark note completed")
+        require(hostModel.notes.first(where: { $0.id == sessNote!.id })?.isCompleted == true, "completion status must sync to Host")
+        require(model.activeNoteCount == 1, "activeNoteCount must exclude completed notes")
+
+        // Verify persistence reload
+        let reloaded = AgentMonitorNoteStore.load(from: observerNotesURL)
+        require(reloaded.count == 2, "notes must persist to disk")
+        let mirrorFiles = (try? FileManager.default.contentsOfDirectory(
+            at: hostMirrorDir.appendingPathComponent("OpenUU"),
+            includingPropertiesForKeys: nil
+        )) ?? []
+        require(mirrorFiles.count == 2, "Host must write readable Markdown mirror files for synced notes")
+
+        // 3. Coding Agent list sorting: 待处理 > 运行中 > 已结束(未消红点) > 无任务/已消红点无其他进行中任务
+        let sortModel = AgentMonitorPanelModel(
+            snapshot: AgentMonitorSnapshot.waitingForRuntime(now: now),
+            now: now
+        )
+        sortModel.updateRunningApps(
+            deviceID: hostDeviceID,
+            apps: [
+                AgentMonitorRunningApp(bundleID: "com.google.antigravity", name: "Antigravity"),
+                AgentMonitorRunningApp(bundleID: "com.stablyai.orca", name: "Orca"),
+                AgentMonitorRunningApp(bundleID: "com.openai.codex", name: "Codex"),
+                AgentMonitorRunningApp(bundleID: "com.tencent.workbuddy.mac", name: "WorkBuddy"),
+                AgentMonitorRunningApp(bundleID: "dev.zcode.app", name: "ZCode"),
+            ]
+        )
+        func makeSortTask(id: String, source: AgentMonitorSource, phase: AgentMonitorPhase, updatedAt: Date) -> AgentMonitorTask {
+            AgentMonitorTask(
+                id: id,
+                source: source,
+                hostAlias: hostKey,
+                projectAlias: "P",
+                sessionAlias: "S-\(id)",
+                phase: phase,
+                waitReason: phase == .waitingApproval ? .approval : nil,
+                confidence: .reported,
+                coverage: "ok",
+                observedAt: updatedAt,
+                updatedAt: updatedAt,
+                lastProgressAt: updatedAt,
+                actionable: phase == .waitingApproval,
+                stale: false,
+                resolution: .active,
+                authorizationID: validAuth.id,
+                authorizationRevision: 1,
+                turns: [],
+                timeline: []
+            )
+        }
+        let tWaiting = makeSortTask(id: "sort-wait", source: .workbuddy, phase: .waitingApproval, updatedAt: now.addingTimeInterval(-30))
+        let tRunning = makeSortTask(id: "sort-run", source: .orca, phase: .running, updatedAt: now.addingTimeInterval(-20))
+        let tEnded = makeSortTask(id: "sort-end", source: .zcode, phase: .completed, updatedAt: now.addingTimeInterval(-5))
+        // Antigravity & Codex have 0 tasks.
+        var sortSnap = AgentMonitorSnapshot.waitingForRuntime(now: now)
+        sortSnap.streamID = "stream-sort"
+        sortSnap.authorizations = [validAuth]
+        sortSnap.tasks = [tWaiting, tRunning, tEnded]
+        require(sortModel.apply(snapshot: sortSnap, now: now))
+
+        let orderBefore = sortModel.controlledHostSummaries.first(where: { $0.hostKey == hostKey })?.agents.map(\.source) ?? []
+        require(
+            orderBefore == [.workbuddy, .orca, .zcode, .antigravity, .codex],
+            "expected [待处理(workbuddy), 运行中(orca), 已结束未消红点(zcode), 无任务(antigravity, codex)], got \(orderBefore)"
+        )
+
+        // Viewing ZCode's ended session clears its red dot -> ZCode has no pending/running/unseen-ended tasks,
+        // so it must be treated identically to 无任务状态 and sort alphabetically AFTER Antigravity & Codex!
+        sortModel.selectTask(tEnded.id)
+        let orderAfter = sortModel.controlledHostSummaries.first(where: { $0.hostKey == hostKey })?.agents.map(\.source) ?? []
+        require(
+            orderAfter == [.workbuddy, .orca, .antigravity, .codex, .zcode],
+            "after clearing ended highlight, ZCode must sort in 无任务 tier [workbuddy, orca, antigravity, codex, zcode], got \(orderAfter)"
+        )
+    }
+
     static func main() {
         run("entry preferences", testEntryPreferences)
         run("menu bar routing", testMenuBarRouting)
@@ -4583,6 +4875,10 @@ struct AgentMonitorEntryTests {
         run(
             "app icons & macOS native system notifications",
             testAppIconsAndNativeSystemNotifications
+        )
+        run(
+            "multi-turn accumulation, host-synced notepad & agent sorting",
+            testMultiTurnAccumulationNotepadAndAgentSorting
         )
         do {
             try testSampleSanitizationAndReadOnlyActions()

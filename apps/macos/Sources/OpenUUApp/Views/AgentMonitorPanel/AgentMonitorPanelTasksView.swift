@@ -762,61 +762,87 @@ struct AgentMonitorTaskProjectGroupView: View {
 
     var body: some View {
         VStack(spacing: 1) {
-            Button {
-                withOptionalMotion(reduceMotion) {
-                    if isCollapsed {
-                        collapsedProjectIDs.remove(project.id)
-                    } else {
-                        collapsedProjectIDs.insert(project.id)
+            HStack(spacing: 2) {
+                Button {
+                    withOptionalMotion(reduceMotion) {
+                        if isCollapsed {
+                            collapsedProjectIDs.remove(project.id)
+                        } else {
+                            collapsedProjectIDs.insert(project.id)
+                        }
                     }
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 8)
-                        .accessibilityHidden(true)
-                    Image(systemName: isFallbackProject ? "folder" : "folder.fill")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(isFallbackProject ? .secondary : palette.accent)
-                        .accessibilityHidden(true)
-                    Text(project.title)
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Spacer(minLength: 2)
-                    AgentMonitorHighlightDots(
-                        counts: highlights,
-                        palette: palette
-                    )
-                }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 5)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(
-                            showsFocusRing ? palette.accent : Color.clear,
-                            lineWidth: showsFocusRing
-                                ? (palette.increaseContrast ? 2.5 : 1.5)
-                                : 0
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 8)
+                            .accessibilityHidden(true)
+                        Image(systemName: isFallbackProject ? "folder" : "folder.fill")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(isFallbackProject ? .secondary : palette.accent)
+                            .accessibilityHidden(true)
+                        Text(project.title)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 2)
+                        AgentMonitorHighlightDots(
+                            counts: highlights,
+                            palette: palette
                         )
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(
+                                showsFocusRing ? palette.accent : Color.clear,
+                                lineWidth: showsFocusRing
+                                    ? (palette.increaseContrast ? 2.5 : 1.5)
+                                    : 0
+                            )
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusable()
+                .focused($isFocused)
+                .onHover { isHovered = $0 }
+                .accessibilityLabel(
+                    Text(
+                        "项目 \(project.title)，\(project.sessions.count) 个会话，\(project.tasks.count) 个任务，\(highlights.accessibilityText)，\(isCollapsed ? "已折叠" : "已展开")"
+                    )
                 )
-                .contentShape(Rectangle())
+                .accessibilityHint(Text(isCollapsed ? "展开项目会话列表" : "折叠项目会话列表"))
+                .help(isCollapsed ? "展开项目" : "折叠项目")
+
+                Button {
+                    let firstTask = project.tasks.first
+                    let hostKey = firstTask?.hostAlias ?? model.selectedHostKey ?? ""
+                    let hostDeviceID = model.controlledHostSummaries.first(where: { $0.hostKey == hostKey })?.hostDeviceID
+                    withOptionalMotion(reduceMotion) {
+                        model.openNoteComposer(
+                            scope: .project,
+                            hostKey: hostKey,
+                            hostDeviceID: hostDeviceID,
+                            hostDisplayName: hostKey.isEmpty ? "本机" : model.displayHostName(forHostAlias: hostKey),
+                            source: firstTask?.source ?? model.selectedAgentSource,
+                            projectName: project.title
+                        )
+                    }
+                } label: {
+                    Image(systemName: "note.text.badge.plus")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .help("为项目「\(project.title)」创建记事本")
+                .accessibilityLabel(Text("为项目 \(project.title) 创建记事本"))
             }
-            .buttonStyle(.plain)
-            .focusable()
-            .focused($isFocused)
-            .onHover { isHovered = $0 }
-            .accessibilityLabel(
-                Text(
-                    "项目 \(project.title)，\(project.sessions.count) 个会话，\(project.tasks.count) 个任务，\(highlights.accessibilityText)，\(isCollapsed ? "已折叠" : "已展开")"
-                )
-            )
-            .accessibilityHint(Text(isCollapsed ? "展开项目会话列表" : "折叠项目会话列表"))
-            .help(isCollapsed ? "展开项目" : "折叠项目")
 
             if !isCollapsed {
                 ForEach(project.sessions) { session in
@@ -1845,6 +1871,7 @@ struct AgentMonitorTaskDetailContent: View {
                     }
                 }
 
+                let linkedNotes = model.notes(forTask: task)
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
                         ForEach(supportedActions, id: \.rawValue) { action in
@@ -1860,6 +1887,31 @@ struct AgentMonitorTaskDetailContent: View {
                             .controlSize(.small)
                             .accessibilityLabel(Text(actionTitle(action)))
                         }
+                        Button {
+                            let hostDeviceID = model.controlledHostSummaries
+                                .first(where: { $0.hostKey == task.hostAlias })?.hostDeviceID
+                            withOptionalMotion(reduceMotion) {
+                                model.openNoteComposer(
+                                    scope: .session,
+                                    hostKey: task.hostAlias,
+                                    hostDeviceID: hostDeviceID,
+                                    hostDisplayName: model.displayHostName(forHostAlias: task.hostAlias),
+                                    source: task.source,
+                                    projectName: task.displayProjectName,
+                                    sessionName: task.displayTaskName,
+                                    taskID: task.id
+                                )
+                            }
+                        } label: {
+                            Label(
+                                linkedNotes.isEmpty ? "记事本" : "记事本 (\(linkedNotes.count))",
+                                systemImage: "note.text.badge.plus"
+                            )
+                            .font(.system(size: 11, weight: .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("针对该会话创建记事本并同步至被控端")
                         Spacer(minLength: 0)
                     }
                     Text(
@@ -1967,18 +2019,20 @@ struct AgentMonitorTaskDetailContent: View {
                     )
                 }
 
+                let sessionTurns = model.sessionTurns(for: task)
+                let reportedTurnTotal = max(sessionTurns.count, sessionTurns.map(\.number).max() ?? 0)
                 VStack(alignment: .leading, spacing: 7) {
                     AgentMonitorDetailSectionHeader(
                         title: "轮次",
-                        count: task.turns.count,
+                        count: reportedTurnTotal,
                         palette: palette
                     )
-                    if task.turns.isEmpty {
+                    if sessionTurns.isEmpty {
                         Text("来源未报告轮次；保持未知，不推断内容。")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     } else {
-                        ForEach(task.turns) { turn in
+                        ForEach(sessionTurns.reversed()) { turn in
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 6) {
                                     Text("第 \(turn.number) 轮")

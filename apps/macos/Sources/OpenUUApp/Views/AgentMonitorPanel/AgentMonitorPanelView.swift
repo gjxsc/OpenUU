@@ -112,6 +112,12 @@ struct AgentMonitorMainContentView: View {
                         palette: palette,
                         reduceMotion: reduceMotion
                     )
+                case .notes:
+                    AgentMonitorNotesSection(
+                        model: model,
+                        palette: palette,
+                        reduceMotion: reduceMotion
+                    )
                 case .sources:
                     AgentMonitorSourcesSection(
                         model: model,
@@ -261,6 +267,8 @@ struct AgentMonitorSectionPicker: View {
         switch section {
         case .tasks:
             return "任务 \(model.snapshot.tasks.count)"
+        case .notes:
+            return model.activeNoteCount > 0 ? "记事本 \(model.activeNoteCount)" : "记事本"
         default:
             return section.displayName
         }

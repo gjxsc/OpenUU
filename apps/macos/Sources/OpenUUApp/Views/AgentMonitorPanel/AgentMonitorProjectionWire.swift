@@ -311,8 +311,30 @@ enum AgentMonitorProjectionWireMapper {
         identity: AuthorizationIdentity,
         context: AgentMonitorProjectionMappingContext
     ) -> [AgentMonitorTask]? {
-        var result: [AgentMonitorTask] = []
+        struct PreparedPayload {
+            let payload: AgentMonitorProjectionTaskPayload
+            let source: AgentMonitorSource
+            let phase: AgentMonitorPhase
+            let waitReason: AgentMonitorWaitReason?
+            let confidence: AgentMonitorConfidence
+            let observedAt: Date
+            let updatedAt: Date
+            let lastProgressAt: Date
+            let actionable: Bool
+            let endedAt: Date?
+            let projectLabel: String?
+            let taskLabel: String?
+            let resolvedHostAlias: String
+            let sessionKey: String
+        }
+
         let authorizationIsValid = identity.isValid(in: context.authorizations, at: context.now)
+        let authorizationHostAlias = identity.hostAlias
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var prepared: [PreparedPayload] = []
+        prepared.reserveCapacity(payloads.count)
+
         for payload in payloads {
             guard let source = mapSource(payload.source),
                   let phase = mapPhase(payload.phase),
@@ -343,51 +365,113 @@ enum AgentMonitorProjectionWireMapper {
             ) else {
                 return nil
             }
-            let turn = AgentMonitorTurn(
-                id: payload.turnId,
-                number: 1,
-                phase: phase,
-                waitReason: waitReason,
-                startedAt: observedAt,
-                endedAt: endedAt,
-                confidence: confidence
-            )
-            let timeline = AgentMonitorTimelineEvent(
-                id: "\(payload.taskId):\(payload.updatedAtMs):phase",
-                timestamp: updatedAt,
-                kind: .phaseChanged,
-                phase: phase,
-                waitReason: waitReason,
-                confidence: confidence
-            )
-            let authorizationHostAlias = identity.hostAlias
-                .trimmingCharacters(in: .whitespacesAndNewlines)
             let resolvedHostAlias = authorizationHostAlias.isEmpty
                 ? payload.hostAlias
                 : authorizationHostAlias
-            result.append(
-                AgentMonitorTask(
-                    id: payload.taskId,
+            let sessionKey = "\(resolvedHostAlias)|\(source.rawValue)|\(payload.sessionAlias)"
+            prepared.append(
+                PreparedPayload(
+                    payload: payload,
                     source: source,
-                    hostAlias: resolvedHostAlias,
-                    projectAlias: payload.projectAlias,
-                    sessionAlias: payload.sessionAlias,
                     phase: phase,
                     waitReason: waitReason,
                     confidence: confidence,
-                    coverage: payload.coverage,
                     observedAt: observedAt,
                     updatedAt: updatedAt,
                     lastProgressAt: lastProgressAt,
                     actionable: actionable,
-                    stale: payload.stale,
+                    endedAt: endedAt,
+                    projectLabel: projectLabel,
+                    taskLabel: taskLabel,
+                    resolvedHostAlias: resolvedHostAlias,
+                    sessionKey: sessionKey
+                )
+            )
+        }
+
+        // Assign real sequential turn numbers per session (honoring explicit encoded turn numbers
+        // from adapters and chronological order when a session has multiple turns in the same snapshot).
+        var groupedIndices: [String: [Int]] = [:]
+        for index in prepared.indices {
+            groupedIndices[prepared[index].sessionKey, default: []].append(index)
+        }
+        var turnByPayloadIndex: [Int: AgentMonitorTurn] = [:]
+        var sessionTurnsByKey: [String: [AgentMonitorTurn]] = [:]
+
+        for (sessionKey, indices) in groupedIndices {
+            let chronological = indices.sorted { lhs, rhs in
+                let a = prepared[lhs]
+                let b = prepared[rhs]
+                if a.observedAt != b.observedAt {
+                    return a.observedAt < b.observedAt
+                }
+                if a.updatedAt != b.updatedAt {
+                    return a.updatedAt < b.updatedAt
+                }
+                return a.payload.taskId < b.payload.taskId
+            }
+            var sessionTurns: [AgentMonitorTurn] = []
+            var nextNumber = 1
+            for idx in chronological {
+                let item = prepared[idx]
+                let explicit = AgentMonitorTurnNumberCodec.decodeTurnNumber(from: item.payload.turnId)
+                let number = max(explicit ?? nextNumber, nextNumber)
+                nextNumber = number + 1
+                let turn = AgentMonitorTurn(
+                    id: item.payload.turnId,
+                    number: number,
+                    phase: item.phase,
+                    waitReason: item.waitReason,
+                    startedAt: item.observedAt,
+                    endedAt: item.endedAt,
+                    confidence: item.confidence
+                )
+                turnByPayloadIndex[idx] = turn
+                if let existingIdx = sessionTurns.firstIndex(where: { $0.id == turn.id }) {
+                    sessionTurns[existingIdx] = turn
+                } else {
+                    sessionTurns.append(turn)
+                }
+            }
+            sessionTurnsByKey[sessionKey] = sessionTurns
+        }
+
+        var result: [AgentMonitorTask] = []
+        result.reserveCapacity(prepared.count)
+        for (index, item) in prepared.enumerated() {
+            let ownTurn = turnByPayloadIndex[index]!
+            let sessionTurns = sessionTurnsByKey[item.sessionKey] ?? [ownTurn]
+            let timeline = AgentMonitorTimelineEvent(
+                id: "\(item.payload.taskId):\(item.payload.updatedAtMs):phase",
+                timestamp: item.updatedAt,
+                kind: .phaseChanged,
+                phase: item.phase,
+                waitReason: item.waitReason,
+                confidence: item.confidence
+            )
+            result.append(
+                AgentMonitorTask(
+                    id: item.payload.taskId,
+                    source: item.source,
+                    hostAlias: item.resolvedHostAlias,
+                    projectAlias: item.payload.projectAlias,
+                    sessionAlias: item.payload.sessionAlias,
+                    phase: item.phase,
+                    waitReason: item.waitReason,
+                    confidence: item.confidence,
+                    coverage: item.payload.coverage,
+                    observedAt: item.observedAt,
+                    updatedAt: item.updatedAt,
+                    lastProgressAt: item.lastProgressAt,
+                    actionable: item.actionable,
+                    stale: item.payload.stale,
                     resolution: .active,
                     authorizationID: identity.id,
                     authorizationRevision: identity.revision,
-                    turns: [turn],
+                    turns: sessionTurns.isEmpty ? [ownTurn] : sessionTurns,
                     timeline: [timeline],
-                    projectLabel: projectLabel,
-                    taskLabel: taskLabel
+                    projectLabel: item.projectLabel,
+                    taskLabel: item.taskLabel
                 )
             )
         }

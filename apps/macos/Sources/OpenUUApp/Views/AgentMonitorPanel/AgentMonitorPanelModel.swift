@@ -3,6 +3,7 @@ import Foundation
 
 enum AgentMonitorPanelSection: String, CaseIterable, Identifiable, Sendable {
     case tasks
+    case notes
     case sources
     case authorizations
     case connection
@@ -12,6 +13,7 @@ enum AgentMonitorPanelSection: String, CaseIterable, Identifiable, Sendable {
     var displayName: String {
         switch self {
         case .tasks: return "任务"
+        case .notes: return "记事本"
         case .sources: return "来源"
         case .authorizations: return "授权"
         case .connection: return "连接"
@@ -21,11 +23,26 @@ enum AgentMonitorPanelSection: String, CaseIterable, Identifiable, Sendable {
     var symbolName: String {
         switch self {
         case .tasks: return "list.bullet.rectangle"
+        case .notes: return "note.text"
         case .sources: return "square.grid.2x2"
         case .authorizations: return "checkmark.shield"
         case .connection: return "point.3.connected.trianglepath.dotted"
         }
     }
+}
+
+struct AgentMonitorNoteDraft: Equatable, Sendable {
+    var editingNoteID: String?
+    var scope: AgentMonitorNoteScope
+    var hostKey: String
+    var hostDeviceID: String?
+    var hostDisplayName: String
+    var source: AgentMonitorSource?
+    var projectName: String
+    var sessionName: String
+    var taskID: String?
+    var title: String
+    var content: String
 }
 
 enum AgentMonitorPanelOverlay: Equatable, Sendable {
@@ -122,6 +139,11 @@ final class AgentMonitorPanelModel: ObservableObject {
     @Published private(set) var selectedAgentSource: AgentMonitorSource?
     @Published private(set) var pendingApprovalGrant: AgentMonitorPendingApprovalGrant?
     @Published private(set) var approvalItems: [AgentMonitorApprovalItem] = []
+    @Published private(set) var notes: [AgentMonitorNote] = []
+    @Published var noteFilter: AgentMonitorNoteFilter = .all
+    @Published var noteScopeFilter: AgentMonitorNoteScope? = nil
+    @Published var noteSearchText: String = ""
+    @Published var noteDraft: AgentMonitorNoteDraft? = nil
     @Published var observerTarget: String = ""
     @Published var observerPortText: String = "39481"
     @Published var observerPIN: String = ""
@@ -179,7 +201,9 @@ final class AgentMonitorPanelModel: ObservableObject {
     var openRemoteDesktopHandler: ((String, String?) -> AgentMonitorRuntimeActionResult)?
     var openRemoteAppHandler: ((String, String?, AgentMonitorSource, String, String) -> AgentMonitorRuntimeActionResult)?
     var onSystemNotificationEvents: (([AgentMonitorSystemNotificationEvent]) -> Void)?
+    var onNoteSyncRequested: ((AgentMonitorNoteSyncEnvelope, String, String?) -> Bool)?
 
+    private var noteStorageURL: URL?
     private var hasAppliedDelta = false
     private var hostAuthorizationIDs: Set<String> = []
     private var observerAuthorizationIDs: Set<String> = []
@@ -652,14 +676,19 @@ final class AgentMonitorPanelModel: ObservableObject {
                     continue
                 }
                 includedTasks.append(contentsOf: sourceTasks)
+                let agentHighlights = highlightCounts(for: sourceTasks)
+                let activeTierUpdatedAt = activeStatusLatestUpdatedAt(
+                    for: sourceTasks,
+                    highlights: agentHighlights
+                )
                 agents.append(
                     AgentMonitorAgentSummary(
                         hostKey: hostKey,
                         hostDisplayName: displayName,
                         source: source,
                         taskCount: sourceTasks.count,
-                        highlights: highlightCounts(for: sourceTasks),
-                        latestUpdatedAt: sourceTasks.map(\.updatedAt).max() ?? .distantPast
+                        highlights: agentHighlights,
+                        latestUpdatedAt: activeTierUpdatedAt
                     )
                 )
             }
@@ -669,8 +698,14 @@ final class AgentMonitorPanelModel: ObservableObject {
                 if lhsPriority != rhsPriority {
                     return lhsPriority < rhsPriority
                 }
-                if lhs.latestUpdatedAt != rhs.latestUpdatedAt {
+                // Within active tiers (待处理 / 运行中 / 未消亮点已结束), sort by newest active task.
+                // Within tier 3 (已消亮点无其他进行中任务 & 无任务), treat identically as 无任务状态.
+                if lhsPriority < 3, lhs.latestUpdatedAt != rhs.latestUpdatedAt {
                     return lhs.latestUpdatedAt > rhs.latestUpdatedAt
+                }
+                let nameOrder = lhs.displayName.localizedStandardCompare(rhs.displayName)
+                if nameOrder != .orderedSame {
+                    return nameOrder == .orderedAscending
                 }
                 return lhs.source.rawValue < rhs.source.rawValue
             }
@@ -1222,11 +1257,82 @@ final class AgentMonitorPanelModel: ObservableObject {
         endedHighlightKey(for: task)
     }
 
-    private func recordTaskViewed(_ task: AgentMonitorTask) {
-        guard hasUnseenEndedHighlight(task) else {
-            return
+    private func activeStatusLatestUpdatedAt(
+        for tasks: [AgentMonitorTask],
+        highlights: AgentMonitorHighlightCounts
+    ) -> Date {
+        if highlights.pending > 0 {
+            return tasks
+                .filter { hasPendingHighlight($0) }
+                .map(\.updatedAt)
+                .max() ?? .distantPast
         }
-        viewedEndedTaskKeys.insert(endedHighlightKey(for: task))
+        if highlights.running > 0 {
+            return tasks
+                .filter { $0.resolution == .active && $0.group == .running }
+                .map(\.updatedAt)
+                .max() ?? .distantPast
+        }
+        if highlights.ended > 0 {
+            return tasks
+                .filter { hasUnseenEndedHighlight($0) }
+                .map(\.updatedAt)
+                .max() ?? .distantPast
+        }
+        return .distantPast
+    }
+
+    private func recordTaskViewed(_ task: AgentMonitorTask) {
+        if hasUnseenEndedHighlight(task) {
+            viewedEndedTaskKeys.insert(endedHighlightKey(for: task))
+        }
+        // In the 2-level Project -> Session hierarchy, viewing a session clears
+        // ended highlights for all completed turns belonging to that session.
+        for peer in snapshot.tasks
+        where peer.hostAlias == task.hostAlias
+            && peer.source == task.source
+            && peer.sessionAlias == task.sessionAlias
+            && hasUnseenEndedHighlight(peer) {
+            viewedEndedTaskKeys.insert(endedHighlightKey(for: peer))
+        }
+    }
+
+    func sessionTurns(for task: AgentMonitorTask) -> [AgentMonitorTurn] {
+        var byID: [String: AgentMonitorTurn] = [:]
+        var orderedIDs: [String] = []
+        let relatedTasks = snapshot.tasks.filter {
+            $0.hostAlias == task.hostAlias
+                && $0.source == task.source
+                && $0.sessionAlias == task.sessionAlias
+        }
+        let allTasks = relatedTasks.isEmpty ? [task] : relatedTasks
+        for item in allTasks {
+            for turn in item.turns {
+                if let existing = byID[turn.id] {
+                    byID[turn.id] = AgentMonitorTurn(
+                        id: turn.id,
+                        number: max(existing.number, turn.number),
+                        phase: turn.phase,
+                        waitReason: turn.waitReason ?? existing.waitReason,
+                        startedAt: min(existing.startedAt, turn.startedAt),
+                        endedAt: turn.endedAt ?? existing.endedAt,
+                        confidence: turn.confidence
+                    )
+                } else {
+                    byID[turn.id] = turn
+                    orderedIDs.append(turn.id)
+                }
+            }
+        }
+        return orderedIDs.compactMap { byID[$0] }.sorted { lhs, rhs in
+            if lhs.number != rhs.number {
+                return lhs.number < rhs.number
+            }
+            if lhs.startedAt != rhs.startedAt {
+                return lhs.startedAt < rhs.startedAt
+            }
+            return lhs.id < rhs.id
+        }
     }
 
     private func reconcileHighlightTracking(tasks: [AgentMonitorTask]) {
@@ -2839,9 +2945,20 @@ final class AgentMonitorPanelModel: ObservableObject {
         }
 
         var mergedTasks = incoming.tasks
+        var previousBySessionKey: [String: AgentMonitorTask] = [:]
+        for previous in snapshot.tasks {
+            let key = "\(previous.hostAlias)|\(previous.source.rawValue)|\(previous.sessionAlias)"
+            if let existing = previousBySessionKey[key], existing.updatedAt >= previous.updatedAt {
+                continue
+            }
+            previousBySessionKey[key] = previous
+        }
         for index in mergedTasks.indices {
             let authorization = mergedAuthorizations.first(where: { $0.id == mergedTasks[index].authorizationID })
-            if let previous = snapshot.tasks.first(where: { $0.id == mergedTasks[index].id }) {
+            let sessionKey = "\(mergedTasks[index].hostAlias)|\(mergedTasks[index].source.rawValue)|\(mergedTasks[index].sessionAlias)"
+            let previousExact = snapshot.tasks.first(where: { $0.id == mergedTasks[index].id })
+            let previousForTurns = previousExact ?? previousBySessionKey[sessionKey]
+            if let previous = previousExact {
                 if previous.resolution == .revoked {
                     mergedTasks[index].resolution = .revoked
                     mergedTasks[index].actionable = false
@@ -2849,6 +2966,12 @@ final class AgentMonitorPanelModel: ObservableObject {
                     mergedTasks[index].resolution = .resolved
                     mergedTasks[index].actionable = false
                 }
+            }
+            if let previousForTurns {
+                mergeObservedTurnsAndTimeline(
+                    previous: previousForTurns,
+                    into: &mergedTasks[index]
+                )
             }
             if authorization?.isRevoked == true {
                 mergedTasks[index].resolution = .revoked
@@ -3015,8 +3138,16 @@ final class AgentMonitorPanelModel: ObservableObject {
                     task.resolution = .resolved
                     task.actionable = false
                 }
+                mergeObservedTurnsAndTimeline(previous: existing, into: &task)
                 updated.tasks[existingIndex] = task
             } else {
+                if let sessionPeer = updated.tasks.last(where: {
+                    $0.hostAlias == task.hostAlias
+                        && $0.source == task.source
+                        && $0.sessionAlias == task.sessionAlias
+                }) {
+                    mergeObservedTurnsAndTimeline(previous: sessionPeer, into: &task)
+                }
                 updated.tasks.append(task)
             }
         }
@@ -3323,6 +3454,428 @@ final class AgentMonitorPanelModel: ObservableObject {
             emittedSystemNotificationKeys.removeAll(keepingCapacity: true)
         }
         return emittedSystemNotificationKeys.insert(key).inserted
+    }
+
+    // MARK: - Turn & Timeline Accumulation
+
+    private func mergeObservedTurnsAndTimeline(
+        previous: AgentMonitorTask,
+        into current: inout AgentMonitorTask
+    ) {
+        var mergedTurns = previous.turns
+        for incomingTurn in current.turns {
+            if let existingIdx = mergedTurns.firstIndex(where: { $0.id == incomingTurn.id }) {
+                let existing = mergedTurns[existingIdx]
+                mergedTurns[existingIdx] = AgentMonitorTurn(
+                    id: incomingTurn.id,
+                    number: max(existing.number, incomingTurn.number),
+                    phase: incomingTurn.phase,
+                    waitReason: incomingTurn.waitReason,
+                    startedAt: min(existing.startedAt, incomingTurn.startedAt),
+                    endedAt: incomingTurn.endedAt ?? existing.endedAt,
+                    confidence: incomingTurn.confidence
+                )
+            } else {
+                let maxExistingNumber = mergedTurns.map(\.number).max() ?? 0
+                let nextNumber = max(incomingTurn.number, maxExistingNumber + 1)
+                mergedTurns.append(
+                    AgentMonitorTurn(
+                        id: incomingTurn.id,
+                        number: nextNumber,
+                        phase: incomingTurn.phase,
+                        waitReason: incomingTurn.waitReason,
+                        startedAt: incomingTurn.startedAt,
+                        endedAt: incomingTurn.endedAt,
+                        confidence: incomingTurn.confidence
+                    )
+                )
+            }
+        }
+        mergedTurns.sort { lhs, rhs in
+            if lhs.number != rhs.number {
+                return lhs.number < rhs.number
+            }
+            if lhs.startedAt != rhs.startedAt {
+                return lhs.startedAt < rhs.startedAt
+            }
+            return lhs.id < rhs.id
+        }
+        if mergedTurns.count > 64 {
+            mergedTurns = Array(mergedTurns.suffix(64))
+        }
+        current.turns = mergedTurns
+
+        var timelineByID: [String: AgentMonitorTimelineEvent] = [:]
+        for event in previous.timeline {
+            timelineByID[event.id] = event
+        }
+        for event in current.timeline {
+            timelineByID[event.id] = event
+        }
+        var mergedTimeline = Array(timelineByID.values).sorted { lhs, rhs in
+            if lhs.timestamp != rhs.timestamp {
+                return lhs.timestamp < rhs.timestamp
+            }
+            return lhs.id < rhs.id
+        }
+        if mergedTimeline.count > 32 {
+            mergedTimeline = Array(mergedTimeline.suffix(32))
+        }
+        current.timeline = mergedTimeline
+    }
+
+    // MARK: - Notepad (Project & Session Ideas, Synced to Host)
+
+    var activeNoteCount: Int {
+        notes.filter { !$0.isCompleted }.count
+    }
+
+    var filteredNotes: [AgentMonitorNote] {
+        let query = noteSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return notes.filter { note in
+            switch noteFilter {
+            case .all: break
+            case .active:
+                guard !note.isCompleted else { return false }
+            case .completed:
+                guard note.isCompleted else { return false }
+            }
+            if let scopeFilter = noteScopeFilter, note.scope != scopeFilter {
+                return false
+            }
+            guard !query.isEmpty else {
+                return true
+            }
+            let fields = [
+                note.title,
+                note.content,
+                note.projectName,
+                note.sessionName ?? "",
+                note.hostDisplayName,
+                note.source?.displayName ?? "",
+            ]
+            return fields.contains { $0.lowercased().contains(query) }
+        }
+        .sorted { lhs, rhs in
+            if lhs.isCompleted != rhs.isCompleted {
+                return !lhs.isCompleted
+            }
+            if lhs.updatedAt != rhs.updatedAt {
+                return lhs.updatedAt > rhs.updatedAt
+            }
+            return lhs.id < rhs.id
+        }
+    }
+
+    func notes(forTask task: AgentMonitorTask) -> [AgentMonitorNote] {
+        notes.filter { note in
+            if let taskID = note.taskID, taskID == task.id {
+                return true
+            }
+            guard note.projectName.caseInsensitiveCompare(task.displayProjectName) == .orderedSame else {
+                return false
+            }
+            if note.scope == .project {
+                return true
+            }
+            if let sessionName = note.sessionName,
+               sessionName.caseInsensitiveCompare(task.displayTaskName) == .orderedSame {
+                return true
+            }
+            return false
+        }
+    }
+
+    func notes(forProject projectName: String, hostKey: String) -> [AgentMonitorNote] {
+        notes.filter { note in
+            note.projectName.caseInsensitiveCompare(projectName) == .orderedSame
+                && (note.hostKey.isEmpty || note.hostKey == hostKey)
+        }
+    }
+
+    func enableNotePersistence(at url: URL = AgentMonitorNoteStore.defaultFileURL) {
+        noteStorageURL = url
+        let loaded = AgentMonitorNoteStore.load(from: url)
+        if !loaded.isEmpty {
+            notes = loaded
+        }
+    }
+
+    func openNoteComposer(
+        scope: AgentMonitorNoteScope,
+        hostKey: String? = nil,
+        hostDeviceID: String? = nil,
+        hostDisplayName: String? = nil,
+        source: AgentMonitorSource? = nil,
+        projectName: String? = nil,
+        sessionName: String? = nil,
+        taskID: String? = nil,
+        editing note: AgentMonitorNote? = nil
+    ) {
+        if let note {
+            noteDraft = AgentMonitorNoteDraft(
+                editingNoteID: note.id,
+                scope: note.scope,
+                hostKey: note.hostKey,
+                hostDeviceID: note.hostDeviceID,
+                hostDisplayName: note.hostDisplayName,
+                source: note.source,
+                projectName: note.projectName,
+                sessionName: note.sessionName ?? "",
+                taskID: note.taskID,
+                title: note.title,
+                content: note.content
+            )
+        } else {
+            let defaultHost = controlledHostSummaries.first(where: { $0.hostKey == (hostKey ?? selectedHostKey) })
+                ?? controlledHostSummaries.first
+            let resolvedHostKey = hostKey ?? defaultHost?.hostKey ?? ""
+            let resolvedHostID = hostDeviceID ?? defaultHost?.hostDeviceID
+            let resolvedHostName = hostDisplayName
+                ?? (resolvedHostKey.isEmpty ? "本机" : displayHostName(forHostAlias: resolvedHostKey))
+            let fallbackTask = selectedTask ?? snapshot.tasks.first
+            let resolvedProject = projectName ?? fallbackTask?.displayProjectName ?? ""
+            let resolvedSession = sessionName ?? (scope == .session ? (fallbackTask?.displayTaskName ?? "") : "")
+            noteDraft = AgentMonitorNoteDraft(
+                editingNoteID: nil,
+                scope: scope,
+                hostKey: resolvedHostKey,
+                hostDeviceID: resolvedHostID,
+                hostDisplayName: resolvedHostName,
+                source: source ?? selectedAgentSource ?? fallbackTask?.source,
+                projectName: resolvedProject,
+                sessionName: resolvedSession,
+                taskID: taskID ?? (scope == .session ? fallbackTask?.id : nil),
+                title: "",
+                content: ""
+            )
+        }
+        selectedSection = .notes
+    }
+
+    func cancelNoteComposer() {
+        noteDraft = nil
+    }
+
+    @discardableResult
+    func saveNote(
+        editingNoteID: String? = nil,
+        scope: AgentMonitorNoteScope,
+        hostKey: String,
+        hostDeviceID: String?,
+        hostDisplayName: String,
+        source: AgentMonitorSource?,
+        projectName: String,
+        sessionName: String?,
+        taskID: String?,
+        title: String,
+        content: String,
+        now: Date = Date()
+    ) -> AgentMonitorNote? {
+        let cleanContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanContent.isEmpty || !cleanTitle.isEmpty else {
+            setBanner(.warning, "记事本内容不能为空。")
+            return nil
+        }
+        let cleanProject = projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalProject = cleanProject.isEmpty ? "未指定项目" : cleanProject
+        let cleanSession = scope == .session
+            ? nonEmptyTrimmed(sessionName)
+            : nil
+        let finalTitle = cleanTitle.isEmpty
+            ? String((cleanContent.split(whereSeparator: \.isNewline).first ?? Substring(finalProject)).prefix(36))
+            : cleanTitle
+
+        let savedNote: AgentMonitorNote
+        if let editingNoteID,
+           let idx = notes.firstIndex(where: { $0.id == editingNoteID }) {
+            let existing = notes[idx]
+            savedNote = AgentMonitorNote(
+                id: existing.id,
+                hostKey: hostKey.isEmpty ? existing.hostKey : hostKey,
+                hostDeviceID: hostDeviceID ?? existing.hostDeviceID,
+                hostDisplayName: hostDisplayName.isEmpty ? existing.hostDisplayName : hostDisplayName,
+                scope: scope,
+                source: source ?? existing.source,
+                projectName: finalProject,
+                sessionName: cleanSession,
+                taskID: scope == .session ? (taskID ?? existing.taskID) : nil,
+                title: finalTitle,
+                content: cleanContent,
+                isCompleted: existing.isCompleted,
+                completedAt: existing.completedAt,
+                createdAt: existing.createdAt,
+                updatedAt: now,
+                syncedToHostAt: nil
+            )
+            notes[idx] = savedNote
+        } else {
+            savedNote = AgentMonitorNote(
+                hostKey: hostKey,
+                hostDeviceID: hostDeviceID,
+                hostDisplayName: hostDisplayName,
+                scope: scope,
+                source: source,
+                projectName: finalProject,
+                sessionName: cleanSession,
+                taskID: scope == .session ? taskID : nil,
+                title: finalTitle,
+                content: cleanContent,
+                isCompleted: false,
+                completedAt: nil,
+                createdAt: now,
+                updatedAt: now,
+                syncedToHostAt: nil
+            )
+            notes.insert(savedNote, at: 0)
+        }
+
+        persistNotesIfEnabled()
+        noteDraft = nil
+
+        let envelope = AgentMonitorNoteSyncEnvelope(
+            action: .upsert,
+            note: savedNote,
+            noteID: savedNote.id,
+            sentAt: now
+        )
+        let synced = onNoteSyncRequested?(envelope, savedNote.hostKey, savedNote.hostDeviceID) ?? false
+        if synced {
+            markNoteSyncedToHost(noteID: savedNote.id, at: now)
+            setBanner(.info, "已保存记事本并同步至被控端。")
+        } else {
+            setBanner(.info, "已保存记事本；被控端在线后将自动同步。")
+        }
+        return notes.first(where: { $0.id == savedNote.id }) ?? savedNote
+    }
+
+    @discardableResult
+    func toggleNoteCompleted(_ noteID: String, now: Date = Date()) -> Bool {
+        guard let idx = notes.firstIndex(where: { $0.id == noteID }) else {
+            return false
+        }
+        notes[idx].isCompleted.toggle()
+        notes[idx].completedAt = notes[idx].isCompleted ? now : nil
+        notes[idx].updatedAt = now
+        notes[idx].syncedToHostAt = nil
+        let updated = notes[idx]
+        persistNotesIfEnabled()
+
+        let envelope = AgentMonitorNoteSyncEnvelope(
+            action: .upsert,
+            note: updated,
+            noteID: updated.id,
+            sentAt: now
+        )
+        let synced = onNoteSyncRequested?(envelope, updated.hostKey, updated.hostDeviceID) ?? false
+        if synced {
+            markNoteSyncedToHost(noteID: updated.id, at: now)
+        }
+        setBanner(
+            .info,
+            updated.isCompleted
+                ? (synced ? "已标记该记事本任务完成并同步至被控端。" : "已标记该记事本任务完成。")
+                : "已恢复该记事本任务为进行中。"
+        )
+        return true
+    }
+
+    @discardableResult
+    func deleteNote(_ noteID: String, now: Date = Date()) -> Bool {
+        guard let idx = notes.firstIndex(where: { $0.id == noteID }) else {
+            return false
+        }
+        let removed = notes.remove(at: idx)
+        persistNotesIfEnabled()
+        let envelope = AgentMonitorNoteSyncEnvelope(
+            action: .delete,
+            note: nil,
+            noteID: removed.id,
+            sentAt: now
+        )
+        _ = onNoteSyncRequested?(envelope, removed.hostKey, removed.hostDeviceID)
+        setBanner(.info, "已删除记事本。")
+        return true
+    }
+
+    func markNoteSyncedToHost(noteID: String, at date: Date = Date()) {
+        guard let idx = notes.firstIndex(where: { $0.id == noteID }) else {
+            return
+        }
+        notes[idx].syncedToHostAt = date
+        persistNotesIfEnabled()
+    }
+
+    @discardableResult
+    func applyIncomingSyncedNote(
+        _ envelope: AgentMonitorNoteSyncEnvelope,
+        writeHostMirror: Bool = false,
+        mirrorDirectory: URL? = nil,
+        now: Date = Date()
+    ) -> Bool {
+        switch envelope.action {
+        case .upsert:
+            guard var incoming = envelope.note else {
+                return false
+            }
+            incoming.syncedToHostAt = now
+            if let idx = notes.firstIndex(where: { $0.id == incoming.id }) {
+                if incoming.updatedAt >= notes[idx].updatedAt {
+                    notes[idx] = incoming
+                }
+            } else {
+                notes.insert(incoming, at: 0)
+            }
+            persistNotesIfEnabled()
+            if writeHostMirror {
+                AgentMonitorNoteStore.writeHostMarkdownMirror(
+                    incoming,
+                    baseDirectory: mirrorDirectory
+                )
+            }
+            return true
+        case .delete:
+            if let idx = notes.firstIndex(where: { $0.id == envelope.noteID }) {
+                let removed = notes.remove(at: idx)
+                persistNotesIfEnabled()
+                if writeHostMirror {
+                    AgentMonitorNoteStore.removeHostMarkdownMirror(
+                        noteID: removed.id,
+                        projectName: removed.projectName,
+                        baseDirectory: mirrorDirectory
+                    )
+                }
+                return true
+            }
+            return false
+        }
+    }
+
+    func syncPendingNotesToHost(hostKey: String, hostDeviceID: String?) {
+        let now = Date()
+        for note in notes where note.syncedToHostAt == nil {
+            let matchesHost = note.hostKey.isEmpty
+                || note.hostKey == hostKey
+                || (hostDeviceID != nil && note.hostDeviceID == hostDeviceID)
+            guard matchesHost else { continue }
+            let envelope = AgentMonitorNoteSyncEnvelope(
+                action: .upsert,
+                note: note,
+                noteID: note.id,
+                sentAt: now
+            )
+            if onNoteSyncRequested?(envelope, hostKey, hostDeviceID) == true {
+                markNoteSyncedToHost(noteID: note.id, at: now)
+            }
+        }
+    }
+
+    private func persistNotesIfEnabled() {
+        guard let url = noteStorageURL else {
+            return
+        }
+        AgentMonitorNoteStore.save(notes, to: url)
     }
 
     // MARK: - Private Reconciliation

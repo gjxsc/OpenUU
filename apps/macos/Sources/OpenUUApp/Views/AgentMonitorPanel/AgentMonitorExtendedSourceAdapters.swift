@@ -1434,27 +1434,43 @@ struct AgentMonitorAntigravityAdapter: AgentMonitorReadOnlySourceAdapter {
                 var turnRawID = "antigravity-main"
                 var coverage = "SQLite metadata (read-only)"
                 var actionable = false
+                var detectedTurnNumber: Int? = nil
 
-                // Native read-only waiting/approval detection from the
-                // conversation's own `steps` table (CORTEX_STEP_STATUS_WAITING = 9).
-                // Never blocks or modifies Antigravity; strictly read-only alert + summary.
+                let isLiveBeforeInspect = phase == "running"
+                    || phase == "waiting_approval"
+                    || phase == "waiting_input"
+                    || phase == "background"
+                    || phase == "loaded"
+                if !isLiveBeforeInspect && age > retentionMs {
+                    continue
+                }
+
+                // Native read-only inspection of the conversation's own `steps` table:
+                // 1) counts real user turns (step_type = 14 / USER_INPUT) so turns do not stick at turn 1,
+                // 2) detects CORTEX_STEP_STATUS_WAITING = 9 for read-only approval/input alerts.
                 let shouldInspectWaiting = !killed
                     && (phase == "running"
                         || phase == "background"
                         || phase == "waiting_approval"
                         || phase == "waiting_input"
                         || age <= 900_000)
-                if shouldInspectWaiting,
-                   let waitingStep = inspectWaitingStep(
-                       conversationID: conversationID,
-                       conversationsDirectory: conversationsDir
-                   ) {
-                    phase = waitingStep.isUserInput ? "waiting_input" : "waiting_approval"
-                    confidence = "reported"
-                    stale = false
-                    actionable = true
-                    turnRawID = "agy-wait-\(waitingStep.stepIndex)-\(waitingStep.callID ?? String(waitingStep.stepType))"
-                    coverage = waitingStep.safeCoverage
+                if let inspection = inspectConversationSteps(
+                    conversationID: conversationID,
+                    conversationsDirectory: conversationsDir,
+                    checkWaiting: shouldInspectWaiting
+                ) {
+                    if let count = inspection.turnCount, count > 0 {
+                        detectedTurnNumber = count
+                        turnRawID = "antigravity-turn-\(count)"
+                    }
+                    if let waitingStep = inspection.waitingStep {
+                        phase = waitingStep.isUserInput ? "waiting_input" : "waiting_approval"
+                        confidence = "reported"
+                        stale = false
+                        actionable = true
+                        turnRawID = "agy-wait-\(waitingStep.stepIndex)-\(waitingStep.callID ?? String(waitingStep.stepType))"
+                        coverage = waitingStep.safeCoverage
+                    }
                 }
 
                 let isLive = phase == "running"
@@ -1496,7 +1512,8 @@ struct AgentMonitorAntigravityAdapter: AgentMonitorReadOnlySourceAdapter {
                         lastProgressAtMs: updatedAt,
                         nowMs: context.nowMs,
                         actionable: actionable,
-                        stale: stale
+                        stale: stale,
+                        turnNumber: detectedTurnNumber
                     )
                 )
             }
@@ -1705,13 +1722,19 @@ struct AgentMonitorAntigravityAdapter: AgentMonitorReadOnlySourceAdapter {
         let safeCoverage: String
     }
 
+    private struct ConversationStepInspection {
+        let turnCount: Int?
+        let waitingStep: WaitingStepSummary?
+    }
+
     /// Antigravity `CORTEX_STEP_STATUS_WAITING` enum value.
     private static let cortexStepStatusWaiting: Int64 = 9
 
-    private func inspectWaitingStep(
+    private func inspectConversationSteps(
         conversationID: String,
-        conversationsDirectory: URL
-    ) -> WaitingStepSummary? {
+        conversationsDirectory: URL,
+        checkWaiting: Bool
+    ) -> ConversationStepInspection? {
         guard !conversationID.isEmpty,
               !conversationID.contains("/"),
               !conversationID.contains("\\"),
@@ -1732,62 +1755,90 @@ struct AgentMonitorAntigravityAdapter: AgentMonitorReadOnlySourceAdapter {
                   cols.contains("status") else {
                 return nil
             }
-            let hasMetadata = cols.contains("metadata")
-            let sql = "SELECT idx, COALESCE(step_type, 0), COALESCE(status, 0), "
-                + (hasMetadata ? "metadata" : "NULL")
-                + " FROM steps ORDER BY idx DESC LIMIT 16"
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
-                  let stmt else {
-                return nil
-            }
-            defer { sqlite3_finalize(stmt) }
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                let status = sqlite3_column_int64(stmt, 2)
-                guard status == Self.cortexStepStatusWaiting else {
-                    continue
-                }
-                let stepIdx = sqlite3_column_int64(stmt, 0)
-                let stepType = sqlite3_column_int64(stmt, 1)
-                var metaData: Data?
-                if hasMetadata,
-                   sqlite3_column_type(stmt, 3) == SQLITE_BLOB,
-                   let bytes = sqlite3_column_blob(stmt, 3) {
-                    let count = Int(sqlite3_column_bytes(stmt, 3))
-                    if count > 0 && count <= 64 * 1024 {
-                        metaData = Data(bytes: bytes, count: count)
+
+            // Count actual user-input turns (CORTEX_STEP_TYPE_USER_INPUT = 14; fallback to step_type = 1).
+            var turnCount: Int?
+            var countStmt: OpaquePointer?
+            if sqlite3_prepare_v2(
+                db,
+                "SELECT SUM(CASE WHEN step_type = 14 THEN 1 ELSE 0 END), SUM(CASE WHEN step_type = 1 THEN 1 ELSE 0 END) FROM steps",
+                -1,
+                &countStmt,
+                nil
+            ) == SQLITE_OK, let countStmt {
+                defer { sqlite3_finalize(countStmt) }
+                if sqlite3_step(countStmt) == SQLITE_ROW {
+                    let userInput14 = Int(sqlite3_column_int64(countStmt, 0))
+                    let userInput1 = Int(sqlite3_column_int64(countStmt, 1))
+                    let best = userInput14 > 0 ? userInput14 : userInput1
+                    if best > 0 {
+                        turnCount = min(best, 9_999)
                     }
                 }
-                let parsed = metaData.flatMap(parseWaitingToolMetadata)
-                let toolName = parsed?.toolName?.lowercased() ?? ""
-                let isUserInput = stepType == 138
-                    || stepType == 82
-                    || toolName == "ask_question"
-                    || toolName == "notify_user"
-                let actionLabel = waitingActionLabel(
-                    stepType: stepType,
-                    toolName: toolName
-                )
-                let prefix = isUserInput ? "等待回复" : "等待审批"
-                let parts: [String]
-                if let detail = parsed?.summary, !detail.isEmpty {
-                    parts = [prefix, actionLabel, detail]
-                } else {
-                    parts = [prefix, actionLabel]
-                }
-                let coverage = sanitizeSafeWireCoverage(
-                    parts.joined(separator: " · "),
-                    fallback: isUserInput ? "等待回复 · Antigravity" : "等待审批 · Antigravity"
-                )
-                return WaitingStepSummary(
-                    stepIndex: stepIdx,
-                    stepType: stepType,
-                    callID: parsed?.callID,
-                    isUserInput: isUserInput,
-                    safeCoverage: coverage
-                )
             }
-            return nil
+
+            var waitingStep: WaitingStepSummary?
+            if checkWaiting {
+                let hasMetadata = cols.contains("metadata")
+                let sql = "SELECT idx, COALESCE(step_type, 0), COALESCE(status, 0), "
+                    + (hasMetadata ? "metadata" : "NULL")
+                    + " FROM steps ORDER BY idx DESC LIMIT 16"
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
+                   let stmt {
+                    defer { sqlite3_finalize(stmt) }
+                    while sqlite3_step(stmt) == SQLITE_ROW {
+                        let status = sqlite3_column_int64(stmt, 2)
+                        guard status == Self.cortexStepStatusWaiting else {
+                            continue
+                        }
+                        let stepIdx = sqlite3_column_int64(stmt, 0)
+                        let stepType = sqlite3_column_int64(stmt, 1)
+                        var metaData: Data?
+                        if hasMetadata,
+                           sqlite3_column_type(stmt, 3) == SQLITE_BLOB,
+                           let bytes = sqlite3_column_blob(stmt, 3) {
+                            let count = Int(sqlite3_column_bytes(stmt, 3))
+                            if count > 0 && count <= 64 * 1024 {
+                                metaData = Data(bytes: bytes, count: count)
+                            }
+                        }
+                        let parsed = metaData.flatMap(parseWaitingToolMetadata)
+                        let toolName = parsed?.toolName?.lowercased() ?? ""
+                        let isUserInput = stepType == 138
+                            || stepType == 82
+                            || toolName == "ask_question"
+                            || toolName == "notify_user"
+                        let actionLabel = waitingActionLabel(
+                            stepType: stepType,
+                            toolName: toolName
+                        )
+                        let prefix = isUserInput ? "等待回复" : "等待审批"
+                        let parts: [String]
+                        if let detail = parsed?.summary, !detail.isEmpty {
+                            parts = [prefix, actionLabel, detail]
+                        } else {
+                            parts = [prefix, actionLabel]
+                        }
+                        let coverage = sanitizeSafeWireCoverage(
+                            parts.joined(separator: " · "),
+                            fallback: isUserInput ? "等待回复 · Antigravity" : "等待审批 · Antigravity"
+                        )
+                        waitingStep = WaitingStepSummary(
+                            stepIndex: stepIdx,
+                            stepType: stepType,
+                            callID: parsed?.callID,
+                            isUserInput: isUserInput,
+                            safeCoverage: coverage
+                        )
+                        break
+                    }
+                }
+            }
+            return ConversationStepInspection(
+                turnCount: turnCount,
+                waitingStep: waitingStep
+            )
         } ?? nil
     }
 

@@ -48,6 +48,7 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
     private var onOpenMainWindow: (@MainActor () -> Void)?
     private var openRemoteDesktopAction: (@MainActor (String, String?) -> AgentMonitorRuntimeActionResult)?
     private var openRemoteAppAction: (@MainActor (String, String?, AgentMonitorSource, String, String) -> AgentMonitorRuntimeActionResult)?
+    private var syncAgentNoteAction: (@MainActor (String, String, String, String?) -> Bool)?
     private var didInstallCoordinatorHooks = false
 
     private override init() {
@@ -188,7 +189,79 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
         model.onSystemNotificationEvents = { [weak self] events in
             self?.deliverSystemNotifications(events)
         }
+        model.enableNotePersistence(at: AgentMonitorNoteStore.defaultFileURL)
+        model.onNoteSyncRequested = { [weak self] envelope, hostKey, hostDeviceID in
+            self?.performSyncAgentNote(
+                envelope: envelope,
+                hostKey: hostKey,
+                hostDeviceID: hostDeviceID
+            ) ?? false
+        }
         return model
+    }
+
+    private func performSyncAgentNote(
+        envelope: AgentMonitorNoteSyncEnvelope,
+        hostKey: String,
+        hostDeviceID: String?
+    ) -> Bool {
+        guard let payloadJSON = envelope.encodedJSON else {
+            return false
+        }
+        let hash = "\(AgentMonitorNoteSyncEnvelope.hashPrefix)\(envelope.noteID):\(envelope.sentAtMS)"
+        let resolvedDeviceID = resolveRemoteDeviceID(hostKey: hostKey, hostDeviceID: hostDeviceID)
+        if let action = syncAgentNoteAction,
+           action(hash, payloadJSON, hostKey, resolvedDeviceID) {
+            return true
+        }
+        // If running on Host with connected clients, push update back to clients as well.
+        if let hostBridge {
+            hostBridge.sendClipboardText(hash: hash, text: payloadJSON)
+            return true
+        }
+        return false
+    }
+
+    func handleIncomingSyncedNote(
+        hash: String,
+        text: String?,
+        fromHost: Bool
+    ) {
+        if hash.hasPrefix(AgentMonitorNoteSyncEnvelope.ackHashPrefix) {
+            if let text, let ack = AgentMonitorNoteSyncAck.decode(from: text) {
+                panelModel.markNoteSyncedToHost(
+                    noteID: ack.noteID,
+                    at: Date(timeIntervalSince1970: Double(ack.receivedAtMS) / 1_000)
+                )
+            } else {
+                let noteID = String(hash.dropFirst(AgentMonitorNoteSyncEnvelope.ackHashPrefix.count))
+                if !noteID.isEmpty {
+                    panelModel.markNoteSyncedToHost(noteID: noteID)
+                }
+            }
+            return
+        }
+        guard hash.hasPrefix(AgentMonitorNoteSyncEnvelope.hashPrefix),
+              let text,
+              let envelope = AgentMonitorNoteSyncEnvelope.decode(from: text) else {
+            return
+        }
+        let applied = panelModel.applyIncomingSyncedNote(
+            envelope,
+            writeHostMirror: !fromHost
+        )
+        if applied && !fromHost, let hostBridge {
+            let ack = AgentMonitorNoteSyncAck(
+                noteID: envelope.noteID,
+                receivedAtMS: UInt64(max(1, Date().timeIntervalSince1970 * 1_000))
+            )
+            if let ackJSON = ack.encodedJSON {
+                hostBridge.sendClipboardText(
+                    hash: "\(AgentMonitorNoteSyncEnvelope.ackHashPrefix)\(envelope.noteID)",
+                    text: ackJSON
+                )
+            }
+        }
     }
 
     private func deliverSystemNotifications(
@@ -294,12 +367,14 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
         hostBridge: OpenUUBridge,
         onOpenMainWindow: @escaping @MainActor () -> Void,
         openRemoteDesktop: (@MainActor (String, String?) -> AgentMonitorRuntimeActionResult)? = nil,
-        openRemoteApp: (@MainActor (String, String?, AgentMonitorSource, String, String) -> AgentMonitorRuntimeActionResult)? = nil
+        openRemoteApp: (@MainActor (String, String?, AgentMonitorSource, String, String) -> AgentMonitorRuntimeActionResult)? = nil,
+        syncAgentNote: (@MainActor (String, String, String, String?) -> Bool)? = nil
     ) {
         self.hostBridge = hostBridge
         self.onOpenMainWindow = onOpenMainWindow
         self.openRemoteDesktopAction = openRemoteDesktop
         self.openRemoteAppAction = openRemoteApp
+        self.syncAgentNoteAction = syncAgentNote
         installCoordinatorHooksIfNeeded()
         if AgentMonitorEntryPreferences.launchRequestsEnable(),
            !isMonitoringEnabled {
@@ -757,6 +832,10 @@ final class AgentMonitorEntryController: NSObject, ObservableObject {
         if let alias, !alias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             panelModelStorage?.registerHostDisplayAlias(deviceID: remote, alias: alias)
         }
+        panelModelStorage?.syncPendingNotesToHost(
+            hostKey: AgentMonitorRuntimeAlias.host(remote),
+            hostDeviceID: remote
+        )
     }
 
     func remoteSessionDidUpdateApps(

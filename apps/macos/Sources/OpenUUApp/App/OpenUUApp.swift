@@ -864,6 +864,19 @@ final class AppState: ObservableObject {
                     self.syncHostAudioPreferences()
                 }
             case "clipboard_sync":
+                let syncHash = evt.content_hash ?? ""
+                if syncHash.hasPrefix(AgentMonitorNoteSyncEnvelope.hashPrefix)
+                    || syncHash.hasPrefix(AgentMonitorNoteSyncEnvelope.ackHashPrefix) {
+                    let payloadText = evt.text
+                    Task { @MainActor in
+                        AgentMonitorEntryController.shared.handleIncomingSyncedNote(
+                            hash: syncHash,
+                            text: payloadText,
+                            fromHost: false
+                        )
+                    }
+                    break
+                }
                 let commitToken = self.inputInjector.beginPendingClipboardCommit()
                 Task { @MainActor in
                     defer { commitToken.complete() }
@@ -1581,6 +1594,15 @@ final class AppState: ObservableObject {
             self.objectWillChange.send()
         }
         sess.onRemoteClipboard = { [weak self, weak sess] hash, kind, text, mime, imgB64 in
+            if hash.hasPrefix(AgentMonitorNoteSyncEnvelope.hashPrefix)
+                || hash.hasPrefix(AgentMonitorNoteSyncEnvelope.ackHashPrefix) {
+                AgentMonitorEntryController.shared.handleIncomingSyncedNote(
+                    hash: hash,
+                    text: text,
+                    fromHost: true
+                )
+                return
+            }
             self?.clipboardSync.applyRemoteClipboard(
                 hash: hash,
                 clipKind: kind,
@@ -3197,6 +3219,25 @@ final class OpenUUAppDelegate: NSObject, NSApplicationDelegate {
                     bundleID: bundleID,
                     appName: appName
                 )
+            },
+            syncAgentNote: { [weak state] hash, payloadJSON, hostKey, hostDeviceID in
+                guard let state else { return false }
+                let connected = state.sessions.values.filter { $0.phase.isConnected }
+                let target: RemotePeerSession?
+                if let hostDeviceID, !hostDeviceID.isEmpty,
+                   let direct = connected.first(where: { $0.remoteDeviceID == hostDeviceID }) {
+                    target = direct
+                } else if !hostKey.isEmpty,
+                          let matched = connected.first(where: {
+                              AgentMonitorRuntimeAlias.host($0.remoteDeviceID) == hostKey
+                          }) {
+                    target = matched
+                } else {
+                    target = connected.first
+                }
+                guard let target else { return false }
+                target.bridge.sendClipboardText(hash: hash, text: payloadJSON)
+                return true
             }
         )
         MainPanelCoordinator.shared.isAgentMonitorPanelVisible = {
