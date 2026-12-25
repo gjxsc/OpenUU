@@ -22,16 +22,18 @@ using WpfTextBox = System.Windows.Controls.TextBox;
 
 namespace OpenUU.AgentMonitor;
 
+using OpenUU.AgentMonitor.Collectors;
 using OpenUU.Shared;
 
 /// <summary>
-/// 620x680 frameless Acrylic glass flyout window anchored above the Windows system tray,
-/// mirroring the macOS Liquid Glass Agent Monitor panel:
-/// - Windows 11 native Acrylic transient backdrop (<c>DWMSBT_TRANSIENTWINDOW</c>) + rounded corners
-/// - Automatic Reduce Transparency / High Contrast / Lock Screen opaque shield fallback
+/// 620x680 frameless opaque native flyout window anchored above the Windows system tray,
+/// mirroring the macOS Agent Monitor panel:
+/// - Clean opaque native white (Light) / dark (Dark) background with live system theme sync
+/// - Automatic Lock Screen privacy shield fallback and Chinese IME composition guard
 /// - Fixed-height non-jittering header + equal-width 5-tab bar (no top sync banner)
-/// - Full Tasks (with superseded-turn fix, no timeline), Notes (host selector + cascading optional
-///   Coding Agent -> Project -> Session + content-only one-click copy), Sources, Authorizations, Connection.
+/// - Full Tasks (with remote approval cards, read-only waiting fallback, superseded-turn fix, no timeline),
+///   Notes (host selector + cascading optional Coding Agent -> Project -> Session + content-only copy),
+///   Sources, Authorizations (per-device remote approval toggle + guarded confirmations), Connection.
 /// </summary>
 public sealed class AgentMonitorFlyoutWindow : Window
 {
@@ -48,6 +50,7 @@ public sealed class AgentMonitorFlyoutWindow : Window
     private readonly Grid _mainLayoutGrid;
     private readonly Border _privacyShield;
     private readonly Grid _settingsOverlay;
+    private readonly Grid _confirmationOverlay;
     private readonly Border _headerContainer;
     private readonly Border _sectionPickerContainer;
     private readonly ContentControl _sectionHost;
@@ -55,6 +58,7 @@ public sealed class AgentMonitorFlyoutWindow : Window
     private bool _darkMode;
     private bool _reduceTransparency;
     private bool _suppressDeactivateDismiss;
+    private bool _isImeComposing;
     private bool _isRebuildQueued;
     private string? _copiedNoteId;
     private DateTimeOffset _copiedNoteUntil;
@@ -130,9 +134,11 @@ public sealed class AgentMonitorFlyoutWindow : Window
         _privacyShield.Visibility = Visibility.Collapsed;
 
         _settingsOverlay = new Grid { Visibility = Visibility.Collapsed };
+        _confirmationOverlay = new Grid { Visibility = Visibility.Collapsed };
 
         _rootGrid.Children.Add(_mainLayoutGrid);
         _rootGrid.Children.Add(_settingsOverlay);
+        _rootGrid.Children.Add(_confirmationOverlay);
         _rootGrid.Children.Add(_privacyShield);
 
         _outerRimBorder = new Border
@@ -146,6 +152,10 @@ public sealed class AgentMonitorFlyoutWindow : Window
         SourceInitialized += OnSourceInitialized;
         Deactivated += OnWindowDeactivated;
         PreviewKeyDown += OnWindowPreviewKeyDown;
+        TextCompositionManager.AddPreviewTextInputStartHandler(this, OnPreviewTextInputStart);
+        TextCompositionManager.AddPreviewTextInputUpdateHandler(this, OnPreviewTextInputUpdate);
+        TextCompositionManager.AddPreviewTextInputHandler(this, OnPreviewTextInput);
+        Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
         Closing += (_, e) =>
         {
             if (!AllowClose)
@@ -153,6 +163,14 @@ public sealed class AgentMonitorFlyoutWindow : Window
                 e.Cancel = true;
                 HidePanel();
             }
+        };
+        Closed += (_, _) =>
+        {
+            Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+            _model.StateChanged -= QueueRebuild;
+            TextCompositionManager.RemovePreviewTextInputStartHandler(this, OnPreviewTextInputStart);
+            TextCompositionManager.RemovePreviewTextInputUpdateHandler(this, OnPreviewTextInputUpdate);
+            TextCompositionManager.RemovePreviewTextInputHandler(this, OnPreviewTextInput);
         };
 
         _model.StateChanged += QueueRebuild;
@@ -174,6 +192,7 @@ public sealed class AgentMonitorFlyoutWindow : Window
 
     public void HidePanel()
     {
+        _isImeComposing = false;
         if (IsVisible) Hide();
     }
 
@@ -265,18 +284,54 @@ public sealed class AgentMonitorFlyoutWindow : Window
         Top = Math.Round(top);
     }
 
+    private void OnUserPreferenceChanged(object sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
+    {
+        if (e.Category is Microsoft.Win32.UserPreferenceCategory.General
+            or Microsoft.Win32.UserPreferenceCategory.Color
+            or Microsoft.Win32.UserPreferenceCategory.Accessibility
+            or Microsoft.Win32.UserPreferenceCategory.VisualStyle)
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                RefreshThemeFlags();
+                ApplyBackdrop();
+                if (IsVisible) RebuildUI();
+            });
+        }
+    }
+
+    private void OnPreviewTextInputStart(object sender, TextCompositionEventArgs e)
+    {
+        _isImeComposing = true;
+    }
+
+    private void OnPreviewTextInputUpdate(object sender, TextCompositionEventArgs e)
+    {
+        _isImeComposing = !string.IsNullOrEmpty(e.Text);
+    }
+
+    private void OnPreviewTextInput(object sender, TextCompositionEventArgs e)
+    {
+        _isImeComposing = false;
+    }
+
     private void OnWindowDeactivated(object? sender, EventArgs e)
     {
-        if (_suppressDeactivateDismiss || !IsVisible) return;
+        if (_suppressDeactivateDismiss || _isImeComposing || !IsVisible) return;
         if (!_model.CanDismissPanel) return;
         HidePanel();
     }
 
     private void OnWindowPreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
     {
+        if (_isImeComposing || e.Key == Key.ImeProcessed) return;
         if (e.Key == Key.Escape)
         {
-            if (_model.IsSettingsOverlayOpen)
+            if (_model.PendingConfirmation != null)
+            {
+                _model.CancelConfirmation();
+            }
+            else if (_model.IsSettingsOverlayOpen)
             {
                 _model.IsSettingsOverlayOpen = false;
                 RebuildUI();
@@ -331,6 +386,7 @@ public sealed class AgentMonitorFlyoutWindow : Window
             _privacyShield.Visibility = Visibility.Visible;
             _mainLayoutGrid.Visibility = Visibility.Collapsed;
             _settingsOverlay.Visibility = Visibility.Collapsed;
+            _confirmationOverlay.Visibility = Visibility.Collapsed;
             return;
         }
 
@@ -359,6 +415,17 @@ public sealed class AgentMonitorFlyoutWindow : Window
         else
         {
             _settingsOverlay.Visibility = Visibility.Collapsed;
+        }
+
+        if (_model.PendingConfirmation is { } confirmation)
+        {
+            _confirmationOverlay.Children.Clear();
+            _confirmationOverlay.Children.Add(BuildConfirmationOverlay(confirmation));
+            _confirmationOverlay.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            _confirmationOverlay.Visibility = Visibility.Collapsed;
         }
     }
 
@@ -514,10 +581,65 @@ public sealed class AgentMonitorFlyoutWindow : Window
     private UIElement BuildTasksSection()
     {
         var container = new Grid { Margin = new Thickness(14, 2, 14, 12) };
+        container.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Pending approval strip
         container.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Filter bar
         container.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Breadcrumb
         container.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Group tabs
         container.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // Content
+
+        // Global pending approval banner when pending items aren't already shown in the active task detail
+        var pendingApprovals = _model.PendingApprovalItems;
+        var selectedTaskApprovals = _model.SelectedTask != null
+            ? new HashSet<string>(_model.ApprovalItemsForTask(_model.SelectedTask).Select(a => a.Id), StringComparer.Ordinal)
+            : new HashSet<string>(StringComparer.Ordinal);
+        var unshownPending = pendingApprovals.Where(a => !selectedTaskApprovals.Contains(a.Id)).ToList();
+        if (unshownPending.Count > 0)
+        {
+            var topItem = unshownPending[0];
+            var strip = new Border
+            {
+                Background = new SolidColorBrush(_darkMode ? WpfColor.FromArgb(46, 234, 88, 12) : WpfColor.FromRgb(255, 247, 237)),
+                BorderBrush = AttentionBrush,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(9),
+                Padding = new Thickness(9, 6, 9, 6),
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+            var stripRow = new DockPanel();
+            var stripBtns = new StackPanel { Orientation = WpfOrientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            if (!string.IsNullOrEmpty(topItem.Request.TaskId) && _model.Tasks.Any(t => t.Id == topItem.Request.TaskId))
+            {
+                stripBtns.Children.Add(MakePillButton("定位任务", false, () => _model.FocusTaskById(topItem.Request.TaskId)));
+            }
+            var approveBtn = MakePrimaryButton("批准", () => _model.SubmitApprovalDecision(topItem.Id, AgentMonitorApprovalChoice.Approve));
+            approveBtn.Margin = new Thickness(stripBtns.Children.Count > 0 ? 6 : 0, 0, 0, 0);
+            stripBtns.Children.Add(approveBtn);
+            var denyBtn = MakePillButton("拒绝", false, () => _model.SubmitApprovalDecision(topItem.Id, AgentMonitorApprovalChoice.Deny), marginLeft: 5);
+            denyBtn.Foreground = CriticalBrush;
+            stripBtns.Children.Add(denyBtn);
+            DockPanel.SetDock(stripBtns, Dock.Right);
+            stripRow.Children.Add(stripBtns);
+
+            var stripText = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+            stripText.Children.Add(new TextBlock
+            {
+                Text = $"待远程审批 ({unshownPending.Count}) · {topItem.Request.Kind.DisplayName()}",
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = AttentionBrush
+            });
+            stripText.Children.Add(new TextBlock
+            {
+                Text = string.IsNullOrWhiteSpace(topItem.Request.Title) ? "远端 Agent 请求执行确认" : topItem.Request.Title,
+                FontSize = 11,
+                Foreground = TextPrimaryBrush,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            stripRow.Children.Add(stripText);
+            strip.Child = stripRow;
+            Grid.SetRow(strip, 0);
+            container.Children.Add(strip);
+        }
 
         // Main 2-pane split (kept in dedicated refs so live search never steals TextBox focus)
         var leftStack = new StackPanel();
@@ -599,7 +721,7 @@ public sealed class AgentMonitorFlyoutWindow : Window
         Grid.SetColumn(unreadBtn, 2);
         filterRow.Children.Add(unreadBtn);
 
-        Grid.SetRow(filterRow, 0);
+        Grid.SetRow(filterRow, 1);
         container.Children.Add(filterRow);
 
         // Breadcrumb row
@@ -645,7 +767,7 @@ public sealed class AgentMonitorFlyoutWindow : Window
                 }, "通过 OpenUU 打开此远程应用", marginLeft: 8));
             }
         }
-        Grid.SetRow(crumbRow, 1);
+        Grid.SetRow(crumbRow, 2);
         container.Children.Add(crumbRow);
 
         bool atTaskList = currentHost != null && currentAgent != null;
@@ -662,7 +784,7 @@ public sealed class AgentMonitorFlyoutWindow : Window
                 }, null, marginLeft: g == AgentMonitorTaskGroup.All ? 0 : 6);
                 groupRow.Children.Add(gBtn);
             }
-            Grid.SetRow(groupRow, 2);
+            Grid.SetRow(groupRow, 3);
             container.Children.Add(groupRow);
         }
 
@@ -679,7 +801,7 @@ public sealed class AgentMonitorFlyoutWindow : Window
         Grid.SetColumn(rightScroll, 2);
         bodyGrid.Children.Add(rightScroll);
 
-        Grid.SetRow(bodyGrid, 3);
+        Grid.SetRow(bodyGrid, 4);
         container.Children.Add(bodyGrid);
         return container;
     }
@@ -790,6 +912,18 @@ public sealed class AgentMonitorFlyoutWindow : Window
 
         var card = MakeCardBorder(marginBottom: 0);
         var stack = new StackPanel();
+
+        // Remote approval request cards OR read-only waiting fallback hint card (matching macOS)
+        var taskApprovals = _model.ApprovalItemsForTask(task);
+        if (taskApprovals.Count > 0)
+        {
+            foreach (var approvalItem in taskApprovals)
+                stack.Children.Add(BuildApprovalRequestCard(approvalItem));
+        }
+        else if (task.Resolution == AgentMonitorTaskResolution.Active && task.Phase.IsWaitingForAction())
+        {
+            stack.Children.Add(BuildReadOnlyWaitingHintCard(task, host, agent));
+        }
 
         // Title & Status
         var header = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
@@ -932,6 +1066,252 @@ public sealed class AgentMonitorFlyoutWindow : Window
 
         card.Child = stack;
         return card;
+    }
+
+    private UIElement BuildApprovalRequestCard(AgentMonitorApprovalItem item)
+    {
+        bool canSubmit = item.CanSubmitDecision(_model.ReferenceTime);
+        bool expired = item.Request.IsExpired(_model.ReferenceTime);
+        var parsed = item.Request.ParsedDetail;
+
+        var border = new Border
+        {
+            Background = new SolidColorBrush(_darkMode ? WpfColor.FromArgb(42, 234, 88, 12) : WpfColor.FromRgb(255, 247, 237)),
+            BorderBrush = canSubmit ? AttentionBrush : CardBorderBrush,
+            BorderThickness = new Thickness(1.2),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(10),
+            Margin = new Thickness(0, 0, 0, 10)
+        };
+
+        var s = new StackPanel();
+
+        // Header row: kind + state chip + countdown
+        var top = new DockPanel { Margin = new Thickness(0, 0, 0, 5) };
+        string stateText = item.State switch
+        {
+            AgentMonitorApprovalItemState.Pending => expired ? "已过期" : "待处理",
+            AgentMonitorApprovalItemState.Submitting => "提交中…",
+            AgentMonitorApprovalItemState.Resolved => item.Result?.Status.DisplayName() ?? "已处理",
+            AgentMonitorApprovalItemState.Withdrawn => "已撤回",
+            AgentMonitorApprovalItemState.Failed => "发送失败",
+            _ => "待处理"
+        };
+        WpfBrush stateBrush = item.State switch
+        {
+            AgentMonitorApprovalItemState.Pending => expired ? TextSecondaryBrush : AttentionBrush,
+            AgentMonitorApprovalItemState.Submitting => AccentBrush,
+            AgentMonitorApprovalItemState.Resolved => item.Result?.Status == AgentMonitorApprovalDecisionStatus.Applied ? SuccessBrush : TextSecondaryBrush,
+            AgentMonitorApprovalItemState.Failed => CriticalBrush,
+            _ => TextSecondaryBrush
+        };
+        var chip = MakeStatusChip(stateText, stateBrush);
+        DockPanel.SetDock(chip, Dock.Right);
+        top.Children.Add(chip);
+
+        var leftHead = new StackPanel { Orientation = WpfOrientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        leftHead.Children.Add(new TextBlock
+        {
+            Text = $"⚡ 远程审批 · {item.Request.Kind.DisplayName()}",
+            FontSize = 11.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = AttentionBrush,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        if (canSubmit)
+        {
+            var rem = item.Request.ExpiresAt - _model.ReferenceTime;
+            if (rem > TimeSpan.Zero)
+            {
+                leftHead.Children.Add(new TextBlock
+                {
+                    Text = $"（剩余 {AgentMonitorRelativeTime.Duration(rem)}）",
+                    FontSize = 10,
+                    Foreground = TextSecondaryBrush,
+                    Margin = new Thickness(4, 0, 0, 0),
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+            }
+        }
+        top.Children.Add(leftHead);
+        s.Children.Add(top);
+
+        if (!string.IsNullOrWhiteSpace(item.Request.Title))
+        {
+            s.Children.Add(new TextBlock
+            {
+                Text = item.Request.Title,
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = TextPrimaryBrush,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 4)
+            });
+        }
+
+        if (!string.IsNullOrWhiteSpace(parsed.Content) &&
+            !string.Equals(parsed.Content, item.Request.Title, StringComparison.Ordinal))
+        {
+            var detailBox = MakeSubtleBox(marginBottom: 6);
+            detailBox.Child = new TextBlock
+            {
+                Text = parsed.Content,
+                FontSize = 11,
+                Foreground = TextPrimaryBrush,
+                TextWrapping = TextWrapping.Wrap
+            };
+            s.Children.Add(detailBox);
+        }
+
+        if (canSubmit)
+        {
+            var btnWrap = new WrapPanel { Margin = new Thickness(0, 2, 0, 0) };
+            var actionableOptions = parsed.Options.Where(o => o.Choice != null).ToList();
+            if (actionableOptions.Count > 0)
+            {
+                for (int i = 0; i < actionableOptions.Count; i++)
+                {
+                    var opt = actionableOptions[i];
+                    var choice = opt.Choice!.Value;
+                    WpfButton btn = choice == AgentMonitorApprovalChoice.Approve
+                        ? MakePrimaryButton(opt.Label, () => _model.SubmitApprovalDecision(item.Id, choice))
+                        : MakePillButton(opt.Label, false, () => _model.SubmitApprovalDecision(item.Id, choice));
+                    if (choice == AgentMonitorApprovalChoice.Deny)
+                        btn.Foreground = CriticalBrush;
+                    btn.Margin = new Thickness(0, 0, 6, 4);
+                    btnWrap.Children.Add(btn);
+                }
+            }
+            else
+            {
+                var okBtn = MakePrimaryButton("批准", () => _model.SubmitApprovalDecision(item.Id, AgentMonitorApprovalChoice.Approve));
+                okBtn.Margin = new Thickness(0, 0, 6, 4);
+                var denyBtn = MakePillButton("拒绝", false, () => _model.SubmitApprovalDecision(item.Id, AgentMonitorApprovalChoice.Deny));
+                denyBtn.Foreground = CriticalBrush;
+                denyBtn.Margin = new Thickness(0, 0, 6, 4);
+                btnWrap.Children.Add(okBtn);
+                btnWrap.Children.Add(denyBtn);
+            }
+            s.Children.Add(btnWrap);
+        }
+        else if (item.State == AgentMonitorApprovalItemState.Submitting)
+        {
+            s.Children.Add(new TextBlock
+            {
+                Text = $"已发送「{item.SubmittedChoice?.DisplayName() ?? "决定"}」，正在等待被控端确认…",
+                FontSize = 10.5,
+                Foreground = AccentBrush
+            });
+        }
+        else if (item.State == AgentMonitorApprovalItemState.Resolved && item.Result != null)
+        {
+            s.Children.Add(new TextBlock
+            {
+                Text = $"决定：{item.Result.Choice.DisplayName()} · 结果：{item.Result.Status.DisplayName()}",
+                FontSize = 10.5,
+                Foreground = TextSecondaryBrush
+            });
+        }
+        else if (item.State == AgentMonitorApprovalItemState.Withdrawn)
+        {
+            s.Children.Add(new TextBlock
+            {
+                Text = $"该审批请求已被宿主撤回（{item.WithdrawReason ?? "withdrawn"}）。",
+                FontSize = 10.5,
+                Foreground = TextSecondaryBrush
+            });
+        }
+        else if (item.State == AgentMonitorApprovalItemState.Failed)
+        {
+            s.Children.Add(new TextBlock
+            {
+                Text = item.FailureMessage ?? "发送审批决定失败。",
+                FontSize = 10.5,
+                Foreground = CriticalBrush,
+                TextWrapping = TextWrapping.Wrap
+            });
+        }
+        else if (expired)
+        {
+            s.Children.Add(new TextBlock
+            {
+                Text = "该审批请求已过期，请前往对应应用确认。",
+                FontSize = 10.5,
+                Foreground = TextSecondaryBrush
+            });
+        }
+
+        border.Child = s;
+        return border;
+    }
+
+    private UIElement BuildReadOnlyWaitingHintCard(
+        AgentMonitorTask task,
+        AgentMonitorHostSummary? host,
+        AgentMonitorAgentSummary? agent
+    )
+    {
+        var border = new Border
+        {
+            Background = new SolidColorBrush(_darkMode ? WpfColor.FromArgb(36, 234, 88, 12) : WpfColor.FromRgb(255, 247, 237)),
+            BorderBrush = new SolidColorBrush(_darkMode ? WpfColor.FromArgb(140, 234, 88, 12) : WpfColor.FromRgb(253, 186, 116)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(10),
+            Margin = new Thickness(0, 0, 0, 10)
+        };
+
+        var s = new StackPanel();
+        var top = new DockPanel { Margin = new Thickness(0, 0, 0, 5) };
+
+        var resolvedHost = host ?? _model.ControlledHostSummaries.FirstOrDefault(h => h.HostKey == task.HostAlias);
+        var resolvedAgent = agent ?? resolvedHost?.Agents.FirstOrDefault(a => a.Source == task.Source);
+        var runningApp = resolvedHost != null ? _model.GetRunningApp(task.Source, resolvedHost.HostKey) : null;
+        if (resolvedHost != null && resolvedAgent != null && runningApp != null && !string.IsNullOrEmpty(runningApp.BundleId))
+        {
+            var openBtn = MakePillButton("↗ 打开此应用", false, () =>
+            {
+                _model.OpenRemoteAppHandler?.Invoke(
+                    resolvedHost.HostKey,
+                    resolvedHost.HostDeviceId,
+                    resolvedAgent.Source,
+                    runningApp.BundleId,
+                    runningApp.Name
+                );
+            }, $"前往 {resolvedHost.DisplayName} 的 {resolvedAgent.DisplayName} 查看并处理");
+            DockPanel.SetDock(openBtn, Dock.Right);
+            top.Children.Add(openBtn);
+        }
+
+        top.Children.Add(new TextBlock
+        {
+            Text = task.Phase == AgentMonitorPhase.WaitingApproval ? "✋ 待审批提示（只读提醒）" : "💬 待回复提示（只读提醒）",
+            FontSize = 11.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = AttentionBrush,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        s.Children.Add(top);
+
+        string? waitingDetail = _model.CleanedWaitingDetailSummary(task.Coverage);
+        s.Children.Add(new TextBlock
+        {
+            Text = waitingDetail ?? "无法获取待审批内容，请前往查看。",
+            FontSize = 11.5,
+            Foreground = TextPrimaryBrush,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 4)
+        });
+        s.Children.Add(new TextBlock
+        {
+            Text = "仅做状态提醒与内容摘要展示，不拦截或修改工具运行；请前往对应应用确认。",
+            FontSize = 10,
+            Foreground = TextSecondaryBrush,
+            TextWrapping = TextWrapping.Wrap
+        });
+
+        border.Child = s;
+        return border;
     }
 
     // MARK: - Section 2: Notes (Controlled-Host Selector + Optional Cascading Coding Agent -> Project -> Session)
@@ -1500,17 +1880,55 @@ public sealed class AgentMonitorFlyoutWindow : Window
             }
         }
 
-        stack.Children.Add(new TextBlock { Text = "13 个来源健康覆盖", FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = TextPrimaryBrush, Margin = new Thickness(0, 6, 0, 8) });
+        stack.Children.Add(new TextBlock { Text = "13 个来源健康覆盖与本机只读 Hook 配置", FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = TextPrimaryBrush, Margin = new Thickness(0, 6, 0, 6) });
+        if (!string.IsNullOrWhiteSpace(_model.LastHookFeedback))
+        {
+            stack.Children.Add(new TextBlock
+            {
+                Text = _model.LastHookFeedback,
+                FontSize = 10.5,
+                Foreground = AccentBrush,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 0, 0, 8)
+            });
+        }
         foreach (var s in _model.Sources)
         {
             var card = MakeCardBorder(marginBottom: 6);
             var dp = new DockPanel();
+
+            var rightControls = new StackPanel { Orientation = WpfOrientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            if (AgentMonitorHookConfigInstaller.IsSupported(s.Source))
+            {
+                var hookStatus = AgentMonitorHookConfigInstaller.GetStatus(s.Source);
+                var hookBtn = hookStatus.IsInstalled
+                    ? MakePillButton("卸载 Hook", false, () =>
+                    {
+                        _model.UninstallHookHandler?.Invoke(s.Source);
+                        RebuildUI();
+                    }, $"从 {hookStatus.ConfigPath} 移除 OpenUU 只读 Hook")
+                    : MakePillButton("安装 Hook", true, () =>
+                    {
+                        _model.InstallHookHandler?.Invoke(s.Source);
+                        RebuildUI();
+                    }, $"向 {hookStatus.ConfigPath} 写入 OpenUU 只读 Hook（自动备份原文件）");
+                hookBtn.Margin = new Thickness(0, 0, 6, 0);
+                rightControls.Children.Add(hookBtn);
+            }
             var chip = MakeStatusChip(s.Status.DisplayName(), s.Status == AgentMonitorSourceHealthStatus.Ok ? SuccessBrush : TextSecondaryBrush);
-            DockPanel.SetDock(chip, Dock.Right);
-            dp.Children.Add(chip);
-            var left = new StackPanel();
+            rightControls.Children.Add(chip);
+            DockPanel.SetDock(rightControls, Dock.Right);
+            dp.Children.Add(rightControls);
+
+            var left = new StackPanel { Margin = new Thickness(0, 0, 8, 0) };
             left.Children.Add(new TextBlock { Text = s.Source.DisplayName(), FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = TextPrimaryBrush });
-            left.Children.Add(new TextBlock { Text = s.Coverage, FontSize = 10.5, Foreground = TextSecondaryBrush, Margin = new Thickness(0, 2, 0, 0) });
+            string sub = s.Coverage;
+            if (AgentMonitorHookConfigInstaller.IsSupported(s.Source))
+            {
+                var hs = AgentMonitorHookConfigInstaller.GetStatus(s.Source);
+                sub = $"{s.Coverage} · {(hs.IsInstalled ? "已安装只读 Hook" : "可安装只读 Hook")}";
+            }
+            left.Children.Add(new TextBlock { Text = sub, FontSize = 10.5, Foreground = TextSecondaryBrush, Margin = new Thickness(0, 2, 0, 0), TextWrapping = TextWrapping.Wrap });
             dp.Children.Add(left);
             card.Child = dp;
             stack.Children.Add(card);
@@ -1541,6 +1959,91 @@ public sealed class AgentMonitorFlyoutWindow : Window
             stack.Children.Add(pCard);
         }
 
+        if (_model.PendingApprovalGrantIsActive && _model.PendingApprovalGrant is { } pendingApproval)
+        {
+            var apCard = MakeCardBorder(marginBottom: 10, selected: true);
+            var aps = new StackPanel();
+            aps.Children.Add(new TextBlock { Text = $"待审批远程审批授权 · {pendingApproval.SubjectAlias}", FontSize = 12.5, FontWeight = FontWeights.SemiBold, Foreground = AttentionBrush });
+            aps.Children.Add(new TextBlock
+            {
+                Text = $"请求范围：{pendingApproval.ScopeSummary}（允许观察端向本机发送单次批准/拒绝决定）",
+                FontSize = 11,
+                Foreground = TextSecondaryBrush,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 4, 0, 8)
+            });
+            var btns = new StackPanel { Orientation = WpfOrientation.Horizontal };
+            btns.Children.Add(MakePrimaryButton("批准远程审批", () => _model.ApproveApprovalGrantHandler?.Invoke(pendingApproval)));
+            var rejectBtn = MakePillButton("拒绝", false, () => _model.RejectApprovalGrantHandler?.Invoke(pendingApproval), marginLeft: 8);
+            rejectBtn.Foreground = CriticalBrush;
+            btns.Children.Add(rejectBtn);
+            aps.Children.Add(btns);
+            apCard.Child = aps;
+            stack.Children.Add(apCard);
+        }
+
+        // Per-device remote approval switch (persisted per peer device ID)
+        var devicesWithId = _model.ControlledHostSummaries
+            .Where(h => !string.IsNullOrWhiteSpace(h.HostDeviceId))
+            .ToList();
+        if (devicesWithId.Count > 0)
+        {
+            var raCard = MakeCardBorder(marginBottom: 10);
+            var ras = new StackPanel();
+            ras.Children.Add(new TextBlock { Text = "逐设备远程审批授权", FontSize = 12.5, FontWeight = FontWeights.SemiBold, Foreground = TextPrimaryBrush });
+            ras.Children.Add(new TextBlock
+            {
+                Text = "默认仅只读投影；逐设备开启后，才允许通过受信任连接向对应被控端发送单次批准/拒绝决定。",
+                FontSize = 10.5,
+                Foreground = TextSecondaryBrush,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 3, 0, 8)
+            });
+
+            foreach (var host in devicesWithId)
+            {
+                string devId = host.HostDeviceId!;
+                bool enabled = _model.IsRemoteApprovalEnabled(devId);
+                bool activePeer = string.Equals(_model.ObserverRuntimeStatus?.PeerDeviceId?.Trim(), devId, StringComparison.Ordinal);
+                bool channelActive = activePeer && _model.HasActiveApprovalGrant;
+
+                var rowBox = MakeSubtleBox(marginBottom: 6);
+                var dp = new DockPanel();
+                var toggleBtn = enabled
+                    ? MakePillButton("关闭远程审批", false, () => _model.SetRemoteApprovalEnabled(devId, false))
+                    : MakePrimaryButton("开启远程审批", () => _model.RequestConfirmation(
+                        AgentMonitorConfirmation.ForEnableRemoteApproval(devId, host.DisplayName)));
+                if (enabled) toggleBtn.Foreground = CriticalBrush;
+                DockPanel.SetDock(toggleBtn, Dock.Right);
+                dp.Children.Add(toggleBtn);
+
+                var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+                info.Children.Add(new TextBlock
+                {
+                    Text = host.DisplayName,
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = TextPrimaryBrush
+                });
+                string stateLabel = !enabled
+                    ? "仅只读状态投影"
+                    : (channelActive ? "已开启 · 远程审批通道生效中" : (activePeer ? "已开启 · 等待被控端审批通道就绪" : "已开启（连接后自动续期）"));
+                info.Children.Add(new TextBlock
+                {
+                    Text = stateLabel,
+                    FontSize = 10,
+                    Foreground = channelActive ? SuccessBrush : TextSecondaryBrush,
+                    Margin = new Thickness(0, 2, 0, 0)
+                });
+                dp.Children.Add(info);
+                rowBox.Child = dp;
+                ras.Children.Add(rowBox);
+            }
+
+            raCard.Child = ras;
+            stack.Children.Add(raCard);
+        }
+
         if (_model.Authorizations.Count == 0)
         {
             stack.Children.Add(MakeEmptyCard("暂无设备授权记录", "建立观察端连接或批准订阅后，逐设备授权与一键撤销会显示在这里。"));
@@ -1556,9 +2059,12 @@ public sealed class AgentMonitorFlyoutWindow : Window
                 var statusChip = MakeStatusChip(auth.IsRevoked ? "已撤销" : (active ? "有效" : "已过期"), auth.IsRevoked ? CriticalBrush : (active ? SuccessBrush : AttentionBrush));
                 DockPanel.SetDock(statusChip, Dock.Right);
                 top.Children.Add(statusChip);
+                string purposeLabel = string.Equals(auth.Purpose, "native_action", StringComparison.OrdinalIgnoreCase)
+                    ? "远程审批"
+                    : "状态投影";
                 top.Children.Add(new TextBlock
                 {
-                    Text = $"{_model.DisplayHostName(auth.HostAlias)} · {(auth.IsObserverRole ? "观察端" : "本机 Host")} (r{auth.Revision})",
+                    Text = $"{_model.DisplayHostName(auth.HostAlias)} · {(auth.IsObserverRole ? "观察端" : "本机 Host")} · {purposeLabel} (r{auth.Revision})",
                     FontSize = 12,
                     FontWeight = FontWeights.SemiBold,
                     Foreground = TextPrimaryBrush
@@ -1574,7 +2080,8 @@ public sealed class AgentMonitorFlyoutWindow : Window
                 });
                 if (active)
                 {
-                    var rev = MakePillButton("撤销授权", false, () => _model.RevokeAuthorizationHandler?.Invoke(auth));
+                    var rev = MakePillButton("撤销授权", false, () => _model.RequestConfirmation(
+                        AgentMonitorConfirmation.ForRevokeAuthorization(auth, _model.DisplayHostName(auth.HostAlias))));
                     rev.Foreground = CriticalBrush;
                     rev.HorizontalAlignment = WpfHorizontalAlignment.Left;
                     s.Children.Add(rev);
@@ -1603,9 +2110,10 @@ public sealed class AgentMonitorFlyoutWindow : Window
         var host = _model.HostRuntimeStatus;
         ss.Children.Add(new TextBlock
         {
-            Text = $"观察端：{(obs?.Connected == true ? (obs.Authorized ? "已连接且已授权" : "已连接（等待授权）") : "未连接")}   |   本机 Host：{(host?.HostAgentEnabled == true ? "已启用" : "未启用")}",
+            Text = $"观察端：{(obs?.Connected == true ? (obs.Authorized ? "已连接且已授权" : "已连接（等待授权）") : "未连接")}   |   远程审批：{(_model.HasActiveApprovalGrant ? "已授权" : "未开启")}   |   本机 Host：{(host?.HostAgentEnabled == true ? "已启用" : "未启用")}",
             FontSize = 11.5,
-            Foreground = TextPrimaryBrush
+            Foreground = TextPrimaryBrush,
+            TextWrapping = TextWrapping.Wrap
         });
         if (!string.IsNullOrEmpty(obs?.LinkMode))
         {
@@ -1751,12 +2259,56 @@ public sealed class AgentMonitorFlyoutWindow : Window
 
         var disableBtn = MakePillButton("关闭 Agent 监控（恢复原托盘行为）", false, () =>
         {
-            _model.IsSettingsOverlayOpen = false;
-            _model.OnDisableMonitoringRequested?.Invoke();
+            _model.RequestConfirmation(AgentMonitorConfirmation.ForDisableMonitoring());
         });
         disableBtn.Foreground = CriticalBrush;
         disableBtn.HorizontalAlignment = WpfHorizontalAlignment.Left;
         s.Children.Add(disableBtn);
+
+        card.Child = s;
+        backdrop.Children.Add(card);
+        return backdrop;
+    }
+
+    private UIElement BuildConfirmationOverlay(AgentMonitorConfirmation confirmation)
+    {
+        var backdrop = new Grid { Background = new SolidColorBrush(WpfColor.FromArgb(145, 0, 0, 0)) };
+        var card = MakeCardBorder(marginBottom: 0);
+        card.Width = 390;
+        card.VerticalAlignment = VerticalAlignment.Center;
+        card.HorizontalAlignment = WpfHorizontalAlignment.Center;
+        card.Background = new SolidColorBrush(_darkMode ? WpfColor.FromRgb(30, 34, 42) : WpfColor.FromRgb(255, 255, 255));
+        card.Padding = new Thickness(14);
+
+        var s = new StackPanel();
+        s.Children.Add(new TextBlock
+        {
+            Text = confirmation.Title,
+            FontSize = 13.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = confirmation.IsDestructive ? CriticalBrush : TextPrimaryBrush,
+            Margin = new Thickness(0, 0, 0, 8)
+        });
+        s.Children.Add(new TextBlock
+        {
+            Text = confirmation.Message,
+            FontSize = 11.5,
+            Foreground = TextPrimaryBrush,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 14)
+        });
+
+        var btns = new StackPanel { Orientation = WpfOrientation.Horizontal, HorizontalAlignment = WpfHorizontalAlignment.Right };
+        btns.Children.Add(MakePillButton("取消", false, () => _model.CancelConfirmation()));
+        var confirmBtn = MakePrimaryButton(confirmation.ConfirmLabel, () => _model.ConfirmPendingAction());
+        if (confirmation.IsDestructive)
+        {
+            confirmBtn.Background = CriticalBrush;
+            confirmBtn.BorderBrush = CriticalBrush;
+        }
+        confirmBtn.Margin = new Thickness(8, 0, 0, 0);
+        btns.Children.Add(confirmBtn);
+        s.Children.Add(btns);
 
         card.Child = s;
         backdrop.Children.Add(card);

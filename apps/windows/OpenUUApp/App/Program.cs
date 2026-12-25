@@ -3,11 +3,13 @@ using System.Linq;
 
 namespace OpenUU.App;
 
+using OpenUU.AgentMonitor.Collectors;
 using OpenUU.Service;
 
 /// <summary>
 /// Custom unified entry point for <c>OpenUU.exe</c> supporting:
 /// <list type="bullet">
+///   <item><description><c>--agent-monitor-hook &lt;source&gt;</c>: Fast headless read-only Hook event recorder.</description></item>
 ///   <item><description><c>--service</c>: Session 0 Windows Service supervisor (<c>OpenUUService</c>, <c>LocalSystem</c>).</description></item>
 ///   <item><description><c>--service-host</c>: Session 1 headless <c>SYSTEM</c> Host worker with <c>Winlogon</c>/UAC desktop access.</description></item>
 ///   <item><description><c>--install-service</c> / <c>--uninstall-service</c> / <c>--start-service</c> / <c>--stop-service</c>: SCM management CLI.</description></item>
@@ -19,6 +21,9 @@ public static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        if (HasFlag(args, "--agent-monitor-hook"))
+            return AgentMonitorHookSpool.RunHookCli(args);
+
         if (HasFlag(args, "--service"))
             return OpenUUWindowsService.RunServiceDispatcher();
 

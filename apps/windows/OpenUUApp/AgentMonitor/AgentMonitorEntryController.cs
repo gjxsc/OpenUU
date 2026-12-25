@@ -4,6 +4,7 @@ using System.Windows.Threading;
 
 namespace OpenUU.AgentMonitor;
 
+using OpenUU.AgentMonitor.Collectors;
 using OpenUU.Client;
 using OpenUU.Shared;
 
@@ -140,6 +141,7 @@ public sealed class AgentMonitorEntryController : IDisposable
         _preferences.AllowToolDisplayTitles = allowToolTitles;
         _preferences.HideSessionTitles = hideTitles;
         _preferences.Save(_customConfigDir);
+        _runtimeCoordinator?.RequestForcedHostSnapshot();
     }
 
     public void SetScreenLocked(bool locked)
@@ -327,6 +329,7 @@ public sealed class AgentMonitorEntryController : IDisposable
             EnableGlobalHotkeyPreference = _preferences.EnableGlobalHotkey
         };
         model.EnableNotePersistence(_customConfigDir);
+        model.LoadRemoteApprovalAuthorizedDeviceIds(_preferences.RemoteApprovalAuthorizedDeviceIds);
         model.SetConnectedRemoteDeviceIds(_remoteDeviceIdBySessionId.Values);
         foreach (var (devId, apps) in _runningAppsByRemoteDeviceId)
             model.UpdateRunningApps(devId, apps);
@@ -335,6 +338,11 @@ public sealed class AgentMonitorEntryController : IDisposable
         model.OnGlobalHotkeyPreferenceChanged = SetGlobalHotkeyEnabled;
         model.OnTitlePreferencesChanged = SetTitlePreferences;
         model.OnDisableMonitoringRequested = () => SetMonitoringEnabled(false);
+        model.OnRemoteApprovalAuthorizedDeviceIdsChanged = ids =>
+        {
+            _preferences.RemoteApprovalAuthorizedDeviceIds = ids.ToList();
+            _preferences.Save(_customConfigDir);
+        };
 
         model.OnNoteSyncRequested = (envelope, hostKey, hostDeviceId) =>
             PerformSyncAgentNote(envelope, hostKey, hostDeviceId);
@@ -346,6 +354,38 @@ public sealed class AgentMonitorEntryController : IDisposable
         model.RejectPendingSubscriptionHandler = pending =>
             _runtimeCoordinator?.RejectPendingSubscription(pending)
             ?? AgentMonitorRuntimeActionResult.Fail("Agent 运行时尚未启动。");
+
+        model.ApproveApprovalGrantHandler = pending =>
+            _runtimeCoordinator?.ApprovePendingApprovalGrant(pending)
+            ?? AgentMonitorRuntimeActionResult.Fail("Agent 运行时尚未启动。");
+
+        model.RejectApprovalGrantHandler = pending =>
+            _runtimeCoordinator?.RejectPendingApprovalGrant(pending)
+            ?? AgentMonitorRuntimeActionResult.Fail("Agent 运行时尚未启动。");
+
+        model.RequestObserverApprovalGrantHandler = ttlMs =>
+            _runtimeCoordinator?.RequestObserverApprovalGrant(ttlMs)
+            ?? AgentMonitorRuntimeActionResult.Fail("Agent 运行时尚未启动。");
+
+        model.SendApprovalDecisionHandler = payload =>
+            _runtimeCoordinator?.SendApprovalDecision(payload)
+            ?? AgentMonitorRuntimeActionResult.Fail("Agent 运行时尚未启动。");
+
+        model.InstallHookHandler = source =>
+        {
+            var res = AgentMonitorHookConfigInstaller.Install(source, _customConfigDir);
+            model.SetHookFeedback(res.Message);
+            _runtimeCoordinator?.RequestForcedHostSnapshot();
+            return res;
+        };
+
+        model.UninstallHookHandler = source =>
+        {
+            var res = AgentMonitorHookConfigInstaller.Uninstall(source, _customConfigDir);
+            model.SetHookFeedback(res.Message);
+            _runtimeCoordinator?.RequestForcedHostSnapshot();
+            return res;
+        };
 
         model.RevokeAuthorizationHandler = auth =>
             _runtimeCoordinator?.RevokeAuthorization(auth)
@@ -429,7 +469,15 @@ public sealed class AgentMonitorEntryController : IDisposable
     {
         if (!IsMonitoringEnabled) return;
         ShowPanel();
-        PanelModel.FocusTaskById(taskId);
+        if (PanelModel.FocusTaskById(taskId)) return;
+        var approval = PanelModel.ApprovalItems.FirstOrDefault(a =>
+            a.Request.ApprovalId == taskId || a.Request.TaskId == taskId);
+        if (approval != null && !string.IsNullOrEmpty(approval.Request.TaskId))
+        {
+            if (PanelModel.FocusTaskById(approval.Request.TaskId)) return;
+        }
+        PanelModel.SelectedSection = AgentMonitorPanelSection.Tasks;
+        PanelModel.NotifyChanged();
     }
 
     private AgentMonitorFlyoutWindow EnsureFlyoutWindow()

@@ -1,8 +1,10 @@
 using System.Text.Json;
+using System.Threading;
 using System.Windows.Threading;
 
 namespace OpenUU.AgentMonitor;
 
+using OpenUU.AgentMonitor.Collectors;
 using OpenUU.Shared;
 
 /// <summary>
@@ -21,9 +23,14 @@ public sealed class AgentMonitorRuntimeCoordinator : IDisposable
     private readonly Func<WanConfigModel> _wanConfigProvider;
 
     private OpenUUBridge? _observerBridge;
+    private AgentMonitorMultiSourceCollector? _hostCollector;
     private DispatcherTimer? _pollTimer;
     private bool _started;
     private bool _didSendObserverSubscription;
+    private bool _didRequestObserverApprovalGrant;
+    private bool _lastHostAuthorized;
+    private long _lastHostPollTickMs;
+    private int _hostPollInFlight;
     private string? _codingModeDeviceId;
 
     public AgentMonitorRuntimeCoordinator(
@@ -44,9 +51,20 @@ public sealed class AgentMonitorRuntimeCoordinator : IDisposable
         if (_started) return;
         _started = true;
 
+        _hostCollector ??= new AgentMonitorMultiSourceCollector(
+            streamId: "win-host-projection",
+            hostAlias: Environment.MachineName,
+            customConfigDir: _customConfigDir
+        );
+        _hostCollector.RequestForcedSnapshot();
         _hostBridge.AgentConfigureHost(true, HandleHostAgentFrame);
         StartPolling();
         RefreshRuntimeState();
+    }
+
+    public void RequestForcedHostSnapshot()
+    {
+        _hostCollector?.RequestForcedSnapshot();
     }
 
     public void Stop()
@@ -98,6 +116,7 @@ public sealed class AgentMonitorRuntimeCoordinator : IDisposable
             bridge.SetWanConfig(_wanConfigProvider());
             _observerBridge = bridge;
             _didSendObserverSubscription = false;
+            _didRequestObserverApprovalGrant = false;
 
             string subId = string.IsNullOrWhiteSpace(subscriptionId)
                 ? $"win-obs-{Guid.NewGuid().ToString("N")[..12]}"
@@ -151,6 +170,10 @@ public sealed class AgentMonitorRuntimeCoordinator : IDisposable
         if (pendingSub != null && !pendingSub.Pending)
             pendingSub = null;
 
+        var pendingApproval = DecodePendingApprovalGrant(_hostBridge.AgentPendingApprovalGrantJson());
+        if (pendingApproval != null && !pendingApproval.Pending)
+            pendingApproval = null;
+
         // Auto-approve Coding-mode subscription on Host if bound to active viewer session
         if (pendingSub is { Pending: true, CodingMode: true })
         {
@@ -159,6 +182,17 @@ public sealed class AgentMonitorRuntimeCoordinator : IDisposable
             {
                 OpenUULogger.Shared.Info("AGENT", "host_coding_grant_auto_approved");
                 pendingSub = null;
+            }
+        }
+
+        // Auto-approve Coding-mode approval grant on Host when bound to active viewer session
+        if (pendingApproval is { Pending: true })
+        {
+            int rc = _hostBridge.AgentApproveCodingApprovalGrant();
+            if (rc == 0)
+            {
+                OpenUULogger.Shared.Info("AGENT", "host_coding_approval_grant_auto_approved");
+                pendingApproval = null;
             }
         }
 
@@ -186,7 +220,9 @@ public sealed class AgentMonitorRuntimeCoordinator : IDisposable
         if (_observerBridge != null)
             grants.AddRange(DecodeGrants(_observerBridge.AgentGrantsJson(), isObserver: true));
 
-        _model.UpdateRuntimeStatus(hostStatus, obsStatus, pendingSub, grants);
+        _model.UpdateRuntimeStatus(hostStatus, obsStatus, pendingSub, grants, pendingApproval);
+        RequestOrRenewApprovalGrantIfNeeded(obsStatus);
+        MaybeTriggerHostSnapshotPublish(hostStatus);
         return AgentMonitorRuntimeActionResult.Ok("已刷新运行时状态。");
     }
 
@@ -206,6 +242,84 @@ public sealed class AgentMonitorRuntimeCoordinator : IDisposable
         return rc == 0
             ? AgentMonitorRuntimeActionResult.Ok($"已拒绝 {pending.SubjectAlias} 的监控订阅。")
             : AgentMonitorRuntimeActionResult.Fail($"拒绝订阅失败（错误码 {rc}）。");
+    }
+
+    public AgentMonitorRuntimeActionResult ApprovePendingApprovalGrant(AgentMonitorPendingApprovalGrant pending)
+    {
+        int rc = _hostBridge.AgentApproveApprovalGrant();
+        RefreshRuntimeState();
+        return rc == 0
+            ? AgentMonitorRuntimeActionResult.Ok($"已批准 {pending.SubjectAlias} 的远程审批授权。")
+            : AgentMonitorRuntimeActionResult.Fail($"批准远程审批授权失败（错误码 {rc}）。");
+    }
+
+    public AgentMonitorRuntimeActionResult RejectPendingApprovalGrant(AgentMonitorPendingApprovalGrant pending)
+    {
+        int rc = _hostBridge.AgentRejectApprovalGrant("user_denied");
+        RefreshRuntimeState();
+        return rc == 0
+            ? AgentMonitorRuntimeActionResult.Ok($"已拒绝 {pending.SubjectAlias} 的远程审批授权。")
+            : AgentMonitorRuntimeActionResult.Fail($"拒绝远程审批授权失败（错误码 {rc}）。");
+    }
+
+    public AgentMonitorRuntimeActionResult RequestObserverApprovalGrant(ulong ttlMs = SubscriptionTtlMs)
+    {
+        if (_observerBridge == null)
+            return AgentMonitorRuntimeActionResult.Fail("观察端尚未连接，无法申请远程审批权限。");
+        int rc = _observerBridge.AgentRequestApprovalGrant(ttlMs == 0 ? SubscriptionTtlMs : ttlMs);
+        if (rc == 0)
+            _didRequestObserverApprovalGrant = true;
+        RefreshRuntimeState();
+        return rc == 0
+            ? AgentMonitorRuntimeActionResult.Ok("已向被控端发起远程审批授权请求。")
+            : AgentMonitorRuntimeActionResult.Fail($"申请远程审批权限失败（错误码 {rc}）。");
+    }
+
+    public AgentMonitorRuntimeActionResult SendApprovalDecision(AgentMonitorApprovalDecisionPayload payload)
+    {
+        if (_observerBridge == null)
+            return AgentMonitorRuntimeActionResult.Fail("观察端未连接，无法发送审批决定。");
+        int rc = _observerBridge.AgentSendApprovalDecisionJson(payload.EncodeJson());
+        return rc == 0
+            ? AgentMonitorRuntimeActionResult.Ok("已提交审批决定，等待被控端确认。")
+            : AgentMonitorRuntimeActionResult.Fail($"发送审批决定失败（错误码 {rc}）。");
+    }
+
+    private void RequestOrRenewApprovalGrantIfNeeded(AgentMonitorRuntimeStatus? obsStatus)
+    {
+        if (_observerBridge == null || _codingModeDeviceId == null || obsStatus == null) return;
+        if (!obsStatus.Connected || !obsStatus.LogicalOpen || !obsStatus.Authorized) return;
+
+        string peerId = !string.IsNullOrWhiteSpace(obsStatus.PeerDeviceId)
+            ? obsStatus.PeerDeviceId!.Trim()
+            : _codingModeDeviceId;
+        if (!_model.IsRemoteApprovalEnabled(peerId)) return;
+
+        if (_model.ActiveApprovalGrant is { } active)
+        {
+            double remainingSec = (active.ExpiresAt - _model.ReferenceTime).TotalSeconds;
+            if (remainingSec <= 7200)
+            {
+                int rc = _observerBridge.AgentRequestApprovalGrant(SubscriptionTtlMs);
+                if (rc == 0)
+                    OpenUULogger.Shared.Info("AGENT", "win_observer_approval_grant_renewed");
+            }
+            return;
+        }
+
+        if (!_didRequestObserverApprovalGrant && _model.CanRequestObserverApprovalGrant)
+        {
+            _didRequestObserverApprovalGrant = true;
+            int rc = _observerBridge.AgentRequestApprovalGrant(SubscriptionTtlMs);
+            if (rc == 0)
+            {
+                OpenUULogger.Shared.Info("AGENT", "win_observer_approval_grant_requested");
+            }
+            else
+            {
+                _didRequestObserverApprovalGrant = false;
+            }
+        }
     }
 
     public AgentMonitorRuntimeActionResult RevokeAuthorization(AgentMonitorAuthorization auth)
@@ -241,6 +355,7 @@ public sealed class AgentMonitorRuntimeCoordinator : IDisposable
     private void DisconnectObserverInternal()
     {
         _didSendObserverSubscription = false;
+        _didRequestObserverApprovalGrant = false;
         _codingModeDeviceId = null;
         if (_observerBridge != null)
         {
@@ -250,8 +365,87 @@ public sealed class AgentMonitorRuntimeCoordinator : IDisposable
         }
     }
 
+    private void MaybeTriggerHostSnapshotPublish(AgentMonitorRuntimeStatus? hostStatus)
+    {
+        bool hostReady = _started
+            && hostStatus is { HostAgentEnabled: true, Connected: true, LogicalOpen: true, Authorized: true };
+        if (!hostReady)
+        {
+            _lastHostAuthorized = false;
+            return;
+        }
+
+        if (!_lastHostAuthorized)
+        {
+            _lastHostAuthorized = true;
+            _hostCollector?.RequestForcedSnapshot();
+        }
+
+        long nowTick = Environment.TickCount64;
+        if (nowTick - _lastHostPollTickMs < 2000) return;
+        if (Interlocked.CompareExchange(ref _hostPollInFlight, 1, 0) != 0) return;
+        _lastHostPollTickMs = nowTick;
+
+        bool allowTitles = _model.AllowToolDisplayTitlesPreference;
+        bool hideTitles = _model.HideSessionTitlesPreference;
+        var collector = _hostCollector;
+        if (collector == null)
+        {
+            Interlocked.Exchange(ref _hostPollInFlight, 0);
+            return;
+        }
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                string? json = collector.PollSnapshotJson(
+                    includeMetadata: true,
+                    allowToolDisplayTitles: allowTitles,
+                    hideSessionTitles: hideTitles
+                );
+                if (!string.IsNullOrEmpty(json))
+                {
+                    int rc = _hostBridge.AgentSendProjectionSnapshotJson(json);
+                    if (rc != 0)
+                        OpenUULogger.Shared.Warn("AGENT", $"win_host_publish_snapshot_rc={rc}");
+                }
+            }
+            catch (Exception ex)
+            {
+                OpenUULogger.Shared.Warn("AGENT", $"win_host_collect_error: {ex.Message}");
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _hostPollInFlight, 0);
+            }
+        });
+    }
+
     private void HandleHostAgentFrame(string frameJson)
     {
+        AgentMonitorFrameEnvelope? env = null;
+        try { env = JsonSerializer.Deserialize<AgentMonitorFrameEnvelope>(frameJson); }
+        catch { }
+
+        if (env is { FrameTag: 22 } && !string.IsNullOrWhiteSpace(env.FrameProtobufB64))
+        {
+            try
+            {
+                byte[] bytes = Convert.FromBase64String(env.FrameProtobufB64);
+                string? decoded = OpenUUBridge.AgentDecodeApprovalFrameJson(22, bytes);
+                if (!string.IsNullOrWhiteSpace(decoded))
+                {
+                    string? resolution = _hostBridge.AgentResolveApprovalDecisionJson(decoded);
+                    OpenUULogger.Shared.Info("AGENT", $"win_host_approval_decision_resolved hasRes={!string.IsNullOrEmpty(resolution)}");
+                }
+            }
+            catch (Exception ex)
+            {
+                OpenUULogger.Shared.Warn("AGENT", $"win_host_approval_decision_error: {ex.Message}");
+            }
+        }
+
         System.Windows.Application.Current?.Dispatcher.BeginInvoke(() =>
         {
             if (!_started) return;
@@ -295,6 +489,38 @@ public sealed class AgentMonitorRuntimeCoordinator : IDisposable
                     OpenUULogger.Shared.Debug("AGENT", $"win_observer_delta upserted={delta.Upserted.Count}");
                 }
             }
+            else if (env.FrameTag == 21)
+            {
+                var req = AgentMonitorApprovalWireDecoder.DecodeRequestFrame(env);
+                if (req != null)
+                {
+                    var status = _model.ObserverRuntimeStatus;
+                    string? peerId = status?.PeerDeviceId?.Trim();
+                    string hostKey = !string.IsNullOrWhiteSpace(peerId)
+                        ? AgentMonitorRuntimeAlias.Host(peerId)
+                        : "远端主机";
+                    _model.ApplyApprovalRequest(req, hostKey, peerId);
+                    OpenUULogger.Shared.Info("AGENT", $"win_observer_approval_request id={req.ApprovalId}");
+                }
+            }
+            else if (env.FrameTag == 23)
+            {
+                var res = AgentMonitorApprovalWireDecoder.DecodeResultFrame(env);
+                if (res != null)
+                {
+                    _model.ApplyApprovalResult(res);
+                    OpenUULogger.Shared.Info("AGENT", $"win_observer_approval_result id={res.ApprovalId} status={res.Status}");
+                }
+            }
+            else if (env.FrameTag == 24)
+            {
+                var wd = AgentMonitorApprovalWireDecoder.DecodeWithdrawFrame(env);
+                if (wd != null)
+                {
+                    _model.ApplyApprovalWithdraw(wd.Value.ApprovalId, wd.Value.Revision, wd.Value.ReasonCode);
+                    OpenUULogger.Shared.Info("AGENT", $"win_observer_approval_withdraw id={wd.Value.ApprovalId}");
+                }
+            }
             else
             {
                 RefreshRuntimeState();
@@ -324,6 +550,13 @@ public sealed class AgentMonitorRuntimeCoordinator : IDisposable
     {
         if (string.IsNullOrWhiteSpace(json)) return null;
         try { return JsonSerializer.Deserialize<AgentMonitorPendingSubscription>(json); }
+        catch { return null; }
+    }
+
+    private static AgentMonitorPendingApprovalGrant? DecodePendingApprovalGrant(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try { return JsonSerializer.Deserialize<AgentMonitorPendingApprovalGrant>(json); }
         catch { return null; }
     }
 

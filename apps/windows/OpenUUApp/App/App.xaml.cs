@@ -263,7 +263,8 @@ public partial class OpenUUApplication : System.Windows.Application
     }
 
     private static bool IsNonGuiServiceFlag(string arg)
-        => string.Equals(arg, "--service", StringComparison.OrdinalIgnoreCase)
+        => string.Equals(arg, "--agent-monitor-hook", StringComparison.OrdinalIgnoreCase)
+           || string.Equals(arg, "--service", StringComparison.OrdinalIgnoreCase)
            || string.Equals(arg, "--service-host", StringComparison.OrdinalIgnoreCase)
            || string.Equals(arg, "--install-service", StringComparison.OrdinalIgnoreCase)
            || string.Equals(arg, "--uninstall-service", StringComparison.OrdinalIgnoreCase)

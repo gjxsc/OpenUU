@@ -570,6 +570,21 @@ public sealed class AgentMonitorRuntimeStatus
 
     [JsonPropertyName("approval_authorized")]
     public bool ApprovalAuthorized { get; set; }
+
+    [JsonPropertyName("approval_grant_state")]
+    public string ApprovalGrantState { get; set; } = "none";
+
+    [JsonPropertyName("approval_grant_id")]
+    public string? ApprovalGrantId { get; set; }
+
+    [JsonPropertyName("approval_grant_revision")]
+    public int? ApprovalGrantRevision { get; set; }
+
+    [JsonPropertyName("approval_grant_expires_at_ms")]
+    public long? ApprovalGrantExpiresAtMs { get; set; }
+
+    [JsonPropertyName("negotiated_features")]
+    public int? NegotiatedFeatures { get; set; }
 }
 
 public sealed class AgentMonitorPendingSubscription
