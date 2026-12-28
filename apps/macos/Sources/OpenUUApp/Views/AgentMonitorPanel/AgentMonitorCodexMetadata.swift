@@ -66,6 +66,61 @@ struct AgentMonitorCodexMetadataStore: Sendable {
         return result
     }
 
+    func nonUserSessionIdentifiers(
+        in identifiers: [String]
+    ) -> Set<String> {
+        guard !identifiers.isEmpty else {
+            return []
+        }
+        let nonUserKeys = nonUserSessionKeySet()
+        guard !nonUserKeys.isEmpty else {
+            return []
+        }
+        var matched = Set<String>()
+        for identifier in identifiers {
+            let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, nonUserKeys.contains(trimmed) {
+                matched.insert(identifier)
+            }
+        }
+        return matched
+    }
+
+    static func isNonUserThread(
+        threadSource: String,
+        source: String
+    ) -> Bool {
+        let normalizedThreadSource = threadSource
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+        if !normalizedThreadSource.isEmpty {
+            if normalizedThreadSource == "guardian_review"
+                || normalizedThreadSource == "subagent"
+                || normalizedThreadSource == "subagent_child"
+                || normalizedThreadSource == "review"
+                || normalizedThreadSource == "compact"
+                || normalizedThreadSource == "memory_consolidation"
+                || normalizedThreadSource.contains("guardian")
+                || normalizedThreadSource.contains("subagent")
+            {
+                return true
+            }
+        }
+        let normalizedSource = source
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if !normalizedSource.isEmpty {
+            if normalizedSource.contains("\"subagent\"")
+                || normalizedSource.contains("subagent")
+                || normalizedSource.contains("guardian")
+            {
+                return true
+            }
+        }
+        return false
+    }
+
     static func sanitizeLabel(
         _ raw: String?,
         maxUTF8Bytes: Int = AgentMonitorCodexMetadataStore.defaultMaxLabelBytes
@@ -191,6 +246,7 @@ private extension AgentMonitorCodexMetadataStore {
         let cwd: String
         let rolloutPath: String
         let threadSource: String
+        let source: String
         let agentNickname: String
         let agentRole: String
         let projectID: String
@@ -373,6 +429,46 @@ private extension AgentMonitorCodexMetadataStore {
         return index
     }
 
+    func nonUserSessionKeySet() -> Set<String> {
+        var database: OpaquePointer?
+        guard sqlite3_open_v2(
+            databaseURL.path,
+            &database,
+            SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX,
+            nil
+        ) == SQLITE_OK, let database else {
+            if let database {
+                sqlite3_close(database)
+            }
+            return []
+        }
+        defer {
+            sqlite3_close(database)
+        }
+        sqlite3_busy_timeout(database, busyTimeoutMilliseconds)
+        guard sqlite3_exec(database, "PRAGMA query_only = ON", nil, nil, nil) == SQLITE_OK else {
+            return []
+        }
+
+        let threads = loadThreads(from: database)
+        var nonUserKeys = Set<String>()
+        for thread in threads {
+            guard Self.isNonUserThread(
+                threadSource: thread.threadSource,
+                source: thread.source
+            ) else {
+                continue
+            }
+            for key in sessionKeys(
+                threadID: thread.id,
+                rolloutPath: thread.rolloutPath
+            ) {
+                nonUserKeys.insert(key)
+            }
+        }
+        return nonUserKeys
+    }
+
     func resolveTaskName(for thread: ThreadRow) -> String? {
         if let explicitName = Self.sanitizeLabel(
             thread.name,
@@ -542,6 +638,9 @@ private extension AgentMonitorCodexMetadataStore {
         let threadSourceExpression = columns.contains("thread_source")
             ? "substr(COALESCE(thread_source, ''), 1, 64)"
             : "''"
+        let sourceExpression = columns.contains("source")
+            ? "substr(COALESCE(source, ''), 1, 256)"
+            : "''"
         let agentNicknameExpression = columns.contains("agent_nickname")
             ? "substr(COALESCE(agent_nickname, ''), 1, 256)"
             : "''"
@@ -563,6 +662,7 @@ private extension AgentMonitorCodexMetadataStore {
                    \(cwdExpression),
                    \(rolloutExpression),
                    \(threadSourceExpression),
+                   \(sourceExpression),
                    \(agentNicknameExpression),
                    \(agentRoleExpression),
                    \(projectIDExpression)
@@ -587,9 +687,10 @@ private extension AgentMonitorCodexMetadataStore {
                     cwd: Self.columnText(statement, index: 2),
                     rolloutPath: Self.columnText(statement, index: 3),
                     threadSource: Self.columnText(statement, index: 4),
-                    agentNickname: Self.columnText(statement, index: 5),
-                    agentRole: Self.columnText(statement, index: 6),
-                    projectID: Self.columnText(statement, index: 7)
+                    source: Self.columnText(statement, index: 5),
+                    agentNickname: Self.columnText(statement, index: 6),
+                    agentRole: Self.columnText(statement, index: 7),
+                    projectID: Self.columnText(statement, index: 8)
                 )
             )
         }

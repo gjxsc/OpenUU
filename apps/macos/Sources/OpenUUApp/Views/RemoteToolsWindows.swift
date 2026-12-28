@@ -73,7 +73,7 @@ final class RemoteTerminalTab: Identifiable, ObservableObject {
     }
 }
 
-extension RemoteTerminalTab: TerminalViewDelegate {
+extension RemoteTerminalTab: @preconcurrency TerminalViewDelegate {
     func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
         let clampedCols = max(20, min(500, newCols))
         let clampedRows = max(5, min(200, newRows))

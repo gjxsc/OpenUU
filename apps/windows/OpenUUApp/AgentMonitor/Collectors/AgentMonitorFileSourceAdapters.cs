@@ -45,7 +45,7 @@ public sealed class WindowsCodexSourceAdapter : IAgentMonitorSourceAdapter
         }
 
         var indexTitles = LoadSessionIndexTitles(Path.Combine(codexHome, "session_index.jsonl"));
-        var files = EnumerateRecentJsonl(sessionsRoot, MaxSessions * 2);
+        var files = EnumerateRecentJsonl(sessionsRoot, MaxSessions * 6);
         var records = new List<AgentMonitorAdapterRecord>();
 
         foreach (string file in files)
@@ -87,6 +87,7 @@ public sealed class WindowsCodexSourceAdapter : IAgentMonitorSourceAdapter
             string stem = Path.GetFileNameWithoutExtension(path);
             string sessionId = stem;
             string? cwd = null;
+            bool isNonUserSession = false;
             string phase = "loaded";
             int turnCount = 0;
             string? lastTurnId = null;
@@ -101,12 +102,14 @@ public sealed class WindowsCodexSourceAdapter : IAgentMonitorSourceAdapter
             int lineBudget = 4000;
             if (len > 300 * 1024)
             {
-                ReadLinesBounded(reader, 200, line => ParseCodexLine(line, ref sessionId, ref cwd, ref phase, ref turnCount, ref lastTurnId, ref updatedAtMs, ref lastProgressAtMs));
+                ReadLinesBounded(reader, 200, line => ParseCodexLine(line, ref sessionId, ref cwd, ref isNonUserSession, ref phase, ref turnCount, ref lastTurnId, ref updatedAtMs, ref lastProgressAtMs));
+                if (isNonUserSession) return null;
                 fs.Seek(Math.Max(0, len - 256 * 1024), SeekOrigin.Begin);
                 reader.DiscardBufferedData();
                 _ = reader.ReadLine(); // align to next complete line
             }
-            ReadLinesBounded(reader, lineBudget, line => ParseCodexLine(line, ref sessionId, ref cwd, ref phase, ref turnCount, ref lastTurnId, ref updatedAtMs, ref lastProgressAtMs));
+            ReadLinesBounded(reader, lineBudget, line => ParseCodexLine(line, ref sessionId, ref cwd, ref isNonUserSession, ref phase, ref turnCount, ref lastTurnId, ref updatedAtMs, ref lastProgressAtMs));
+            if (isNonUserSession) return null;
 
             bool stale = false;
             ulong age = AgentMonitorAdapterSanitizer.AgeMs(updatedAtMs, context.NowMs);
@@ -148,6 +151,7 @@ public sealed class WindowsCodexSourceAdapter : IAgentMonitorSourceAdapter
         string line,
         ref string sessionId,
         ref string? cwd,
+        ref bool isNonUserSession,
         ref string phase,
         ref int turnCount,
         ref string? lastTurnId,
@@ -155,7 +159,7 @@ public sealed class WindowsCodexSourceAdapter : IAgentMonitorSourceAdapter
         ref ulong lastProgressAtMs
     )
     {
-        if (string.IsNullOrWhiteSpace(line) || line.Length > 64 * 1024) return;
+        if (string.IsNullOrWhiteSpace(line) || line.Length > 256 * 1024) return;
         if (!line.Contains("session_meta", StringComparison.Ordinal)
             && !line.Contains("task_started", StringComparison.Ordinal)
             && !line.Contains("task_complete", StringComparison.Ordinal)
@@ -183,6 +187,7 @@ public sealed class WindowsCodexSourceAdapter : IAgentMonitorSourceAdapter
                 if (!string.IsNullOrEmpty(id)) sessionId = id;
                 string c = GetStr(meta, "cwd");
                 if (!string.IsNullOrEmpty(c)) cwd = c;
+                if (IsNonUserSessionMeta(meta)) isNonUserSession = true;
                 return;
             }
 
@@ -280,6 +285,39 @@ public sealed class WindowsCodexSourceAdapter : IAgentMonitorSourceAdapter
             if (line == null) break;
             onLine(line);
         }
+    }
+
+    private static bool IsNonUserSessionMeta(JsonElement meta)
+    {
+        string parentId = GetStr(meta, "parent_thread_id");
+        if (!string.IsNullOrWhiteSpace(parentId)) return true;
+
+        string threadSource = GetStr(meta, "thread_source").Trim().ToLowerInvariant().Replace('-', '_');
+        if (!string.IsNullOrEmpty(threadSource)
+            && (threadSource == "guardian_review"
+                || threadSource == "subagent"
+                || threadSource == "subagent_child"
+                || threadSource == "review"
+                || threadSource == "compact"
+                || threadSource == "memory_consolidation"
+                || threadSource.Contains("guardian", StringComparison.Ordinal)
+                || threadSource.Contains("subagent", StringComparison.Ordinal)))
+        {
+            return true;
+        }
+
+        if (meta.TryGetProperty("source", out var sourceEl))
+        {
+            if (sourceEl.ValueKind == JsonValueKind.Object && sourceEl.TryGetProperty("subagent", out _))
+                return true;
+            if (sourceEl.ValueKind == JsonValueKind.String)
+            {
+                string src = (sourceEl.GetString() ?? "").ToLowerInvariant();
+                if (src.Contains("subagent", StringComparison.Ordinal) || src.Contains("guardian", StringComparison.Ordinal))
+                    return true;
+            }
+        }
+        return false;
     }
 
     private static string GetStr(JsonElement el, string prop)

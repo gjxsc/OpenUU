@@ -48,11 +48,13 @@ final class AgentMonitorCodexCollector {
     private let iso8601FractionalFormatter: ISO8601DateFormatter
 
     private var fileStates: [String: TrackedFileState] = [:]
+    private var headerNonUserCache: [String: HeaderClassification] = [:]
     private var lastWatermark: UInt64 = 0
     private var lastSentHealth: Bool?
     private var lastSentRecords: [ProjectedRecord]?
     private var forcedSnapshotRequested = false
     private var metadataCache: [String: AgentMonitorCodexMetadata] = [:]
+    private var metadataNonUserSessionIDs: Set<String> = []
     private var metadataKnownSessionIDs: Set<String> = []
     private var lastMetadataRefreshMs: UInt64?
 
@@ -102,13 +104,15 @@ final class AgentMonitorCodexCollector {
         }
 
         let hasOversizedLifecycleGap = fileStates.values.contains {
-            $0.hasOversizedLifecycleGap
+            !$0.isNonUserSession && $0.hasOversizedLifecycleGap
         }
         sourceHealthy = scan.healthy && allFilesReadable && !hasOversizedLifecycleGap
         let baseRecords = makeProjectedRecords(nowMs: nowMs)
-        let projectedRecords = includeMetadata
-            ? applyingMetadata(to: baseRecords, nowMs: nowMs)
-            : baseRecords
+        let projectedRecords = applyingMetadataAndNonUserFilter(
+            to: baseRecords,
+            includeMetadata: includeMetadata,
+            nowMs: nowMs
+        )
         visibleTaskCount = projectedRecords.count
 
         let healthChanged = lastSentHealth != sourceHealthy
@@ -172,11 +176,20 @@ private extension AgentMonitorCodexCollector {
         static let fingerprintWindow = 64
         static let maxLabelBytes = 128
         static let oversizedPrefixProbeBytes = 8192
+        static let headerProbeBytes = 8192
+        static let headerProbeCandidateMultiplier = 8
+        static let minHeaderProbeCandidates = 128
 
+        static let sessionMetaMarker = Data("\"session_meta\"".utf8)
         static let eventMessageMarker = Data("\"event_msg\"".utf8)
         static let taskStartedMarker = Data("\"task_started\"".utf8)
         static let taskCompleteMarker = Data("\"task_complete\"".utf8)
         static let turnAbortedMarker = Data("\"turn_aborted\"".utf8)
+    }
+
+    struct HeaderClassification {
+        let identity: String?
+        let isNonUser: Bool
     }
 
     enum LifecyclePhase: String {
@@ -211,6 +224,7 @@ private extension AgentMonitorCodexCollector {
         var discardingOversizedLine: Bool
         var currentLinePrefix: Data
         var hasOversizedLifecycleGap: Bool
+        var isNonUserSession: Bool
         var observedModificationMs: UInt64
         var headLength: Int
         var headDigest: Data?
@@ -233,6 +247,7 @@ private extension AgentMonitorCodexCollector {
             self.discardingOversizedLine = false
             self.currentLinePrefix = Data()
             self.hasOversizedLifecycleGap = false
+            self.isNonUserSession = false
             self.observedModificationMs = candidate.modificationMs
             self.headLength = 0
             self.headDigest = nil
@@ -248,6 +263,7 @@ private extension AgentMonitorCodexCollector {
             discardingOversizedLine = false
             currentLinePrefix.removeAll(keepingCapacity: false)
             hasOversizedLifecycleGap = false
+            isNonUserSession = false
             headLength = 0
             headDigest = nil
             boundaryLength = 0
@@ -494,7 +510,69 @@ private extension AgentMonitorCodexCollector {
         }
 
         let limit = max(0, configuration.maxRecentFiles)
-        return ScanResult(healthy: true, files: Array(candidates.prefix(limit)))
+        guard limit > 0 else {
+            headerNonUserCache.removeAll(keepingCapacity: false)
+            return ScanResult(healthy: true, files: [])
+        }
+
+        let probeLimit = max(
+            limit * Constants.headerProbeCandidateMultiplier,
+            Constants.minHeaderProbeCandidates
+        )
+        let probedCandidates = Array(candidates.prefix(probeLimit))
+        let probedKeys = Set(probedCandidates.map(\.pathKey))
+        headerNonUserCache = headerNonUserCache.filter { probedKeys.contains($0.key) }
+
+        var selected: [FileCandidate] = []
+        selected.reserveCapacity(limit)
+        for candidate in probedCandidates {
+            if isCandidateNonUserSession(candidate) {
+                continue
+            }
+            selected.append(candidate)
+            if selected.count >= limit {
+                break
+            }
+        }
+        return ScanResult(healthy: true, files: selected)
+    }
+
+    func isCandidateNonUserSession(_ candidate: FileCandidate) -> Bool {
+        if let state = fileStates[candidate.pathKey],
+           state.fileIdentity == candidate.identity,
+           state.offset > 0
+        {
+            return state.isNonUserSession
+        }
+        if let cached = headerNonUserCache[candidate.pathKey],
+           cached.identity == candidate.identity
+        {
+            return cached.isNonUser
+        }
+
+        guard let handle = try? FileHandle(forReadingFrom: candidate.url) else {
+            return false
+        }
+        defer {
+            try? handle.close()
+        }
+        guard let prefix = try? handle.read(upToCount: Constants.headerProbeBytes),
+              !prefix.isEmpty
+        else {
+            return false
+        }
+        let firstLine: Data
+        if let newline = prefix.firstIndex(of: 0x0A) {
+            firstLine = Data(prefix[prefix.startIndex..<newline])
+        } else {
+            firstLine = prefix
+        }
+        let isNonUser = Self.isNonUserSessionMetaData(firstLine)
+        headerNonUserCache[candidate.pathKey] = HeaderClassification(
+            identity: candidate.identity,
+            isNonUser: isNonUser
+        )
+        return isNonUser
     }
 
     func sessionStemIfMatchingSessionPath(
@@ -733,6 +811,7 @@ private extension AgentMonitorCodexCollector {
         )
 
         if state.discardingOversizedLine {
+            detectNonUserSessionFromPrefixIfNeeded(state: &state)
             markOversizedLifecycleGapIfNeeded(state: &state)
         }
 
@@ -740,6 +819,7 @@ private extension AgentMonitorCodexCollector {
             if state.pendingLine.count + segment.count > maxLineBytes {
                 state.discardingOversizedLine = true
                 state.pendingLine.removeAll(keepingCapacity: false)
+                detectNonUserSessionFromPrefixIfNeeded(state: &state)
                 markOversizedLifecycleGapIfNeeded(state: &state)
             } else {
                 state.pendingLine.append(contentsOf: segment)
@@ -757,6 +837,7 @@ private extension AgentMonitorCodexCollector {
         }
 
         guard !state.discardingOversizedLine else {
+            detectNonUserSessionFromPrefixIfNeeded(state: &state)
             markOversizedLifecycleGapIfNeeded(state: &state)
             return
         }
@@ -766,6 +847,15 @@ private extension AgentMonitorCodexCollector {
         }
 
         let line = state.pendingLine
+        if line.range(of: Constants.sessionMetaMarker) != nil {
+            if Self.isNonUserSessionMetaData(line) {
+                markStateAsNonUserSession(&state)
+            }
+            return
+        }
+        guard !state.isNonUserSession else {
+            return
+        }
         guard mightContainLifecycleEvent(line) else {
             return
         }
@@ -775,6 +865,23 @@ private extension AgentMonitorCodexCollector {
             fileModificationMs: fileModificationMs,
             nowMs: nowMs
         )
+    }
+
+    func markStateAsNonUserSession(_ state: inout TrackedFileState) {
+        state.isNonUserSession = true
+        state.hasOversizedLifecycleGap = false
+        state.tasks.removeAll(keepingCapacity: false)
+    }
+
+    func detectNonUserSessionFromPrefixIfNeeded(
+        state: inout TrackedFileState
+    ) {
+        guard !state.isNonUserSession else {
+            return
+        }
+        if Self.isNonUserSessionMetaData(state.currentLinePrefix) {
+            markStateAsNonUserSession(&state)
+        }
     }
 
     func appendToCurrentLinePrefix(
@@ -793,7 +900,7 @@ private extension AgentMonitorCodexCollector {
     func markOversizedLifecycleGapIfNeeded(
         state: inout TrackedFileState
     ) {
-        guard !state.hasOversizedLifecycleGap else {
+        guard !state.isNonUserSession, !state.hasOversizedLifecycleGap else {
             return
         }
         guard Self.containsJSONStringField(
@@ -919,6 +1026,9 @@ private extension AgentMonitorCodexCollector {
         var recordsByTaskID: [String: ProjectedRecord] = [:]
 
         for fileState in fileStates.values {
+            guard !fileState.isNonUserSession else {
+                continue
+            }
             for task in fileState.tasks.values {
                 let updatedAtMs = max(1, task.updatedAtMs)
                 let observedAtMs = min(max(1, task.observedAtMs), updatedAtMs)
@@ -985,8 +1095,9 @@ private extension AgentMonitorCodexCollector {
         return Array(sorted.prefix(Constants.maxVisibleRecords))
     }
 
-    func applyingMetadata(
+    func applyingMetadataAndNonUserFilter(
         to records: [ProjectedRecord],
+        includeMetadata: Bool,
         nowMs: UInt64
     ) -> [ProjectedRecord] {
         guard let store = configuration.metadataStore, !records.isEmpty else {
@@ -1006,7 +1117,11 @@ private extension AgentMonitorCodexCollector {
         let hasUnknownSession = needed.contains { !metadataKnownSessionIDs.contains($0) }
 
         if isRefreshDue || hasUnknownSession {
-            let fetched = store.metadata(forSessionIdentifiers: Array(needed))
+            let neededList = Array(needed)
+            let fetched = store.metadata(forSessionIdentifiers: neededList)
+            metadataNonUserSessionIDs = store.nonUserSessionIdentifiers(
+                in: neededList
+            )
             metadataKnownSessionIDs.formIntersection(needed)
             metadataKnownSessionIDs.formUnion(needed)
             metadataCache = metadataCache.filter { needed.contains($0.key) }
@@ -1016,7 +1131,14 @@ private extension AgentMonitorCodexCollector {
             lastMetadataRefreshMs = nowMs
         }
 
-        return records.map { record in
+        let filteredRecords = records.filter {
+            !metadataNonUserSessionIDs.contains($0.canonicalSessionID)
+        }
+        guard includeMetadata else {
+            return filteredRecords
+        }
+
+        return filteredRecords.map { record in
             guard let metadata = metadataCache[record.canonicalSessionID] else {
                 return record
             }
@@ -1087,6 +1209,174 @@ private extension AgentMonitorCodexCollector {
     static func isASCIIDigits(_ value: String, count: Int) -> Bool {
         let bytes = Array(value.utf8)
         return bytes.count == count && bytes.allSatisfy { $0 >= 48 && $0 <= 57 }
+    }
+
+    static func isNonUserThreadSource(_ raw: String?) -> Bool {
+        guard let normalized = raw?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_"),
+              !normalized.isEmpty
+        else {
+            return false
+        }
+        return normalized == "guardian_review"
+            || normalized == "subagent"
+            || normalized == "subagent_child"
+            || normalized == "review"
+            || normalized == "compact"
+            || normalized == "memory_consolidation"
+            || normalized.contains("guardian")
+            || normalized.contains("subagent")
+    }
+
+    static func isNonUserSourceString(_ raw: String?) -> Bool {
+        guard let normalized = raw?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+              !normalized.isEmpty
+        else {
+            return false
+        }
+        return normalized.contains("subagent") || normalized.contains("guardian")
+    }
+
+    static func isNonUserSessionMetaData(_ data: Data) -> Bool {
+        guard data.range(of: Constants.sessionMetaMarker) != nil else {
+            return false
+        }
+        if let object = try? JSONSerialization.jsonObject(with: data, options: []),
+           let root = object as? [String: Any],
+           root["type"] as? String == "session_meta",
+           let payload = root["payload"] as? [String: Any]
+        {
+            if let parentID = payload["parent_thread_id"] as? String,
+               !parentID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                return true
+            }
+            if isNonUserThreadSource(payload["thread_source"] as? String) {
+                return true
+            }
+            if let sourceDict = payload["source"] as? [String: Any],
+               sourceDict["subagent"] != nil
+            {
+                return true
+            }
+            if isNonUserSourceString(payload["source"] as? String) {
+                return true
+            }
+            return false
+        }
+
+        guard containsJSONStringField(in: data, key: "type", value: "session_meta") else {
+            return false
+        }
+        return payloadPrefixIndicatesNonUserSession(in: data)
+    }
+
+    static func payloadPrefixIndicatesNonUserSession(in data: Data) -> Bool {
+        let bytes = Array(data)
+        guard let payloadStart = rootObjectFieldStart(in: bytes, key: "payload") else {
+            return false
+        }
+        if let parentID = firstLevelStringField(
+            in: bytes,
+            objectStart: payloadStart,
+            key: "parent_thread_id"
+        ), !parentID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        if let threadSource = firstLevelStringField(
+            in: bytes,
+            objectStart: payloadStart,
+            key: "thread_source"
+        ), isNonUserThreadSource(threadSource) {
+            return true
+        }
+        if let sourceStart = firstLevelFieldValueStart(
+            in: bytes,
+            objectStart: payloadStart,
+            key: "source"
+        ) {
+            if bytes[sourceStart] == 0x22,
+               let token = jsonStringToken(in: bytes, at: sourceStart),
+               let value = String(bytes: bytes[token.contentRange], encoding: .utf8),
+               isNonUserSourceString(value)
+            {
+                return true
+            }
+            if bytes[sourceStart] == 0x7B,
+               firstLevelFieldValueStart(
+                   in: bytes,
+                   objectStart: sourceStart,
+                   key: "subagent"
+               ) != nil
+            {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func rootObjectFieldStart(in bytes: [UInt8], key: String) -> Int? {
+        let start = skipJSONWhitespace(in: bytes, from: 0)
+        guard start < bytes.count, bytes[start] == 0x7B,
+              let valueStart = firstLevelFieldValueStart(
+                  in: bytes,
+                  objectStart: start,
+                  key: key
+              ),
+              valueStart < bytes.count,
+              bytes[valueStart] == 0x7B
+        else {
+            return nil
+        }
+        return valueStart
+    }
+
+    static func firstLevelFieldValueStart(
+        in bytes: [UInt8],
+        objectStart: Int,
+        key: String
+    ) -> Int? {
+        let keyBytes = Array(key.utf8)
+        var index = objectStart + 1
+
+        while index < bytes.count {
+            index = skipJSONWhitespace(in: bytes, from: index)
+            guard index < bytes.count else {
+                return nil
+            }
+            if bytes[index] == 0x2C {
+                index += 1
+                continue
+            }
+            if bytes[index] == 0x7D {
+                return nil
+            }
+            guard bytes[index] == 0x22,
+                  let keyToken = jsonStringToken(in: bytes, at: index)
+            else {
+                return nil
+            }
+            var cursor = skipJSONWhitespace(in: bytes, from: keyToken.nextIndex)
+            guard cursor < bytes.count, bytes[cursor] == 0x3A else {
+                return nil
+            }
+            cursor = skipJSONWhitespace(in: bytes, from: cursor + 1)
+            guard cursor < bytes.count else {
+                return nil
+            }
+            if bytes[keyToken.contentRange].elementsEqual(keyBytes) {
+                return cursor
+            }
+            guard let next = skipJSONValue(in: bytes, from: cursor) else {
+                return nil
+            }
+            index = next
+        }
+        return nil
     }
 
     static func containsJSONStringField(

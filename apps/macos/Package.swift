@@ -15,7 +15,7 @@ let package = Package(
         .executable(name: "OpenUUApp", targets: ["OpenUUApp"])
     ],
     dependencies: [
-        .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", from: "1.2.0")
+        .package(url: "https://github.com/migueldeicaza/SwiftTerm.git", "1.2.0"..."1.11.2")
     ],
     targets: [
         .systemLibrary(

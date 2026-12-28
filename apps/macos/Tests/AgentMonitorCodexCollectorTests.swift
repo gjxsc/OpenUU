@@ -1648,6 +1648,159 @@ private func testSafeMetadataEnrichmentGatingAndFallback() throws {
     try check(gatedRecords[0]["task_label"] == nil, "task label must be removed when gated off")
 }
 
+private func testExcludesGuardianReviewAndSubagentSessionsWithoutStarvingUserQuota() throws {
+    let fixture = try makeFixture(label: "guardian-filter")
+    defer { removeFixture(fixture) }
+
+    let baseSeconds: TimeInterval = 1_800_000_900
+    let clock = MutableClock(seconds: baseSeconds)
+    let dateDirectory = fixture.fileURL.deletingLastPathComponent()
+    let fileManager = FileManager.default
+
+    let userURL = fixture.fileURL
+    let guardianURL = dateDirectory.appendingPathComponent(
+        "rollout-2026-12-28T01-10-41-\(UUID().uuidString.lowercased()).jsonl"
+    )
+    let subagentURL = dateDirectory.appendingPathComponent(
+        "rollout-2026-12-28T01-10-42-\(UUID().uuidString.lowercased()).jsonl"
+    )
+    let oversizedGuardianURL = dateDirectory.appendingPathComponent(
+        "rollout-2026-12-28T01-10-43-\(UUID().uuidString.lowercased()).jsonl"
+    )
+
+    let padding = String(repeating: "x", count: 12_000)
+    let userMeta = """
+    {"timestamp":"2026-12-28T01:10:10.000Z","type":"session_meta","payload":{"id":"user-1","source":"vscode","thread_source":"user","base_instructions":"\(padding)"}}
+    """
+    let guardianMeta = """
+    {"timestamp":"2026-12-28T01:10:41.000Z","type":"session_meta","payload":{"id":"guardian-1","parent_thread_id":"user-1","source":{"subagent":{"other":"guardian"}},"thread_source":"guardian_review","base_instructions":"\(padding)"}}
+    """
+    let subagentMeta = """
+    {"timestamp":"2026-12-28T01:10:42.000Z","type":"session_meta","payload":{"id":"sub-1","parent_thread_id":"user-1","source":{"subagent":{"thread_spawn":{"parent_thread_id":"user-1","depth":1}}},"thread_source":"subagent","base_instructions":"\(padding)"}}
+    """
+    let oversizedGuardianMeta = """
+    {"timestamp":"2026-12-28T01:10:43.000Z","type":"session_meta","payload":{"id":"guardian-big","parent_thread_id":"user-1","source":{"subagent":{"other":"guardian"}},"thread_source":"guardian_review","base_instructions":"\(String(repeating: "z", count: 6000))"}}
+    """
+
+    let userTurn = try lifecycleLine(
+        kind: "task_started",
+        turnID: "user-turn-1",
+        at: Date(timeIntervalSince1970: baseSeconds - 30)
+    )
+    let guardianStart = try lifecycleLine(
+        kind: "task_started",
+        turnID: "guardian-turn-1",
+        at: Date(timeIntervalSince1970: baseSeconds - 4)
+    )
+    let guardianComplete = try lifecycleLine(
+        kind: "task_complete",
+        turnID: "guardian-turn-1",
+        at: Date(timeIntervalSince1970: baseSeconds - 2)
+    )
+    let subagentComplete = try lifecycleLine(
+        kind: "task_complete",
+        turnID: "sub-turn-1",
+        at: Date(timeIntervalSince1970: baseSeconds - 1)
+    )
+
+    try writeFile(Data((userMeta + "\n" + userTurn + "\n").utf8), to: userURL)
+    try writeFile(Data((guardianMeta + "\n" + guardianStart + "\n" + guardianComplete + "\n").utf8), to: guardianURL)
+    try writeFile(Data((subagentMeta + "\n" + subagentComplete + "\n").utf8), to: subagentURL)
+    try writeFile(Data((oversizedGuardianMeta + "\n" + guardianComplete + "\n").utf8), to: oversizedGuardianURL)
+
+    // Make all three internal/subagent files NEWER than the user file.
+    try fileManager.setAttributes(
+        [.modificationDate: Date(timeIntervalSince1970: baseSeconds - 60)],
+        ofItemAtPath: userURL.path
+    )
+    try fileManager.setAttributes(
+        [.modificationDate: Date(timeIntervalSince1970: baseSeconds - 3)],
+        ofItemAtPath: guardianURL.path
+    )
+    try fileManager.setAttributes(
+        [.modificationDate: Date(timeIntervalSince1970: baseSeconds - 2)],
+        ofItemAtPath: subagentURL.path
+    )
+    try fileManager.setAttributes(
+        [.modificationDate: Date(timeIntervalSince1970: baseSeconds - 1)],
+        ofItemAtPath: oversizedGuardianURL.path
+    )
+
+    // maxRecentFiles=1 verifies newer guardian/subagent files do NOT starve user sessions.
+    let collector = AgentMonitorCodexCollector(
+        configuration: defaultConfiguration(
+            for: fixture,
+            maxRecentFiles: 1,
+            runningStaleInterval: 3600,
+            maxLineBytes: 4096
+        ),
+        now: { clock.current }
+    )
+
+    let json = try XCTUnwrap(collector.poll(), "filtered snapshot")
+    let snapshot = try snapshotObject(json)
+    let records = try validateSnapshot(
+        snapshot,
+        expectedStatus: "ok",
+        expectedNowMs: milliseconds(clock.current)
+    )
+    try checkEqual(records.count, 1, "only the user session must be projected")
+    try checkEqual(records[0]["phase"] as? String, "running", "user session phase preserved")
+    try checkEqual(
+        try uint64Value(records[0]["updated_at_ms"], "user updated_at_ms"),
+        UInt64((baseSeconds - 30) * 1000),
+        "projected record must belong to the user session, not guardian/subagent"
+    )
+
+    // Defense-in-depth: even a rollout file without session_meta must be excluded if state_5.sqlite marks it guardian_review.
+    let noMetaGuardianURL = dateDirectory.appendingPathComponent(
+        "rollout-2026-12-28T01-10-44-\(UUID().uuidString.lowercased()).jsonl"
+    )
+    try writeFile(Data((guardianComplete + "\n").utf8), to: noMetaGuardianURL)
+    try fileManager.setAttributes(
+        [.modificationDate: Date(timeIntervalSince1970: baseSeconds)],
+        ofItemAtPath: noMetaGuardianURL.path
+    )
+    let databaseURL = fixture.baseURL.appendingPathComponent("state_5.sqlite")
+    try executeMetadataSQL(
+        [
+            "CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL)",
+            "CREATE TABLE project_roots (project_id TEXT NOT NULL, path TEXT NOT NULL)",
+            "CREATE TABLE threads (id TEXT, name TEXT, title TEXT, cwd TEXT, rollout_path TEXT, thread_source TEXT, source TEXT)",
+            """
+            INSERT INTO threads VALUES (
+                'guardian-no-meta',
+                'Guardian review',
+                'Guardian review',
+                '/Users/example/projects/auto-camera',
+                \(sqlQuoted(noMetaGuardianURL.path)),
+                'guardian_review',
+                '{"subagent":{"other":"guardian"}}'
+            )
+            """,
+        ],
+        at: databaseURL
+    )
+    let metadataStore = AgentMonitorCodexMetadataStore(databaseURL: databaseURL)
+    let fallbackCollector = AgentMonitorCodexCollector(
+        configuration: defaultConfiguration(
+            for: fixture,
+            maxRecentFiles: 2,
+            runningStaleInterval: 3600,
+            metadataStore: metadataStore,
+            metadataRefreshInterval: 0
+        ),
+        now: { clock.current }
+    )
+    let fallbackJSON = try XCTUnwrap(fallbackCollector.poll(includeMetadata: true), "fallback filtered snapshot")
+    let fallbackSnapshot = try snapshotObject(fallbackJSON)
+    guard let fallbackRecords = fallbackSnapshot["records"] as? [[String: Any]] else {
+        throw TestFailure(description: "fallback records missing")
+    }
+    try checkEqual(fallbackRecords.count, 1, "metadata store guardian_review fallback must filter out no-meta file")
+    try checkEqual(fallbackRecords[0]["phase"] as? String, "running", "only user session remains")
+}
+
 @main
 private struct AgentMonitorCodexCollectorTestMain {
     static func main() {
@@ -1662,6 +1815,7 @@ private struct AgentMonitorCodexCollectorTestMain {
             ("terminal retention and 64-record cap", testTerminalRetentionAndRecordCap),
             ("recent-file selection and path shape", testRecentFileSelectionAndPathShape),
             ("safe metadata enrichment gating and refresh", testSafeMetadataEnrichmentGatingAndFallback),
+            ("excludes guardian_review and subagent sessions without starving user quota", testExcludesGuardianReviewAndSubagentSessionsWithoutStarvingUserQuota),
         ]
 
         var passed = 0
