@@ -12,7 +12,7 @@ namespace OpenUU.AgentMonitor.Collectors;
 /// </summary>
 public sealed class WindowsCodexSourceAdapter : IAgentMonitorSourceAdapter
 {
-    private const ulong ActiveStaleAfterMs = 600_000;
+    private const ulong ActiveStaleAfterMs = 1_800_000;
     private const ulong RetentionMs = 86_400_000;
     private const int MaxSessions = 64;
 
@@ -93,6 +93,7 @@ public sealed class WindowsCodexSourceAdapter : IAgentMonitorSourceAdapter
             string? lastTurnId = null;
             ulong updatedAtMs = mtimeMs;
             ulong lastProgressAtMs = mtimeMs;
+            ulong latestActivityAtMs = 0;
 
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var reader = new StreamReader(fs, Encoding.UTF8);
@@ -102,14 +103,20 @@ public sealed class WindowsCodexSourceAdapter : IAgentMonitorSourceAdapter
             int lineBudget = 4000;
             if (len > 300 * 1024)
             {
-                ReadLinesBounded(reader, 200, line => ParseCodexLine(line, ref sessionId, ref cwd, ref isNonUserSession, ref phase, ref turnCount, ref lastTurnId, ref updatedAtMs, ref lastProgressAtMs));
+                ReadLinesBounded(reader, 200, line => ParseCodexLine(line, ref sessionId, ref cwd, ref isNonUserSession, ref phase, ref turnCount, ref lastTurnId, ref updatedAtMs, ref lastProgressAtMs, ref latestActivityAtMs));
                 if (isNonUserSession) return null;
                 fs.Seek(Math.Max(0, len - 256 * 1024), SeekOrigin.Begin);
                 reader.DiscardBufferedData();
                 _ = reader.ReadLine(); // align to next complete line
             }
-            ReadLinesBounded(reader, lineBudget, line => ParseCodexLine(line, ref sessionId, ref cwd, ref isNonUserSession, ref phase, ref turnCount, ref lastTurnId, ref updatedAtMs, ref lastProgressAtMs));
+            ReadLinesBounded(reader, lineBudget, line => ParseCodexLine(line, ref sessionId, ref cwd, ref isNonUserSession, ref phase, ref turnCount, ref lastTurnId, ref updatedAtMs, ref lastProgressAtMs, ref latestActivityAtMs));
             if (isNonUserSession) return null;
+
+            if (phase == "running" && latestActivityAtMs > updatedAtMs)
+            {
+                updatedAtMs = Math.Min(latestActivityAtMs, context.NowMs);
+                lastProgressAtMs = Math.Max(lastProgressAtMs, updatedAtMs);
+            }
 
             bool stale = false;
             ulong age = AgentMonitorAdapterSanitizer.AgeMs(updatedAtMs, context.NowMs);
@@ -156,10 +163,16 @@ public sealed class WindowsCodexSourceAdapter : IAgentMonitorSourceAdapter
         ref int turnCount,
         ref string? lastTurnId,
         ref ulong updatedAtMs,
-        ref ulong lastProgressAtMs
+        ref ulong lastProgressAtMs,
+        ref ulong latestActivityAtMs
     )
     {
-        if (string.IsNullOrWhiteSpace(line) || line.Length > 256 * 1024) return;
+        if (string.IsNullOrWhiteSpace(line)) return;
+        ulong? prefixTs = TryExtractLineTimestampMs(line);
+        if (prefixTs.HasValue && prefixTs.Value > latestActivityAtMs)
+            latestActivityAtMs = prefixTs.Value;
+
+        if (line.Length > 256 * 1024) return;
         if (!line.Contains("session_meta", StringComparison.Ordinal)
             && !line.Contains("task_started", StringComparison.Ordinal)
             && !line.Contains("task_complete", StringComparison.Ordinal)
@@ -285,6 +298,21 @@ public sealed class WindowsCodexSourceAdapter : IAgentMonitorSourceAdapter
             if (line == null) break;
             onLine(line);
         }
+    }
+
+    private static ulong? TryExtractLineTimestampMs(string line)
+    {
+        const string key = "\"timestamp\"";
+        int searchLen = Math.Min(line.Length, 256);
+        int idx = line.IndexOf(key, 0, searchLen, StringComparison.Ordinal);
+        if (idx < 0) return null;
+        int colon = line.IndexOf(':', idx + key.Length);
+        if (colon < 0 || colon >= searchLen) return null;
+        int openQuote = line.IndexOf('"', colon + 1);
+        if (openQuote < 0 || openQuote >= searchLen) return null;
+        int closeQuote = line.IndexOf('"', openQuote + 1);
+        if (closeQuote < 0 || closeQuote - openQuote > 48) return null;
+        return AgentMonitorAdapterSanitizer.ParseTimestampMs(line.Substring(openQuote + 1, closeQuote - openQuote - 1));
     }
 
     private static bool IsNonUserSessionMeta(JsonElement meta)

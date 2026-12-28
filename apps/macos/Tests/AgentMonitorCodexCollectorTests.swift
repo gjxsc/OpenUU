@@ -1801,6 +1801,79 @@ private func testExcludesGuardianReviewAndSubagentSessionsWithoutStarvingUserQuo
     try checkEqual(fallbackRecords[0]["phase"] as? String, "running", "only user session remains")
 }
 
+private func testLongRunningTurnProgressPreventsFalseStale() throws {
+    let fixture = try makeFixture(label: "long-running-progress")
+    defer { removeFixture(fixture) }
+
+    let baseSeconds: TimeInterval = 1_800_001_000
+    let clock = MutableClock(seconds: baseSeconds)
+    let rawTurn = "raw-turn-long-\(UUID().uuidString)"
+
+    try appendLine(
+        try lifecycleLine(
+            kind: "task_started",
+            turnID: rawTurn,
+            at: Date(timeIntervalSince1970: baseSeconds)
+        ),
+        to: fixture.fileURL
+    )
+
+    let collector = AgentMonitorCodexCollector(
+        configuration: defaultConfiguration(
+            for: fixture,
+            terminalRetention: 3600,
+            runningStaleInterval: 1800
+        ),
+        now: { clock.current }
+    )
+
+    let initialJSON = try XCTUnwrap(collector.poll(), "initial running snapshot")
+    let initialRecords = try validateSnapshot(
+        try snapshotObject(initialJSON),
+        expectedStatus: "ok",
+        expectedNowMs: milliseconds(clock.current)
+    )
+    try checkEqual(initialRecords[0]["phase"] as? String, "running", "initial phase")
+
+    // Advance 58 minutes (> 30 min runningStaleInterval) while non-lifecycle token_count events keep arriving.
+    clock.advance(seconds: 58 * 60)
+    let tokenCountLine = try jsonLine([
+        "timestamp": iso8601String(Date(timeIntervalSince1970: baseSeconds + 58 * 60 - 6)),
+        "type": "event_msg",
+        "payload": [
+            "type": "token_count",
+            "info": ["total_tokens": 12345]
+        ]
+    ])
+    try appendLine(tokenCountLine, to: fixture.fileURL)
+
+    let activeJSON = try XCTUnwrap(collector.poll(), "active progress heartbeat snapshot")
+    let activeRecords = try validateSnapshot(
+        try snapshotObject(activeJSON),
+        expectedStatus: "ok",
+        expectedNowMs: milliseconds(clock.current)
+    )
+    try checkEqual(activeRecords.count, 1, "active record count")
+    try checkEqual(activeRecords[0]["phase"] as? String, "running", "long-running turn with activity must stay running")
+    try checkEqual(activeRecords[0]["stale"] as? Bool, false, "long-running turn with activity must not be stale")
+    let progressedAt = try uint64Value(activeRecords[0]["last_progress_at_ms"], "progressed last_progress_at_ms")
+    try check(
+        progressedAt >= UInt64((baseSeconds + 57 * 60) * 1000),
+        "last_progress_at_ms must advance beyond original task_started time"
+    )
+
+    // Now stop writing any events for > 30 minutes: task must genuinely transition to stopped_unconfirmed.
+    clock.advance(seconds: 31 * 60)
+    let staleJSON = try XCTUnwrap(collector.poll(), "stale transition after silence")
+    let staleRecords = try validateSnapshot(
+        try snapshotObject(staleJSON),
+        expectedStatus: "ok",
+        expectedNowMs: milliseconds(clock.current)
+    )
+    try checkEqual(staleRecords[0]["phase"] as? String, "stopped_unconfirmed", "truly silent turn must become stopped_unconfirmed")
+    try checkEqual(staleRecords[0]["stale"] as? Bool, true, "truly silent turn must be stale")
+}
+
 @main
 private struct AgentMonitorCodexCollectorTestMain {
     static func main() {
@@ -1816,6 +1889,7 @@ private struct AgentMonitorCodexCollectorTestMain {
             ("recent-file selection and path shape", testRecentFileSelectionAndPathShape),
             ("safe metadata enrichment gating and refresh", testSafeMetadataEnrichmentGatingAndFallback),
             ("excludes guardian_review and subagent sessions without starving user quota", testExcludesGuardianReviewAndSubagentSessionsWithoutStarvingUserQuota),
+            ("long-running turn progress prevents false stale", testLongRunningTurnProgressPreventsFalseStale),
         ]
 
         var passed = 0

@@ -179,8 +179,10 @@ private extension AgentMonitorCodexCollector {
         static let headerProbeBytes = 8192
         static let headerProbeCandidateMultiplier = 8
         static let minHeaderProbeCandidates = 128
+        static let activityHeartbeatIntervalMs: UInt64 = 60_000
 
         static let sessionMetaMarker = Data("\"session_meta\"".utf8)
+        static let timestampMarker = Data("\"timestamp\"".utf8)
         static let eventMessageMarker = Data("\"event_msg\"".utf8)
         static let taskStartedMarker = Data("\"task_started\"".utf8)
         static let taskCompleteMarker = Data("\"task_complete\"".utf8)
@@ -225,6 +227,7 @@ private extension AgentMonitorCodexCollector {
         var currentLinePrefix: Data
         var hasOversizedLifecycleGap: Bool
         var isNonUserSession: Bool
+        var latestActivityAtMs: UInt64
         var observedModificationMs: UInt64
         var headLength: Int
         var headDigest: Data?
@@ -248,6 +251,7 @@ private extension AgentMonitorCodexCollector {
             self.currentLinePrefix = Data()
             self.hasOversizedLifecycleGap = false
             self.isNonUserSession = false
+            self.latestActivityAtMs = 0
             self.observedModificationMs = candidate.modificationMs
             self.headLength = 0
             self.headDigest = nil
@@ -264,6 +268,7 @@ private extension AgentMonitorCodexCollector {
             currentLinePrefix.removeAll(keepingCapacity: false)
             hasOversizedLifecycleGap = false
             isNonUserSession = false
+            latestActivityAtMs = 0
             headLength = 0
             headDigest = nil
             boundaryLength = 0
@@ -839,6 +844,13 @@ private extension AgentMonitorCodexCollector {
         guard !state.discardingOversizedLine else {
             detectNonUserSessionFromPrefixIfNeeded(state: &state)
             markOversizedLifecycleGapIfNeeded(state: &state)
+            if !state.isNonUserSession, !state.hasOversizedLifecycleGap {
+                recordActivityTimestamp(
+                    from: state.currentLinePrefix,
+                    state: &state,
+                    nowMs: nowMs
+                )
+            }
             return
         }
 
@@ -856,6 +868,11 @@ private extension AgentMonitorCodexCollector {
         guard !state.isNonUserSession else {
             return
         }
+        recordActivityTimestamp(
+            from: line,
+            state: &state,
+            nowMs: nowMs
+        )
         guard mightContainLifecycleEvent(line) else {
             return
         }
@@ -865,6 +882,43 @@ private extension AgentMonitorCodexCollector {
             fileModificationMs: fileModificationMs,
             nowMs: nowMs
         )
+    }
+
+    func recordActivityTimestamp(
+        from data: Data,
+        state: inout TrackedFileState,
+        nowMs: UInt64
+    ) {
+        let probe = data.prefix(Constants.oversizedPrefixProbeBytes)
+        guard probe.range(of: Constants.timestampMarker) != nil else {
+            return
+        }
+        let bytes = Array(probe)
+        let rootStart = Self.skipJSONWhitespace(in: bytes, from: 0)
+        guard rootStart < bytes.count, bytes[rootStart] == 0x7B,
+              let rawTimestamp = Self.firstLevelStringField(
+                  in: bytes,
+                  objectStart: rootStart,
+                  key: "timestamp"
+              ),
+              let parsedMs = parseTimestampMs(rawTimestamp)
+        else {
+            return
+        }
+        let evidenceAtMs = min(parsedMs, nowMs)
+        if evidenceAtMs > state.latestActivityAtMs {
+            state.latestActivityAtMs = evidenceAtMs
+        }
+    }
+
+    func parseTimestampMs(_ rawTimestamp: String) -> UInt64? {
+        guard let date = iso8601FractionalFormatter.date(from: rawTimestamp)
+            ?? iso8601Formatter.date(from: rawTimestamp)
+        else {
+            return nil
+        }
+        let parsed = Self.millisecondsSinceEpoch(date)
+        return parsed > 0 ? parsed : nil
     }
 
     func markStateAsNonUserSession(_ state: inout TrackedFileState) {
@@ -1029,11 +1083,54 @@ private extension AgentMonitorCodexCollector {
             guard !fileState.isNonUserSession else {
                 continue
             }
+            let latestRunningTurnID = fileState.tasks.values
+                .filter { !$0.phase.isTerminal }
+                .max { lhs, rhs in
+                    if lhs.updatedAtMs != rhs.updatedAtMs {
+                        return lhs.updatedAtMs < rhs.updatedAtMs
+                    }
+                    return lhs.turnID < rhs.turnID
+                }?
+                .turnID
+
             for task in fileState.tasks.values {
-                let updatedAtMs = max(1, task.updatedAtMs)
-                let observedAtMs = min(max(1, task.observedAtMs), updatedAtMs)
-                let lastProgressAtMs = min(max(1, task.lastProgressAtMs), updatedAtMs)
-                let elapsedMs = nowMs > updatedAtMs ? Double(nowMs - updatedAtMs) : 0
+                let baseUpdatedAtMs = max(1, task.updatedAtMs)
+                let baseObservedAtMs = min(max(1, task.observedAtMs), baseUpdatedAtMs)
+                let baseLastProgressAtMs = min(max(1, task.lastProgressAtMs), baseUpdatedAtMs)
+
+                let isLatestRunningTurn = !task.phase.isTerminal
+                    && task.turnID == latestRunningTurnID
+                let activeHeartbeatMs = isLatestRunningTurn
+                    ? max(baseLastProgressAtMs, fileState.latestActivityAtMs)
+                    : baseUpdatedAtMs
+                let updatedAtMs: UInt64
+                let observedAtMs: UInt64
+                let lastProgressAtMs: UInt64
+
+                if isLatestRunningTurn, activeHeartbeatMs > baseUpdatedAtMs {
+                    let deltaMs = activeHeartbeatMs - baseUpdatedAtMs
+                    if deltaMs >= Constants.activityHeartbeatIntervalMs {
+                        let quantizedMs = baseUpdatedAtMs
+                            + (deltaMs / Constants.activityHeartbeatIntervalMs)
+                            * Constants.activityHeartbeatIntervalMs
+                        updatedAtMs = quantizedMs
+                        observedAtMs = quantizedMs
+                        lastProgressAtMs = quantizedMs
+                    } else {
+                        updatedAtMs = baseUpdatedAtMs
+                        observedAtMs = baseObservedAtMs
+                        lastProgressAtMs = baseLastProgressAtMs
+                    }
+                } else {
+                    updatedAtMs = baseUpdatedAtMs
+                    observedAtMs = baseObservedAtMs
+                    lastProgressAtMs = baseLastProgressAtMs
+                }
+
+                let staleReferenceMs = task.phase.isTerminal
+                    ? updatedAtMs
+                    : activeHeartbeatMs
+                let elapsedMs = nowMs > staleReferenceMs ? Double(nowMs - staleReferenceMs) : 0
 
                 let projectedPhase: String
                 let stale: Bool
