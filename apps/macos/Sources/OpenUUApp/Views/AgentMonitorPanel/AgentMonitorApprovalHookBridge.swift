@@ -232,7 +232,8 @@ enum AgentMonitorApprovalHookClient {
                 "reason": sanitizedDenyMessage(response.message),
             ]
         case .unavailable:
-            payload = ["decision": "ask"]
+            // Pass through to Antigravity's native sandbox/permission rules instead of forcing "ask".
+            payload = [:]
         }
         guard JSONSerialization.isValidJSONObject(payload),
               let data = try? JSONSerialization.data(

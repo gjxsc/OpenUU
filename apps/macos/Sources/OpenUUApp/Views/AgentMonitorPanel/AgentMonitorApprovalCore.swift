@@ -56,6 +56,7 @@ struct AgentMonitorApprovalOption: Identifiable, Codable, Equatable, Sendable {
 
 enum AgentMonitorApprovalOptionCodec {
     static let trailerPrefix = " [[options:"
+    static let metaTrailerPrefix = " [[meta:"
     static let trailerSuffix = "]]"
 
     static func encodeTrailer(_ options: [AgentMonitorApprovalOption]) -> String {
@@ -63,15 +64,7 @@ enum AgentMonitorApprovalOptionCodec {
             return ""
         }
         let encodedItems: [String] = options.prefix(6).compactMap { option in
-            let safeLabel = option.label
-                .replacingOccurrences(of: "|", with: " ")
-                .replacingOccurrences(of: "=", with: " ")
-                .replacingOccurrences(of: "[", with: "(")
-                .replacingOccurrences(of: "]", with: ")")
-                .replacingOccurrences(of: "\r\n", with: " ")
-                .replacingOccurrences(of: "\n", with: " ")
-                .replacingOccurrences(of: "\t", with: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let safeLabel = sanitizeTrailerValue(option.label)
             guard !safeLabel.isEmpty else {
                 return nil
             }
@@ -84,47 +77,144 @@ enum AgentMonitorApprovalOptionCodec {
         return trailerPrefix + encodedItems.joined(separator: "|") + trailerSuffix
     }
 
+    static func encodeMetaTrailer(
+        source: String?,
+        projectLabel: String?,
+        taskLabel: String?
+    ) -> String {
+        var entries: [String] = []
+        if let source = source.map(sanitizeTrailerValue), !source.isEmpty {
+            entries.append("source=\(source)")
+        }
+        if let project = projectLabel.map(sanitizeTrailerValue),
+           !project.isEmpty,
+           project != "未知项目" {
+            entries.append("project=\(project)")
+        }
+        if let task = taskLabel.map(sanitizeTrailerValue), !task.isEmpty {
+            entries.append("task=\(task)")
+        }
+        guard !entries.isEmpty else {
+            return ""
+        }
+        return metaTrailerPrefix + entries.joined(separator: "|") + trailerSuffix
+    }
+
+    private static func sanitizeTrailerValue(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "|", with: " ")
+            .replacingOccurrences(of: "=", with: " ")
+            .replacingOccurrences(of: "[", with: "(")
+            .replacingOccurrences(of: "]", with: ")")
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     static func parseDetail(
         _ rawDetail: String
     ) -> (content: String, options: [AgentMonitorApprovalOption]) {
-        guard let prefixRange = rawDetail.range(of: trailerPrefix, options: .backwards),
-              rawDetail.hasSuffix(trailerSuffix) else {
-            return (rawDetail, [])
-        }
-        let bodyStart = prefixRange.upperBound
-        let bodyEnd = rawDetail.index(rawDetail.endIndex, offsetBy: -trailerSuffix.count)
-        guard bodyStart <= bodyEnd else {
-            return (rawDetail, [])
-        }
-        let content = String(rawDetail[..<prefixRange.lowerBound])
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let body = String(rawDetail[bodyStart..<bodyEnd])
+        let parsed = parseDetailWithMetadata(rawDetail)
+        return (parsed.content, parsed.options)
+    }
+
+    static func parseDetailWithMetadata(
+        _ rawDetail: String
+    ) -> (
+        content: String,
+        options: [AgentMonitorApprovalOption],
+        source: String?,
+        projectLabel: String?,
+        taskLabel: String?
+    ) {
+        var remaining = rawDetail
         var options: [AgentMonitorApprovalOption] = []
-        for (index, part) in body.split(separator: "|", omittingEmptySubsequences: true).enumerated() {
-            let entry = String(part)
-            guard let eq = entry.firstIndex(of: "=") else {
-                continue
+        var source: String?
+        var projectLabel: String?
+        var taskLabel: String?
+
+        while remaining.hasSuffix(trailerSuffix) {
+            let optionsRange = remaining.range(of: trailerPrefix, options: .backwards)
+            let metaRange = remaining.range(of: metaTrailerPrefix, options: .backwards)
+
+            enum TrailerKind { case options, meta }
+            let chosen: (kind: TrailerKind, range: Range<String.Index>)?
+            switch (optionsRange, metaRange) {
+            case let (o?, m?):
+                chosen = o.lowerBound > m.lowerBound ? (.options, o) : (.meta, m)
+            case let (o?, nil):
+                chosen = (.options, o)
+            case let (nil, m?):
+                chosen = (.meta, m)
+            case (nil, nil):
+                chosen = nil
             }
-            let token = String(entry[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let label = String(entry[entry.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !label.isEmpty else {
-                continue
+            guard let chosen else {
+                break
             }
-            let choice: AgentMonitorApprovalChoice?
-            switch token {
-            case "approve": choice = .approve
-            case "deny": choice = .deny
-            default: choice = nil
+            let bodyStart = chosen.range.upperBound
+            let bodyEnd = remaining.index(remaining.endIndex, offsetBy: -trailerSuffix.count)
+            guard bodyStart <= bodyEnd else {
+                break
             }
-            options.append(
-                AgentMonitorApprovalOption(
-                    id: "opt-\(index)-\(token)",
-                    label: label,
-                    choice: choice
-                )
-            )
+            let body = String(remaining[bodyStart..<bodyEnd])
+            remaining = String(remaining[..<chosen.range.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+            switch chosen.kind {
+            case .options:
+                if options.isEmpty {
+                    for (index, part) in body.split(separator: "|", omittingEmptySubsequences: true).enumerated() {
+                        let entry = String(part)
+                        guard let eq = entry.firstIndex(of: "=") else {
+                            continue
+                        }
+                        let token = String(entry[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        let label = String(entry[entry.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !label.isEmpty else {
+                            continue
+                        }
+                        let choice: AgentMonitorApprovalChoice?
+                        switch token {
+                        case "approve": choice = .approve
+                        case "deny": choice = .deny
+                        default: choice = nil
+                        }
+                        options.append(
+                            AgentMonitorApprovalOption(
+                                id: "opt-\(index)-\(token)",
+                                label: label,
+                                choice: choice
+                            )
+                        )
+                    }
+                }
+            case .meta:
+                for part in body.split(separator: "|", omittingEmptySubsequences: true) {
+                    let entry = String(part)
+                    guard let eq = entry.firstIndex(of: "=") else {
+                        continue
+                    }
+                    let key = String(entry[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let val = String(entry[entry.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !val.isEmpty else {
+                        continue
+                    }
+                    switch key {
+                    case "source":
+                        if source == nil { source = val }
+                    case "project":
+                        if projectLabel == nil { projectLabel = val }
+                    case "task":
+                        if taskLabel == nil { taskLabel = val }
+                    default:
+                        break
+                    }
+                }
+            }
         }
-        return (content, options)
+        return (remaining, options, source, projectLabel, taskLabel)
     }
 
     static func inferChoice(
@@ -228,6 +318,7 @@ struct AgentMonitorApprovalRequest: Identifiable, Codable, Equatable, Sendable {
     let projectLabel: String?
     let taskLabel: String?
     let hostAlias: String?
+    let sourceHint: String?
     let options: [AgentMonitorApprovalOption]
 
     init(
@@ -244,6 +335,7 @@ struct AgentMonitorApprovalRequest: Identifiable, Codable, Equatable, Sendable {
         projectLabel: String?,
         taskLabel: String?,
         hostAlias: String?,
+        sourceHint: String? = nil,
         options: [AgentMonitorApprovalOption] = []
     ) {
         self.approvalID = approvalID
@@ -259,6 +351,7 @@ struct AgentMonitorApprovalRequest: Identifiable, Codable, Equatable, Sendable {
         self.projectLabel = projectLabel
         self.taskLabel = taskLabel
         self.hostAlias = hostAlias
+        self.sourceHint = sourceHint
         self.options = options
     }
 
@@ -400,6 +493,7 @@ struct AgentMonitorApprovalHookPayload: Codable, Equatable, Sendable {
     let taskLabel: String
     let createdAtMS: UInt64
     let expiresAtMS: UInt64
+    let source: String
     let options: [AgentMonitorApprovalOption]
 
     init(
@@ -414,6 +508,7 @@ struct AgentMonitorApprovalHookPayload: Codable, Equatable, Sendable {
         taskLabel: String,
         createdAtMS: UInt64,
         expiresAtMS: UInt64,
+        source: String = "codex",
         options: [AgentMonitorApprovalOption] = []
     ) {
         self.approvalID = approvalID
@@ -427,6 +522,7 @@ struct AgentMonitorApprovalHookPayload: Codable, Equatable, Sendable {
         self.taskLabel = taskLabel
         self.createdAtMS = createdAtMS
         self.expiresAtMS = expiresAtMS
+        self.source = source
         self.options = options
     }
 
@@ -442,6 +538,7 @@ struct AgentMonitorApprovalHookPayload: Codable, Equatable, Sendable {
         case taskLabel = "task_label"
         case createdAtMS = "created_at_ms"
         case expiresAtMS = "expires_at_ms"
+        case source
         case options
     }
 
@@ -458,6 +555,7 @@ struct AgentMonitorApprovalHookPayload: Codable, Equatable, Sendable {
         taskLabel = try container.decode(String.self, forKey: .taskLabel)
         createdAtMS = try container.decode(UInt64.self, forKey: .createdAtMS)
         expiresAtMS = try container.decode(UInt64.self, forKey: .expiresAtMS)
+        source = try container.decodeIfPresent(String.self, forKey: .source) ?? "codex"
         options = try container.decodeIfPresent([AgentMonitorApprovalOption].self, forKey: .options) ?? []
     }
 
@@ -479,6 +577,14 @@ struct AgentMonitorApprovalHookPayload: Codable, Equatable, Sendable {
             return nil
         }
         var wireDetail = detail
+        let metaTrailer = AgentMonitorApprovalOptionCodec.encodeMetaTrailer(
+            source: source,
+            projectLabel: projectLabel,
+            taskLabel: taskLabel
+        )
+        if !metaTrailer.isEmpty && wireDetail.utf8.count + metaTrailer.utf8.count <= 2_048 {
+            wireDetail += metaTrailer
+        }
         if !options.isEmpty {
             let trailer = AgentMonitorApprovalOptionCodec.encodeTrailer(options)
             if !trailer.isEmpty && wireDetail.utf8.count + trailer.utf8.count <= 2_048 {
@@ -577,8 +683,20 @@ enum AgentMonitorApprovalWireCodec {
             return nil
         }
         let decodedOptions = decodeOptionsArray(object["options"])
-        let parsedTrailer = AgentMonitorApprovalOptionCodec.parseDetail(detail)
+        let parsedTrailer = AgentMonitorApprovalOptionCodec.parseDetailWithMetadata(detail)
         let finalOptions = decodedOptions.isEmpty ? parsedTrailer.options : decodedOptions
+        let resolvedProjectLabel: String? = projectLabel ?? parsedTrailer.projectLabel.flatMap {
+            isValidLabel($0, maxBytes: 120) ? $0 : nil
+        }
+        let resolvedTaskLabel: String? = taskLabel ?? parsedTrailer.taskLabel.flatMap {
+            isValidLabel($0, maxBytes: 120) ? $0 : nil
+        }
+        let explicitSource = (object["source"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let inferredSource = (explicitSource?.isEmpty == false ? explicitSource : nil)
+            ?? parsedTrailer.source?.lowercased()
+            ?? (approvalID.hasPrefix("apr_agy_") ? "antigravity" : nil)
         return AgentMonitorApprovalRequest(
             approvalID: approvalID,
             taskID: taskID,
@@ -590,9 +708,10 @@ enum AgentMonitorApprovalWireCodec {
             revision: revision,
             createdAtMS: createdAt,
             expiresAtMS: expiresAt,
-            projectLabel: projectLabel,
-            taskLabel: taskLabel,
+            projectLabel: resolvedProjectLabel,
+            taskLabel: resolvedTaskLabel,
             hostAlias: hostAlias,
+            sourceHint: inferredSource,
             options: finalOptions
         )
     }
@@ -1021,6 +1140,13 @@ enum AgentMonitorApprovalSanitizer {
                   !name.isEmpty else {
                 return nil
             }
+            guard requiresAntigravityPreToolApproval(
+                toolName: name,
+                toolInput: toolCall["args"],
+                root: root
+            ) else {
+                return nil
+            }
             sessionID = conversationID
             if let callID = toolCall["id"] as? String, !callID.isEmpty {
                 turnID = callID
@@ -1060,19 +1186,29 @@ enum AgentMonitorApprovalSanitizer {
             root: root
         )
 
-        let metadata = metadataStore.metadata(forSessionIdentifier: sessionID)
+        let source = isAntigravityPreToolUse ? "antigravity" : "codex"
+        let metadata = isAntigravityPreToolUse
+            ? nil
+            : metadataStore.metadata(forSessionIdentifier: sessionID)
         let projectLabel = metadata?.projectName
             ?? projectBasename(from: cwd)
             ?? "未知项目"
-        let taskLabel = metadata?.taskName
-            ?? "任务 \(shortDigest(sessionID).prefix(8))"
+        let taskLabel: String
+        if isAntigravityPreToolUse {
+            taskLabel = "会话 #\(shortDigest("antigravity|\(sessionID)").prefix(8))"
+        } else {
+            taskLabel = metadata?.taskName
+                ?? "任务 \(shortDigest(sessionID).prefix(8))"
+        }
 
         let nowMS = max(1, UInt64(now.timeIntervalSince1970 * 1_000))
         let expiresMS = nowMS.saturatingAdd(approvalTTLMS)
         let inputDigest = digestHex(serializedToolInput(toolInput))
-        let approvalID = "apr_" + digestHex(
+        let approvalPrefix = isAntigravityPreToolUse ? "apr_agy_" : "apr_"
+        let approvalHashLength = isAntigravityPreToolUse ? 20 : 24
+        let approvalID = approvalPrefix + digestHex(
             "\(sessionID)|\(turnID)|\(toolName)|\(inputDigest)"
-        ).prefix(24)
+        ).prefix(approvalHashLength)
         let taskDigest = digestHex("task|\(sessionID)|\(turnID)")
         let turnDigest = digestHex("turn|\(turnID)")
         let itemDigest = digestHex("item|\(sessionID)|\(turnID)|\(toolName)|\(inputDigest)")
@@ -1089,9 +1225,35 @@ enum AgentMonitorApprovalSanitizer {
             taskLabel: taskLabel,
             createdAtMS: nowMS,
             expiresAtMS: expiresMS,
+            source: source,
             options: extractedOptions
         )
         return AgentMonitorApprovalWireCodec.validateHookPayload(payload) ? payload : nil
+    }
+
+    static func requiresAntigravityPreToolApproval(
+        toolName: String,
+        toolInput: Any?,
+        root: [String: Any]
+    ) -> Bool {
+        if let args = toolInput as? [String: Any],
+           let bypass = args["BypassSandbox"] ?? args["bypassSandbox"] ?? args["bypass_sandbox"] {
+            if let flag = bypass as? Bool, flag {
+                return true
+            }
+            if let num = bypass as? NSNumber, num.boolValue {
+                return true
+            }
+            if let text = bypass as? String,
+               text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true" {
+                return true
+            }
+        }
+        if toolName.lowercased() == "run_command" {
+            // Sandboxed run_command calls are auto-approved by Antigravity and must not stall or spam remote approvals.
+            return false
+        }
+        return !extractRequestOptions(root: root, toolInput: toolInput).isEmpty
     }
 
     static func hookInputAllowedForBridge(_ rawInput: Data) -> Bool {

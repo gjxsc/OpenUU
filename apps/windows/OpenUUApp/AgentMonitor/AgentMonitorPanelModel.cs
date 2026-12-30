@@ -1034,7 +1034,7 @@ public sealed class AgentMonitorPanelModel
                 bool isConn = (devId != null && _connectedRemoteDeviceIds.Contains(devId))
                     || (ObserverRuntimeStatus?.Connected == true && ObserverRuntimeStatus.PeerDeviceId == devId);
 
-                var hostTasks = Tasks.Where(t => t.Resolution == AgentMonitorTaskResolution.Active && t.HostAlias == hk).ToList();
+                var hostTasks = SessionTasks.Where(t => t.Resolution == AgentMonitorTaskResolution.Active && t.HostAlias == hk).ToList();
                 var startedSources = new HashSet<AgentMonitorSource>();
                 if (_runningAppsByHostSource.TryGetValue(hk, out var runningMap))
                 {
@@ -1102,10 +1102,60 @@ public sealed class AgentMonitorPanelModel
         return 3;
     }
 
+    public List<AgentMonitorTask> SessionTasks => LatestTaskPerSession(Tasks);
+
+    private static List<AgentMonitorTask> LatestTaskPerSession(IEnumerable<AgentMonitorTask> tasks)
+    {
+        var order = new List<string>();
+        var bestBySession = new Dictionary<string, AgentMonitorTask>(StringComparer.Ordinal);
+        foreach (var task in tasks)
+        {
+            string key = string.IsNullOrEmpty(task.SessionAlias) ? task.Id : SessionKey(task);
+            if (bestBySession.TryGetValue(key, out var existing))
+            {
+                if (IsMoreRecentSessionRepresentative(task, existing))
+                    bestBySession[key] = task;
+            }
+            else
+            {
+                order.Add(key);
+                bestBySession[key] = task;
+            }
+        }
+        var result = new List<AgentMonitorTask>(order.Count);
+        foreach (var key in order)
+            result.Add(bestBySession[key]);
+        return result;
+    }
+
+    private static bool IsMoreRecentSessionRepresentative(AgentMonitorTask candidate, AgentMonitorTask existing)
+    {
+        if (candidate.Resolution != existing.Resolution)
+            return candidate.Resolution == AgentMonitorTaskResolution.Active;
+        if (candidate.UpdatedAt != existing.UpdatedAt)
+            return candidate.UpdatedAt > existing.UpdatedAt;
+        int cRank = SessionGroupPrecedence(candidate.Group);
+        int eRank = SessionGroupPrecedence(existing.Group);
+        if (cRank != eRank) return cRank < eRank;
+        int cTurn = candidate.Turns.Count > 0 ? candidate.Turns.Max(t => t.Number) : 0;
+        int eTurn = existing.Turns.Count > 0 ? existing.Turns.Max(t => t.Number) : 0;
+        if (cTurn != eTurn) return cTurn > eTurn;
+        return string.CompareOrdinal(candidate.Id, existing.Id) < 0;
+    }
+
+    private static int SessionGroupPrecedence(AgentMonitorTaskGroup group) => group switch
+    {
+        AgentMonitorTaskGroup.Pending => 0,
+        AgentMonitorTaskGroup.Running => 1,
+        AgentMonitorTaskGroup.Abnormal => 2,
+        AgentMonitorTaskGroup.Ended => 3,
+        _ => 4
+    };
+
     public List<AgentMonitorTask> VisibleTasksForCurrentSelection()
     {
         string q = (SearchText ?? "").Trim().ToLowerInvariant();
-        return Tasks
+        return SessionTasks
             .Where(t =>
             {
                 if (!string.IsNullOrEmpty(SelectedHostKey) && t.HostAlias != SelectedHostKey) return false;

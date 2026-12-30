@@ -545,7 +545,7 @@ public sealed class AgentMonitorFlyoutWindow : Window
             bool selected = _model.SelectedSection == sec;
             string label = sec switch
             {
-                AgentMonitorPanelSection.Tasks => $"任务 {_model.Tasks.Count}",
+                AgentMonitorPanelSection.Tasks => $"任务 {_model.SessionTasks.Count}",
                 AgentMonitorPanelSection.Notes => _model.ActiveNoteCount > 0 ? $"记事本 {_model.ActiveNoteCount}" : "记事本",
                 _ => sec.DisplayName()
             };

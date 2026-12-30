@@ -5088,6 +5088,110 @@ struct AgentMonitorEntryTests {
             orderAfter == [.workbuddy, .orca, .antigravity, .codex, .zcode],
             "after clearing ended highlight, ZCode must sort in 无任务 tier [workbuddy, orca, antigravity, codex, zcode], got \(orderAfter)"
         )
+
+        // 4. Session-level counts & filters: a session with 6 completed turns + 1 latest running turn
+        // must count as 1 running session (0 ended), while preserving all 7 turns in sessionTurns(for:).
+        var sessionInitSnap = AgentMonitorSnapshot.waitingForRuntime(now: now)
+        sessionInitSnap.streamID = "stream-session-counts"
+        sessionInitSnap.authorizations = [validAuth]
+        let sessionModel = AgentMonitorPanelModel(
+            snapshot: sessionInitSnap,
+            now: now
+        )
+        sessionModel.updateRunningApps(
+            deviceID: hostDeviceID,
+            apps: [AgentMonitorRunningApp(bundleID: "com.openai.codex", name: "Codex")]
+        )
+        var multiTurnTasks: [AgentMonitorTask] = []
+        for idx in 1...6 {
+            let ts = now.addingTimeInterval(Double(-600 + idx * 60))
+            multiTurnTasks.append(
+                AgentMonitorTask(
+                    id: "task-codex-s1-t\(idx)",
+                    source: .codex,
+                    hostAlias: hostKey,
+                    projectAlias: "proj-game",
+                    sessionAlias: "sess-game-1",
+                    phase: .completed,
+                    waitReason: nil,
+                    confidence: .reported,
+                    coverage: "Codex JSONL",
+                    observedAt: ts,
+                    updatedAt: ts,
+                    lastProgressAt: ts,
+                    actionable: false,
+                    stale: false,
+                    resolution: .active,
+                    authorizationID: validAuth.id,
+                    authorizationRevision: validAuth.revision,
+                    turns: [
+                        AgentMonitorTurn(
+                            id: "turn:s1:\(idx)",
+                            number: idx,
+                            phase: .completed,
+                            waitReason: nil,
+                            startedAt: ts.addingTimeInterval(-30),
+                            endedAt: ts,
+                            confidence: .reported
+                        )
+                    ],
+                    timeline: [],
+                    projectLabel: "game",
+                    taskLabel: "制作赛博朋克 H5 游戏第一关"
+                )
+            )
+        }
+        let runningLatest = AgentMonitorTask(
+            id: "task-codex-s1-t7",
+            source: .codex,
+            hostAlias: hostKey,
+            projectAlias: "proj-game",
+            sessionAlias: "sess-game-1",
+            phase: .running,
+            waitReason: nil,
+            confidence: .reported,
+            coverage: "Codex JSONL",
+            observedAt: now.addingTimeInterval(-50),
+            updatedAt: now.addingTimeInterval(-50),
+            lastProgressAt: now.addingTimeInterval(-50),
+            actionable: false,
+            stale: false,
+            resolution: .active,
+            authorizationID: validAuth.id,
+            authorizationRevision: validAuth.revision,
+            turns: [
+                AgentMonitorTurn(
+                    id: "turn:s1:7",
+                    number: 7,
+                    phase: .running,
+                    waitReason: nil,
+                    startedAt: now.addingTimeInterval(-50),
+                    endedAt: nil,
+                    confidence: .reported
+                )
+            ],
+            timeline: [],
+            projectLabel: "game",
+            taskLabel: "制作赛博朋克 H5 游戏第一关"
+        )
+        multiTurnTasks.append(runningLatest)
+        var multiTurnSnap = sessionModel.snapshot
+        multiTurnSnap.watermark = 2
+        multiTurnSnap.tasks = multiTurnTasks
+        require(sessionModel.apply(snapshot: multiTurnSnap, now: now))
+        sessionModel.openAgent(hostKey: hostKey, source: .codex)
+
+        require(sessionModel.totalSessionCount == 1, "7 turns in 1 session must count as 1 session, got \(sessionModel.totalSessionCount)")
+        require(sessionModel.count(for: .all) == 1, "all filter must count 1 session, got \(sessionModel.count(for: .all))")
+        require(sessionModel.count(for: .running) == 1, "running filter must count 1 session, got \(sessionModel.count(for: .running))")
+        require(sessionModel.count(for: .ended) == 0, "ended filter must count 0 when latest turn is running, got \(sessionModel.count(for: .ended))")
+        require(sessionModel.hierarchyTasks(hostKey: hostKey, source: .codex, group: .ended).isEmpty, "running session must not appear in ended filter")
+        let sessionHostSummary = sessionModel.controlledHostSummaries.first { $0.hostKey == hostKey }
+        let codexSummary = sessionHostSummary?.agents.first { $0.source == .codex }
+        let codexCount = codexSummary?.taskCount ?? -1
+        require(codexCount == 1, "agent summary taskCount must be 1 session, got \(codexCount)")
+        require(codexSummary?.highlights.running == 1 && codexSummary?.highlights.ended == 0, "agent summary highlights must reflect latest session state only")
+        require(sessionModel.sessionTurns(for: runningLatest).count == 7, "detail view must still preserve all 7 turns")
     }
 
     static func main() {

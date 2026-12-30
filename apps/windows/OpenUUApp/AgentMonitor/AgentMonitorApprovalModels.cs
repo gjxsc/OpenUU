@@ -89,48 +89,57 @@ public sealed class AgentMonitorApprovalOption
 public static class AgentMonitorApprovalOptionCodec
 {
     public const string TrailerPrefix = " [[options:";
+    public const string MetaTrailerPrefix = " [[meta:";
     public const string TrailerSuffix = "]]";
 
     public static (string Content, List<AgentMonitorApprovalOption> Options) ParseDetail(string? rawDetail)
     {
-        string raw = rawDetail ?? "";
-        int prefixIdx = raw.LastIndexOf(TrailerPrefix, StringComparison.Ordinal);
-        if (prefixIdx < 0 || !raw.EndsWith(TrailerSuffix, StringComparison.Ordinal))
-            return (raw.Trim(), new List<AgentMonitorApprovalOption>());
-
-        int bodyStart = prefixIdx + TrailerPrefix.Length;
-        int bodyEnd = raw.Length - TrailerSuffix.Length;
-        if (bodyStart > bodyEnd)
-            return (raw.Trim(), new List<AgentMonitorApprovalOption>());
-
-        string content = raw[..prefixIdx].Trim();
-        string body = raw[bodyStart..bodyEnd];
+        string remaining = rawDetail ?? "";
         var options = new List<AgentMonitorApprovalOption>();
 
-        var parts = body.Split('|', StringSplitOptions.RemoveEmptyEntries);
-        for (int i = 0; i < parts.Length; i++)
+        while (remaining.EndsWith(TrailerSuffix, StringComparison.Ordinal))
         {
-            string entry = parts[i];
-            int eq = entry.IndexOf('=');
-            if (eq <= 0) continue;
-            string token = entry[..eq].Trim().ToLowerInvariant();
-            string label = entry[(eq + 1)..].Trim();
-            if (string.IsNullOrEmpty(label)) continue;
+            int optIdx = remaining.LastIndexOf(TrailerPrefix, StringComparison.Ordinal);
+            int metaIdx = remaining.LastIndexOf(MetaTrailerPrefix, StringComparison.Ordinal);
+            if (optIdx < 0 && metaIdx < 0) break;
 
-            AgentMonitorApprovalChoice? choice = token switch
+            bool isMeta = metaIdx > optIdx;
+            int prefixIdx = isMeta ? metaIdx : optIdx;
+            int prefixLen = isMeta ? MetaTrailerPrefix.Length : TrailerPrefix.Length;
+            int bodyStart = prefixIdx + prefixLen;
+            int bodyEnd = remaining.Length - TrailerSuffix.Length;
+            if (bodyStart > bodyEnd) break;
+
+            string body = remaining[bodyStart..bodyEnd];
+            remaining = remaining[..prefixIdx].Trim();
+
+            if (isMeta || options.Count > 0) continue;
+
+            var parts = body.Split('|', StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < parts.Length; i++)
             {
-                "approve" => AgentMonitorApprovalChoice.Approve,
-                "deny" => AgentMonitorApprovalChoice.Deny,
-                _ => null
-            };
-            options.Add(new AgentMonitorApprovalOption
-            {
-                Id = $"opt-{i}-{token}",
-                Label = label,
-                Choice = choice
-            });
+                string entry = parts[i];
+                int eq = entry.IndexOf('=');
+                if (eq <= 0) continue;
+                string token = entry[..eq].Trim().ToLowerInvariant();
+                string label = entry[(eq + 1)..].Trim();
+                if (string.IsNullOrEmpty(label)) continue;
+
+                AgentMonitorApprovalChoice? choice = token switch
+                {
+                    "approve" => AgentMonitorApprovalChoice.Approve,
+                    "deny" => AgentMonitorApprovalChoice.Deny,
+                    _ => null
+                };
+                options.Add(new AgentMonitorApprovalOption
+                {
+                    Id = $"opt-{i}-{token}",
+                    Label = label,
+                    Choice = choice
+                });
+            }
         }
-        return (content, options);
+        return (remaining.Trim(), options);
     }
 }
 

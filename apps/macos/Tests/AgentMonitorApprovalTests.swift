@@ -1062,6 +1062,32 @@ struct AgentMonitorApprovalTests {
         require(model.isRemoteApprovalEnabled(for: hostA), "per-device approval preference must stay persisted across disconnect")
 
         // 3. Antigravity PreToolUse approval sanitizer + config installer
+        let agySandboxedInput = """
+        {
+          "conversationId": "ec33ebf9-0cba-4100-8142-c61503f6c587",
+          "workspacePaths": ["/Users/tester/secret-agy-project"],
+          "transcriptPath": "/Users/tester/.gemini/antigravity/transcript.jsonl",
+          "lastUserInput": "SECRET_USER_PROMPT_SENTINEL",
+          "hookEventName": "PreToolUse",
+          "cwd": "/Users/tester/secret-agy-project",
+          "stepIdx": 18,
+          "toolCall": {
+            "id": "toolu_agy_sandbox",
+            "name": "run_command",
+            "args": {
+              "CommandLine": "git status"
+            }
+          }
+        }
+        """
+        require(
+            AgentMonitorApprovalSanitizer.makeHookPayload(
+                from: Data(agySandboxedInput.utf8),
+                now: now
+            ) == nil,
+            "sandboxed Antigravity run_command must not trigger remote approval"
+        )
+
         let agyPreToolInput = """
         {
           "conversationId": "ec33ebf9-0cba-4100-8142-c61503f6c587",
@@ -1075,7 +1101,9 @@ struct AgentMonitorApprovalTests {
             "id": "toolu_agy_01",
             "name": "run_command",
             "args": {
-              "CommandLine": "rm -rf /SECRET_COMMAND_SENTINEL"
+              "BypassSandbox": true,
+              "CommandLine": "rm -rf /SECRET_COMMAND_SENTINEL",
+              "toolSummary": "Sign local test upgrade APK"
             }
           }
         }
@@ -1084,14 +1112,38 @@ struct AgentMonitorApprovalTests {
             from: Data(agyPreToolInput.utf8),
             now: now
         )
-        require(agyPayload != nil, "Antigravity PreToolUse input must produce valid approval payload")
+        require(agyPayload != nil, "Antigravity BypassSandbox PreToolUse input must produce valid approval payload")
         if let agyPayload {
             require(agyPayload.kind == .command, "run_command must map to command kind")
+            require(agyPayload.source == "antigravity", "Antigravity payload must carry antigravity source")
+            require(agyPayload.approvalID.hasPrefix("apr_agy_"), "Antigravity approval ID must carry agy prefix")
             require(agyPayload.projectLabel == "secret-agy-project", "project label must be basename only")
             let serialized = agyPayload.requestJSON ?? ""
             require(!serialized.contains("SECRET_USER_PROMPT_SENTINEL"), "lastUserInput must never leak")
             require(!serialized.contains("SECRET_COMMAND_SENTINEL"), "CommandLine must never leak")
             require(!serialized.contains("/Users/tester"), "full path must never leak")
+
+            // Wire detail round-trip must preserve source, projectLabel, taskLabel and strip meta trailer from displayContent.
+            let ffiJSON = agyPayload.ffiRequestJSON ?? ""
+            let ffiObj = try JSONSerialization.jsonObject(with: Data(ffiJSON.utf8)) as? [String: Any]
+            let wireDetail = (ffiObj?["detail"] as? String) ?? ""
+            let decodedReq = AgentMonitorApprovalWireCodec.decodeRequestObject([
+                "approval_id": agyPayload.approvalID,
+                "task_id": agyPayload.taskID,
+                "turn_id": agyPayload.turnID,
+                "item_id": agyPayload.itemID,
+                "kind": agyPayload.kind.rawValue,
+                "title": agyPayload.title,
+                "detail": wireDetail,
+                "revision": 1,
+                "created_at_ms": agyPayload.createdAtMS,
+                "expires_at_ms": agyPayload.expiresAtMS,
+            ])
+            require(decodedReq != nil, "wire-decoded Antigravity approval request must be valid")
+            require(decodedReq?.sourceHint == "antigravity", "wire round-trip must preserve antigravity sourceHint")
+            require(decodedReq?.projectLabel == "secret-agy-project", "wire round-trip must preserve projectLabel")
+            require(decodedReq?.taskLabel == agyPayload.taskLabel, "wire round-trip must preserve taskLabel")
+            require(!(decodedReq?.displayContent.contains("[[meta:") ?? true), "displayContent must strip meta trailer")
         }
 
         let agyTempDir = FileManager.default.temporaryDirectory.appendingPathComponent(

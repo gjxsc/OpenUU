@@ -245,9 +245,17 @@ final class AgentMonitorPanelModel: ObservableObject {
         return snapshot.tasks.first(where: { $0.id == selectedTaskID })
     }
 
+    var sessionTasks: [AgentMonitorTask] {
+        Self.latestTaskPerSession(from: snapshot.tasks)
+    }
+
+    var totalSessionCount: Int {
+        sessionTasks.count
+    }
+
     var actionableCount: Int {
         AgentMonitorActionableBadge.count(
-            tasks: snapshot.tasks,
+            tasks: sessionTasks,
             authorizations: snapshot.authorizations,
             at: referenceTime
         )
@@ -556,11 +564,11 @@ final class AgentMonitorPanelModel: ObservableObject {
         let scopedTasks: [AgentMonitorTask]
         if let hostKey = selectedHostKey,
            let source = selectedAgentSource {
-            scopedTasks = snapshot.tasks.filter {
+            scopedTasks = sessionTasks.filter {
                 $0.hostAlias == hostKey && $0.source == source
             }
         } else {
-            scopedTasks = snapshot.tasks
+            scopedTasks = sessionTasks
         }
         var counts: [AgentMonitorTaskGroup: Int] = [:]
         for group in AgentMonitorTaskGroup.allCases {
@@ -579,7 +587,7 @@ final class AgentMonitorPanelModel: ObservableObject {
 
     func visibleTasks(for group: AgentMonitorTaskGroup) -> [AgentMonitorTask] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let filtered = snapshot.tasks.filter { task in
+        let filtered = sessionTasks.filter { task in
             guard group.includes(task.group) else {
                 return false
             }
@@ -638,7 +646,7 @@ final class AgentMonitorPanelModel: ObservableObject {
     /// Tasks tab; the Sources tab uses the unfiltered view.
     func hostSummaries(filtered: Bool) -> [AgentMonitorHostSummary] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let tasks = snapshot.tasks.filter { task in
+        let tasks = sessionTasks.filter { task in
             if filtered {
                 return taskMatchesCurrentFilters(task, query: query)
             }
@@ -1034,7 +1042,7 @@ final class AgentMonitorPanelModel: ObservableObject {
     ) -> [AgentMonitorTask] {
         let targetGroup = group ?? selectedGroup
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let filtered = snapshot.tasks.filter { task in
+        let filtered = sessionTasks.filter { task in
             guard task.hostAlias == hostKey,
                   task.source == source,
                   taskMatchesCurrentFilters(task, query: query),
@@ -1196,8 +1204,9 @@ final class AgentMonitorPanelModel: ObservableObject {
     }
 
     func highlightCounts(for tasks: [AgentMonitorTask]) -> AgentMonitorHighlightCounts {
+        let deduplicated = Self.latestTaskPerSession(from: tasks)
         var counts = AgentMonitorHighlightCounts()
-        for task in tasks where task.resolution == .active {
+        for task in deduplicated where task.resolution == .active {
             if hasPendingHighlight(task) {
                 counts.pending += 1
             } else if task.group == .running {
@@ -1207,6 +1216,66 @@ final class AgentMonitorPanelModel: ObservableObject {
             }
         }
         return counts
+    }
+
+    static func latestTaskPerSession(
+        from tasks: [AgentMonitorTask]
+    ) -> [AgentMonitorTask] {
+        var order: [String] = []
+        var bestBySession: [String: AgentMonitorTask] = [:]
+        order.reserveCapacity(tasks.count)
+        bestBySession.reserveCapacity(tasks.count)
+
+        for task in tasks {
+            let key: String
+            if task.sessionAlias.isEmpty {
+                key = task.id
+            } else {
+                key = "\(task.hostAlias)|\(task.source.rawValue)|\(task.sessionAlias)"
+            }
+            if let existing = bestBySession[key] {
+                if isMoreRecentSessionRepresentative(task, than: existing) {
+                    bestBySession[key] = task
+                }
+            } else {
+                order.append(key)
+                bestBySession[key] = task
+            }
+        }
+        return order.compactMap { bestBySession[$0] }
+    }
+
+    private static func isMoreRecentSessionRepresentative(
+        _ candidate: AgentMonitorTask,
+        than existing: AgentMonitorTask
+    ) -> Bool {
+        if candidate.resolution != existing.resolution {
+            return candidate.resolution == .active
+        }
+        if candidate.updatedAt != existing.updatedAt {
+            return candidate.updatedAt > existing.updatedAt
+        }
+        let candidateRank = sessionPhasePrecedence(candidate.group)
+        let existingRank = sessionPhasePrecedence(existing.group)
+        if candidateRank != existingRank {
+            return candidateRank < existingRank
+        }
+        let candidateMaxTurn = candidate.turns.map(\.number).max() ?? 0
+        let existingMaxTurn = existing.turns.map(\.number).max() ?? 0
+        if candidateMaxTurn != existingMaxTurn {
+            return candidateMaxTurn > existingMaxTurn
+        }
+        return candidate.id < existing.id
+    }
+
+    private static func sessionPhasePrecedence(_ group: AgentMonitorTaskGroup) -> Int {
+        switch group {
+        case .pending: return 0
+        case .running: return 1
+        case .abnormal: return 2
+        case .ended: return 3
+        case .all: return 4
+        }
     }
 
     /// Marks a pending task as handled (for example after a remote approval
@@ -1404,7 +1473,7 @@ final class AgentMonitorPanelModel: ObservableObject {
               let source = selectedAgentSource else {
             return
         }
-        let agentTasks = snapshot.tasks.filter {
+        let agentTasks = sessionTasks.filter {
             $0.resolution == .active
                 && $0.hostAlias == hostKey
                 && $0.source == source
@@ -1434,7 +1503,7 @@ final class AgentMonitorPanelModel: ObservableObject {
     }
 
     func taskCount(forAuthorization authorizationID: String) -> Int {
-        snapshot.tasks.filter { $0.authorizationID == authorizationID && $0.resolution == .active }.count
+        sessionTasks.filter { $0.authorizationID == authorizationID && $0.resolution == .active }.count
     }
 
     func isTaskUnread(_ taskID: String) -> Bool {
@@ -1788,6 +1857,7 @@ final class AgentMonitorPanelModel: ObservableObject {
             projectLabel: projectLabel,
             taskLabel: taskLabel,
             hostAlias: hostAlias,
+            sourceHint: request.sourceHint,
             options: request.options
         )
     }
@@ -1796,6 +1866,11 @@ final class AgentMonitorPanelModel: ObservableObject {
         _ request: AgentMonitorApprovalRequest,
         task: AgentMonitorTask
     ) -> Bool {
+        if let hint = request.sourceHint,
+           let hintedSource = AgentMonitorSource(rawValue: hint),
+           task.source != hintedSource {
+            return false
+        }
         if task.id == request.taskID {
             return true
         }
@@ -3351,7 +3426,8 @@ final class AgentMonitorPanelModel: ObservableObject {
         recentlyNotifiedApprovalTaskIDs[request.taskID] = now
         recentlyNotifiedApprovalTaskIDs[targetTaskID] = now
 
-        let source = matchedTask?.source ?? .codex
+        let inferredSource = request.sourceHint.flatMap(AgentMonitorSource.init(rawValue:))
+        let source = matchedTask?.source ?? inferredSource ?? .codex
         let hostKey = matchedTask?.hostAlias ?? request.hostAlias ?? ""
         let hostDisplayName = hostKey.isEmpty ? "" : displayHostName(forHostAlias: hostKey)
         let projectName = matchedTask?.displayProjectName

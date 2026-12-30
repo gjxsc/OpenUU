@@ -283,7 +283,7 @@ struct AgentMonitorSectionPicker: View {
     private func label(for section: AgentMonitorPanelSection) -> String {
         switch section {
         case .tasks:
-            return "任务 \(model.snapshot.tasks.count)"
+            return "任务 \(model.totalSessionCount)"
         case .notes:
             return model.activeNoteCount > 0 ? "记事本 \(model.activeNoteCount)" : "记事本"
         default:
