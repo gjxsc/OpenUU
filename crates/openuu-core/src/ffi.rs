@@ -957,7 +957,7 @@ fn agent_auth_error_rc(error: &AgentAuthError) -> i32 {
 }
 
 fn agent_supported_sources_from_mask(mask: u32) -> Vec<pb::AgentSourceKind> {
-    const SOURCE_BITS: [(u32, pb::AgentSourceKind); 13] = [
+    const SOURCE_BITS: [(u32, pb::AgentSourceKind); 14] = [
         (1 << 0, pb::AgentSourceKind::AgentSourceCodex),
         (1 << 1, pb::AgentSourceKind::AgentSourceOrca),
         (1 << 2, pb::AgentSourceKind::AgentSourceClaude),
@@ -971,6 +971,7 @@ fn agent_supported_sources_from_mask(mask: u32) -> Vec<pb::AgentSourceKind> {
         (1 << 10, pb::AgentSourceKind::AgentSourceCodebuddy),
         (1 << 11, pb::AgentSourceKind::AgentSourceTrae),
         (1 << 12, pb::AgentSourceKind::AgentSourceT3Code),
+        (1 << 13, pb::AgentSourceKind::AgentSourceGemini),
     ];
     SOURCE_BITS
         .iter()
@@ -995,6 +996,7 @@ fn agent_scopes_from_mask(mask: u32) -> Vec<String> {
         (1u32 << 10, SourceKind::Codebuddy),
         (1u32 << 11, SourceKind::Trae),
         (1u32 << 12, SourceKind::T3Code),
+        (1u32 << 13, SourceKind::Gemini),
     ] {
         if mask & bit != 0 {
             scopes.push(kind.scope().to_string());
@@ -1021,6 +1023,7 @@ fn agent_mask_from_scopes(scopes: &[String]) -> u32 {
         (1u32 << 10, SourceKind::Codebuddy),
         (1u32 << 11, SourceKind::Trae),
         (1u32 << 12, SourceKind::T3Code),
+        (1u32 << 13, SourceKind::Gemini),
     ] {
         if scopes.iter().any(|scope| scope == kind.scope()) {
             mask |= bit;
@@ -8368,6 +8371,7 @@ fn agent_source_from_json(value: &str) -> Option<pb::AgentSourceKind> {
         "codebuddy" => pb::AgentSourceKind::AgentSourceCodebuddy,
         "trae" => pb::AgentSourceKind::AgentSourceTrae,
         "t3_code" => pb::AgentSourceKind::AgentSourceT3Code,
+        "gemini" => pb::AgentSourceKind::AgentSourceGemini,
         _ => return None,
     })
 }
@@ -8387,6 +8391,7 @@ fn agent_source_label(value: i32) -> Option<&'static str> {
         pb::AgentSourceKind::AgentSourceCodebuddy => Some("codebuddy"),
         pb::AgentSourceKind::AgentSourceTrae => Some("trae"),
         pb::AgentSourceKind::AgentSourceT3Code => Some("t3_code"),
+        pb::AgentSourceKind::AgentSourceGemini => Some("gemini"),
         pb::AgentSourceKind::AgentSourceUnspecified => None,
     }
 }
@@ -11254,7 +11259,7 @@ mod tests {
 
     #[test]
     fn agent_outer_scope_mask_roundtrips_thirteen_sources_and_ignores_unknown_bits() {
-        const SOURCES: [(u32, SourceKind, pb::AgentSourceKind, &str); 13] = [
+        const SOURCES: [(u32, SourceKind, pb::AgentSourceKind, &str); 14] = [
             (1 << 0, SourceKind::Codex, pb::AgentSourceKind::AgentSourceCodex, "codex"),
             (1 << 1, SourceKind::Orca, pb::AgentSourceKind::AgentSourceOrca, "orca"),
             (1 << 2, SourceKind::Claude, pb::AgentSourceKind::AgentSourceClaude, "claude"),
@@ -11303,6 +11308,12 @@ mod tests {
                 pb::AgentSourceKind::AgentSourceT3Code,
                 "t3_code",
             ),
+            (
+                1 << 13,
+                SourceKind::Gemini,
+                pb::AgentSourceKind::AgentSourceGemini,
+                "gemini",
+            ),
         ];
 
         for (index, (bit, kind, proto, _wire)) in SOURCES.iter().copied().enumerate() {
@@ -11321,7 +11332,7 @@ mod tests {
 
         let expected_sources: Vec<pb::AgentSourceKind> =
             SOURCES.iter().map(|(_, _, proto, _)| *proto).collect();
-        assert_eq!(agent_supported_sources_from_mask(0x1FFF), expected_sources);
+        assert_eq!(agent_supported_sources_from_mask(0x3FFF), expected_sources);
 
         let mut expected_scopes = vec![STATUS_READ_SCOPE.to_string()];
         expected_scopes.extend(
@@ -11330,12 +11341,12 @@ mod tests {
                 .map(|(_, kind, _, _)| kind.scope().to_string()),
         );
         expected_scopes.sort();
-        assert_eq!(agent_scopes_from_mask(0x1FFF), expected_scopes);
+        assert_eq!(agent_scopes_from_mask(0x3FFF), expected_scopes);
 
         let mut scopes_with_metadata = expected_scopes.clone();
         scopes_with_metadata.push(METADATA_READ_SCOPE.to_string());
         scopes_with_metadata.sort();
-        assert_eq!(agent_mask_from_scopes(&scopes_with_metadata), 0x1FFF);
+        assert_eq!(agent_mask_from_scopes(&scopes_with_metadata), 0x3FFF);
 
         assert!(agent_supported_sources_from_mask(0).is_empty());
         assert_eq!(
@@ -11352,7 +11363,7 @@ mod tests {
             0
         );
 
-        let unknown_bit = 1u32 << 13;
+        let unknown_bit = 1u32 << 14;
         assert!(agent_supported_sources_from_mask(unknown_bit).is_empty());
         assert_eq!(
             agent_scopes_from_mask(unknown_bit),
@@ -11363,7 +11374,7 @@ mod tests {
             0
         );
 
-        let with_unknown_bits = 0x1FFF | unknown_bit | (1u32 << 31);
+        let with_unknown_bits = 0x3FFF | unknown_bit | (1u32 << 31);
         assert_eq!(
             agent_supported_sources_from_mask(with_unknown_bits),
             expected_sources
@@ -11374,13 +11385,13 @@ mod tests {
         );
         assert_eq!(
             agent_mask_from_scopes(&agent_scopes_from_mask(with_unknown_bits)),
-            0x1FFF
+            0x3FFF
         );
     }
 
     #[test]
     fn agent_source_wire_json_and_protobuf_labels_match_thirteen_sources() {
-        const SOURCES: [(SourceKind, pb::AgentSourceKind, &str); 13] = [
+        const SOURCES: [(SourceKind, pb::AgentSourceKind, &str); 14] = [
             (SourceKind::Codex, pb::AgentSourceKind::AgentSourceCodex, "codex"),
             (SourceKind::Orca, pb::AgentSourceKind::AgentSourceOrca, "orca"),
             (SourceKind::Claude, pb::AgentSourceKind::AgentSourceClaude, "claude"),
@@ -11421,6 +11432,11 @@ mod tests {
                 SourceKind::T3Code,
                 pb::AgentSourceKind::AgentSourceT3Code,
                 "t3_code",
+            ),
+            (
+                SourceKind::Gemini,
+                pb::AgentSourceKind::AgentSourceGemini,
+                "gemini",
             ),
         ];
 
@@ -11464,7 +11480,7 @@ mod tests {
             agent_source_label(pb::AgentSourceKind::AgentSourceUnspecified as i32),
             None
         );
-        assert_eq!(agent_source_label(14), None);
+        assert_eq!(agent_source_label(15), None);
     }
 
     #[test]

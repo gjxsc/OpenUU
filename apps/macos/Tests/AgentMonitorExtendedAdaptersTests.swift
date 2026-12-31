@@ -838,6 +838,77 @@ struct AgentMonitorExtendedAdaptersTests {
             try check(clearedYC?.actionable == false, "resolved waiting step must clear actionable")
         }
 
+        run("Gemini.app read-only SQLite + diagnostic log stream lifecycle") {
+            let home = TemporaryHome()
+            defer { home.cleanup() }
+            let now = Date(timeIntervalSince1970: 1_798_684_920) // 2026-12-31T02:42:00Z
+            let cacheDir = home.url.appendingPathComponent("Library/Caches/com.google.GeminiMacOS", isDirectory: true)
+            let userDir = cacheDir.appendingPathComponent("Gemini/user1", isDirectory: true)
+            let logsDir = cacheDir.appendingPathComponent("Logs", isDirectory: true)
+            try FileManager.default.createDirectory(at: userDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+
+            let storeURL = userDir.appendingPathComponent("ChatInfo2.store")
+            var db: OpaquePointer?
+            try check(sqlite3_open(storeURL.path, &db) == SQLITE_OK, "open ChatInfo2.store")
+            defer { sqlite3_close(db) }
+            let coreDataRecent = now.timeIntervalSince1970 - 978_307_200.0 - 120.0
+            try check(
+                sqlite3_exec(
+                    db,
+                    """
+                    CREATE TABLE ZCHATINFOSTOREDMODEL (
+                        Z_PK INTEGER PRIMARY KEY, ZLASTUPDATEDTIME TIMESTAMP,
+                        ZCHATUUID VARCHAR, ZENCRYPTEDPROTOBYTES BLOB
+                    );
+                    CREATE TABLE ZCHATMESSAGESTOREDMODEL (
+                        Z_PK INTEGER PRIMARY KEY, ZISUSERTURN INTEGER,
+                        ZMESSAGEINDEX INTEGER, ZCREATEDTIME TIMESTAMP,
+                        ZCHATUUID VARCHAR, ZENCRYPTEDPROTOBYTES BLOB
+                    );
+                    INSERT INTO ZCHATINFOSTOREDMODEL VALUES (1, \(coreDataRecent), 'c_gemini_active_01', X'534543524554');
+                    INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES (1, 1, 1, \(coreDataRecent - 30), 'c_gemini_active_01', X'534543524554');
+                    INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES (2, 0, 2, \(coreDataRecent), 'c_gemini_active_01', X'534543524554');
+                    """,
+                    nil, nil, nil
+                ) == SQLITE_OK,
+                "seed ChatInfo2.store"
+            )
+
+            let logURL = logsDir.appendingPathComponent("diagnostic20261231-020000-TEST.log")
+            let runningLog = """
+            20261231-023809.079 [q] [RobinProcessQueryStreamer.swift openTurn(_:warmStreamClaim:target:didSend:):780] [Stream] SEND#1: initialRequest
+            20261231-023809.355 [m] [ConversationUpdateMonitorImpl.swift addStreamingConversation(_:):105] ConversationUpdateMonitor: addStreamingConversation() called.
+            20261231-024130.100 [q] [RobinProcessQueryStreamer.swift cancelActiveStream(reason:):991] [Stream] Terminating active stream (reason=proactiveRollover)
+            20261231-024130.120 [q] [RobinProcessQueryStreamer.swift openResume(sending:requestID:target:):843] [Stream] Resuming turn [REDACTED]
+            20261231-024150.500 [q] [RobinProcessQueryStreamer.swift finishGenerateResponse(isMessageTreeCompleted:host:):1869] [Stream] [221.4s] RECV#90: ClientGenerateResponseStream.data
+            """
+            try Data(runningLog.utf8).write(to: logURL)
+
+            let adapter = AgentMonitorGeminiAdapter(
+                cacheDirectoryOverride: cacheDir,
+                appBundleURLOverride: home.url.appendingPathComponent("MissingGemini.app")
+            )
+            let runningOut = adapter.collect(
+                context: AgentMonitorAdapterContext(now: now, homeDirectory: home.url)
+            )
+            try check(runningOut.health.status == "ok", "Gemini health must be ok")
+            try check(runningOut.records.count == 1, "expected 1 active Gemini chat")
+            try check(runningOut.records[0].phase == "running", "active stream with proactiveRollover must stay running")
+            try check(runningOut.records[0].projectLabel == "Gemini", "projectLabel must be Gemini")
+            let encoded = String(data: try JSONEncoder().encode(runningOut), encoding: .utf8) ?? ""
+            try check(!encoded.contains("c_gemini_active_01"), "raw chat UUID must not leak")
+
+            let completedLog = runningLog + "\n20261231-024158.900 [q] [RobinProcessQueryStreamer.swift end():1532] [Stream] ProcessQuery complete, keeping ExecuteRemoteTools session alive\n20261231-024158.950 [m] [ConversationUpdateMonitorImpl.swift removeStreamingConversation(_:):114] ConversationUpdateMonitor: removeStreamingConversation() called.\n"
+            try Data(completedLog.utf8).write(to: logURL)
+
+            let completedOut = adapter.collect(
+                context: AgentMonitorAdapterContext(now: now, homeDirectory: home.url)
+            )
+            try check(completedOut.records.count == 1, "completed Gemini chat must remain visible within retention")
+            try check(completedOut.records[0].phase == "completed", "ProcessQuery complete must map to completed")
+        }
+
         print("AgentMonitorExtendedAdaptersTests: \(passed) passed / 0 failed")
     }
 }

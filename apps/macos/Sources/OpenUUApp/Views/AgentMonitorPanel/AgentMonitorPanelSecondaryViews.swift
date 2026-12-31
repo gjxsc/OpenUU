@@ -1484,7 +1484,7 @@ struct AgentMonitorObserverConnectionCard: View {
                     .accessibilityHint("PIN 提交后立即清空，不会保存")
             }
 
-            Text("申请来源 mask=8191：全部 13 个 Coding Agent 来源（Codex、Orca、Claude Code、Antigravity、ZCode、MiniMax Code、Kimi Code、Cursor、DeepSeek Harness、WorkBuddy、CodeBuddy、TRAE、T3 Code）；host_generation=1；默认请求 24 小时只读订阅，实际授权由 Host 批准。")
+            Text("申请来源 mask=16383：全部 14 个 Coding Agent 来源（Codex、Orca、Claude Code、Antigravity、ZCode、MiniMax Code、Kimi Code、Cursor、DeepSeek Harness、WorkBuddy、CodeBuddy、TRAE、T3 Code、Gemini）；host_generation=1；默认请求 24 小时只读订阅，实际授权由 Host 批准。")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

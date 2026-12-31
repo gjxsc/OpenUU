@@ -7,7 +7,7 @@ import Foundation
 /// the original viewer session.
 @MainActor
 final class AgentMonitorRuntimeCoordinator {
-    private static let supportedSourcesMask: UInt32 = 0x1FFF
+    private static let supportedSourcesMask: UInt32 = 0x3FFF
     /// Use 12 hours instead of the exact 24h protocol ceiling so multi-machine
     /// wall-clock skew never trips `InvalidLifetime` on the Host.
     private static let subscriptionTTLMS: UInt64 = 12 * 3_600_000

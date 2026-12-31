@@ -23,6 +23,7 @@ pub enum SourceKind {
     Codebuddy,
     Trae,
     T3Code,
+    Gemini,
 }
 
 impl SourceKind {
@@ -41,6 +42,7 @@ impl SourceKind {
             Self::Codebuddy => "codebuddy",
             Self::Trae => "trae",
             Self::T3Code => "t3_code",
+            Self::Gemini => "gemini",
         }
     }
 
@@ -59,6 +61,9 @@ impl SourceKind {
             "codebuddy" | "code-buddy" => Some(Self::Codebuddy),
             "trae" => Some(Self::Trae),
             "t3_code" | "t3-code" | "t3code" | "t3" => Some(Self::T3Code),
+            "gemini" | "gemini-app" | "gemini_app" | "gemini-desktop" | "gemini_desktop" | "gemini-cli" | "gemini_cli" => {
+                Some(Self::Gemini)
+            }
             _ => None,
         }
     }
@@ -556,7 +561,7 @@ mod tests {
 
     #[test]
     fn source_kind_catalog_and_scope_budget_match_thirteen_sources() {
-        const SOURCES: [(SourceKind, &str); 13] = [
+        const SOURCES: [(SourceKind, &str); 14] = [
             (SourceKind::Codex, "codex"),
             (SourceKind::Orca, "orca"),
             (SourceKind::Claude, "claude"),
@@ -570,6 +575,7 @@ mod tests {
             (SourceKind::Codebuddy, "codebuddy"),
             (SourceKind::Trae, "trae"),
             (SourceKind::T3Code, "t3_code"),
+            (SourceKind::Gemini, "gemini"),
         ];
 
         assert_eq!(MAX_SCOPES, 32);
@@ -600,6 +606,8 @@ mod tests {
             ("t3", SourceKind::T3Code),
             ("t3code", SourceKind::T3Code),
             ("t3-code", SourceKind::T3Code),
+            ("gemini-app", SourceKind::Gemini),
+            ("gemini-desktop", SourceKind::Gemini),
         ] {
             assert_eq!(SourceKind::parse(alias), Some(expected), "alias {alias}");
         }

@@ -38,7 +38,7 @@ impl SourceReport {
     }
 }
 
-fn ordered_kinds() -> [SourceKind; 13] {
+fn ordered_kinds() -> [SourceKind; 14] {
     [
         SourceKind::Codex,
         SourceKind::Orca,
@@ -53,6 +53,7 @@ fn ordered_kinds() -> [SourceKind; 13] {
         SourceKind::Codebuddy,
         SourceKind::Trae,
         SourceKind::T3Code,
+        SourceKind::Gemini,
     ]
 }
 
@@ -345,7 +346,7 @@ mod tests {
 
     #[test]
     fn ordered_kinds_matches_thirteen_bit_source_mask_order() {
-        const EXPECTED: [SourceKind; 13] = [
+        const EXPECTED: [SourceKind; 14] = [
             SourceKind::Codex,
             SourceKind::Orca,
             SourceKind::Claude,
@@ -359,8 +360,9 @@ mod tests {
             SourceKind::Codebuddy,
             SourceKind::Trae,
             SourceKind::T3Code,
+            SourceKind::Gemini,
         ];
-        const WIRES: [&str; 13] = [
+        const WIRES: [&str; 14] = [
             "codex",
             "orca",
             "claude",
@@ -374,6 +376,7 @@ mod tests {
             "codebuddy",
             "trae",
             "t3_code",
+            "gemini",
         ];
 
         assert_eq!(ordered_kinds(), EXPECTED);

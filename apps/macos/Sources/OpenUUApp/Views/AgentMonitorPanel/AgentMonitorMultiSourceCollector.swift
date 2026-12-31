@@ -50,6 +50,7 @@ final class AgentMonitorMultiSourceCollector {
             AgentMonitorCodeBuddyAdapter(),
             AgentMonitorTraeAdapter(),
             AgentMonitorT3CodeAdapter(),
+            AgentMonitorGeminiAdapter(),
         ]
     }
 

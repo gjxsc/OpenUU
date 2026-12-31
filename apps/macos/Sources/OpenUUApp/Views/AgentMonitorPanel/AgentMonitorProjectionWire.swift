@@ -538,6 +538,7 @@ enum AgentMonitorProjectionWireMapper {
         case "codebuddy": return .codebuddy
         case "trae": return .trae
         case "t3_code": return .t3Code
+        case "gemini": return .gemini
         default: return nil
         }
     }

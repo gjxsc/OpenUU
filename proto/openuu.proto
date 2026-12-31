@@ -176,6 +176,7 @@ enum AgentSourceKind {
   AGENT_SOURCE_CODEBUDDY = 11;
   AGENT_SOURCE_TRAE = 12;
   AGENT_SOURCE_T3_CODE = 13;
+  AGENT_SOURCE_GEMINI = 14;
 }
 
 enum AgentPhase {

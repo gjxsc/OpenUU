@@ -96,6 +96,10 @@ enum AgentMonitorRunningAppClassifier {
             || name == "trae solo" {
             return .trae
         }
+        if bundle == "com.google.geminimacos"
+            || name == "gemini" {
+            return .gemini
+        }
         return nil
     }
 
@@ -127,6 +131,8 @@ enum AgentMonitorRunningAppClassifier {
                 "com.trae.app",
                 "cn.trae.solo.app",
             ]
+        case .gemini:
+            return ["com.google.GeminiMacOS"]
         case .kimiCode, .deepseekHarness, .codebuddy, .t3Code:
             return []
         }

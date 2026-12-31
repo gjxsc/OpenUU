@@ -472,6 +472,7 @@ impl AgentLogicalSession {
                     pb::AgentSourceKind::AgentSourceCodebuddy => Some(SourceKind::Codebuddy),
                     pb::AgentSourceKind::AgentSourceTrae => Some(SourceKind::Trae),
                     pb::AgentSourceKind::AgentSourceT3Code => Some(SourceKind::T3Code),
+                    pb::AgentSourceKind::AgentSourceGemini => Some(SourceKind::Gemini),
                     pb::AgentSourceKind::AgentSourceUnspecified => None,
                 };
                 if let Some(mapped) = mapped {
@@ -1763,7 +1764,7 @@ mod tests {
     fn frame_required_scopes_maps_all_thirteen_protobuf_sources() {
         use pb::agent_monitor_envelope::Frame;
 
-        const SOURCES: [(pb::AgentSourceKind, &str); 13] = [
+        const SOURCES: [(pb::AgentSourceKind, &str); 14] = [
             (pb::AgentSourceKind::AgentSourceCodex, "codex"),
             (pb::AgentSourceKind::AgentSourceOrca, "orca"),
             (pb::AgentSourceKind::AgentSourceClaude, "claude"),
@@ -1795,6 +1796,7 @@ mod tests {
             ),
             (pb::AgentSourceKind::AgentSourceTrae, "trae"),
             (pb::AgentSourceKind::AgentSourceT3Code, "t3_code"),
+            (pb::AgentSourceKind::AgentSourceGemini, "gemini"),
         ];
 
         for &(source, wire) in &SOURCES {

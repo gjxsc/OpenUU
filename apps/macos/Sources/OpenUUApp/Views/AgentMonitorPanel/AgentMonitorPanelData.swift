@@ -56,6 +56,7 @@ enum AgentMonitorSource: String, CaseIterable, Codable, Identifiable, Sendable {
     case codebuddy
     case trae
     case t3Code = "t3_code"
+    case gemini
 
     var id: String { rawValue }
 
@@ -74,6 +75,7 @@ enum AgentMonitorSource: String, CaseIterable, Codable, Identifiable, Sendable {
         case .codebuddy: return "CodeBuddy"
         case .trae: return "TRAE"
         case .t3Code: return "T3 Code"
+        case .gemini: return "Gemini"
         }
     }
 
@@ -92,6 +94,7 @@ enum AgentMonitorSource: String, CaseIterable, Codable, Identifiable, Sendable {
         case .codebuddy: return "bubble.left.and.bubble.right"
         case .trae: return "paperplane"
         case .t3Code: return "cube"
+        case .gemini: return "sparkle"
         }
     }
 

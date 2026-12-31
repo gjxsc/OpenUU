@@ -1179,7 +1179,7 @@ mod tests {
 
     #[test]
     fn agent_wire_source_enum_and_scope_limits_cover_thirteen_sources() {
-        const SOURCES: [(pb::AgentSourceKind, &str); 13] = [
+        const SOURCES: [(pb::AgentSourceKind, &str); 14] = [
             (pb::AgentSourceKind::AgentSourceCodex, "codex"),
             (pb::AgentSourceKind::AgentSourceOrca, "orca"),
             (pb::AgentSourceKind::AgentSourceClaude, "claude"),
@@ -1211,6 +1211,7 @@ mod tests {
             ),
             (pb::AgentSourceKind::AgentSourceTrae, "trae"),
             (pb::AgentSourceKind::AgentSourceT3Code, "t3_code"),
+            (pb::AgentSourceKind::AgentSourceGemini, "gemini"),
         ];
 
         assert_eq!(MAX_AGENT_SOURCES, 16);
@@ -1230,7 +1231,7 @@ mod tests {
         assert!(
             validate_source(pb::AgentSourceKind::AgentSourceUnspecified as i32, "source").is_err()
         );
-        assert!(validate_source(14, "source").is_err());
+        assert!(validate_source(15, "source").is_err());
         assert!(validate_source(-1, "source").is_err());
 
         let hello = pb::AgentMonitorHello {

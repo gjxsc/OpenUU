@@ -701,18 +701,18 @@ struct AgentMonitorEntryTests {
         require(coverage.dropFirst(4).allSatisfy { $0.status == .unknown })
         require(model.sourceCoverageSummary.availableCount == 3)
         require(model.sourceCoverageSummary.offlineCount == 1)
-        require(model.sourceCoverageSummary.summaryText == "3 / 13 来源可用")
+        require(model.sourceCoverageSummary.summaryText == "3 / 14 来源可用")
         require(model.sourceHealth(for: .claudeCode).coverage.contains("仅阶段"))
         require(model.sourceHealth(for: .antigravity).status == .offline)
 
         var partial = base
         partial.sources = [base.sources[0]]
         let partialModel = AgentMonitorPanelModel(snapshot: partial, now: now)
-        require(partialModel.sourceCoverage.count == 13)
+        require(partialModel.sourceCoverage.count == 14)
         require(partialModel.sourceCoverage.map(\.source) == AgentMonitorSource.allCases)
         require(partialModel.sourceCoverage.first?.status == .ok)
         require(partialModel.sourceCoverage.dropFirst().allSatisfy { $0.status == .unknown })
-        require(partialModel.sourceCoverageSummary.unknownCount == 12)
+        require(partialModel.sourceCoverageSummary.unknownCount == 13)
         require(partialModel.sourceCoverageSummary.availableCount == 1)
         for missing in partialModel.sourceCoverage.dropFirst() {
             require(!missing.coverage.isEmpty && missing.confidence == .unknown)
@@ -1508,7 +1508,7 @@ struct AgentMonitorEntryTests {
         require(empty.tasks.isEmpty)
         require(empty.authorizations.isEmpty)
         require(empty.notifications.isEmpty)
-        require(empty.sources.count == 13)
+        require(empty.sources.count == 14)
         require(empty.sources.allSatisfy { $0.status == .unknown })
         require(empty.connection.syncStatus == .offline)
         require(empty.connection.heartbeatAckAt == nil)
@@ -1519,9 +1519,9 @@ struct AgentMonitorEntryTests {
         let model = AgentMonitorPanelModel(snapshot: empty, now: now)
         require(model.actionableCount == 0)
         require(model.unreadCount == 0)
-        require(model.sourceCoverage.count == 13)
+        require(model.sourceCoverage.count == 14)
         require(model.sourceCoverage.allSatisfy { $0.status == .unknown })
-        require(model.sourceCoverageSummary.unknownCount == 13)
+        require(model.sourceCoverageSummary.unknownCount == 14)
         require(model.sourceCoverageSummary.availableCount == 0)
         require(model.effectiveSyncStatus == .offline)
         require(model.effectiveUnavailableReason == "尚未连接 Agent 监控")
@@ -1730,7 +1730,7 @@ struct AgentMonitorEntryTests {
         require(!model.connection.isAgentRelayByteCountMeasured)
         require(model.connection.agentRelayBytes == 0)
         require(model.snapshot.tasks.isEmpty)
-        require(model.sourceCoverage.count == 13)
+        require(model.sourceCoverage.count == 14)
         require(model.sourceCoverage.allSatisfy { $0.status == .unknown })
         require(model.pendingHostSubscription?.subjectDeviceID == "observer-device-12345678")
         require(model.pendingHostSubscription?.sourceSummary == "Codex、Orca、Claude Code、Antigravity")
@@ -4133,11 +4133,11 @@ struct AgentMonitorEntryTests {
         let expectedRawValues = [
             "codex", "orca", "claude", "antigravity", "zcode",
             "minimax_code", "kimi_code", "cursor", "deepseek_harness",
-            "workbuddy", "codebuddy", "trae", "t3_code",
+            "workbuddy", "codebuddy", "trae", "t3_code", "gemini",
         ]
         require(
             AgentMonitorSource.allCases.map(\.rawValue) == expectedRawValues,
-            "13 sources must keep the fixed FFI mask order"
+            "14 sources must keep the fixed FFI mask order"
         )
         let cliOnly: Set<AgentMonitorSource> = [.kimiCode, .deepseekHarness, .codebuddy, .t3Code]
         require(
@@ -4302,6 +4302,7 @@ struct AgentMonitorEntryTests {
             ("com.todesktop.230313mzl4w4u92", "Cursor", .cursor),
             ("com.tencent.workbuddy.mac", "WorkBuddy", .workbuddy),
             ("com.trae.app", "TRAE", .trae),
+            ("com.google.GeminiMacOS", "Gemini", .gemini),
         ]
         for (bundleID, name, source) in appClassifierCases {
             require(

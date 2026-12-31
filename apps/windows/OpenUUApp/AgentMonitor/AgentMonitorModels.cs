@@ -21,12 +21,13 @@ public enum AgentMonitorSource
     WorkBuddy = 9,
     CodeBuddy = 10,
     Trae = 11,
-    T3Code = 12
+    T3Code = 12,
+    Gemini = 13
 }
 
 public static class AgentMonitorSourceExtensions
 {
-    public const uint AllSourcesMask = 0x1FFF;
+    public const uint AllSourcesMask = 0x3FFF;
 
     public static readonly AgentMonitorSource[] AllSources =
     {
@@ -42,7 +43,8 @@ public static class AgentMonitorSourceExtensions
         AgentMonitorSource.WorkBuddy,
         AgentMonitorSource.CodeBuddy,
         AgentMonitorSource.Trae,
-        AgentMonitorSource.T3Code
+        AgentMonitorSource.T3Code,
+        AgentMonitorSource.Gemini
     };
 
     public static string WireValue(this AgentMonitorSource source) => source switch
@@ -60,6 +62,7 @@ public static class AgentMonitorSourceExtensions
         AgentMonitorSource.CodeBuddy => "codebuddy",
         AgentMonitorSource.Trae => "trae",
         AgentMonitorSource.T3Code => "t3_code",
+        AgentMonitorSource.Gemini => "gemini",
         _ => "codex"
     };
 
@@ -78,6 +81,7 @@ public static class AgentMonitorSourceExtensions
         "codebuddy" => AgentMonitorSource.CodeBuddy,
         "trae" => AgentMonitorSource.Trae,
         "t3_code" => AgentMonitorSource.T3Code,
+        "gemini" => AgentMonitorSource.Gemini,
         _ => null
     };
 
@@ -96,6 +100,7 @@ public static class AgentMonitorSourceExtensions
         AgentMonitorSource.CodeBuddy => "CodeBuddy",
         AgentMonitorSource.Trae => "TRAE",
         AgentMonitorSource.T3Code => "T3 Code",
+        AgentMonitorSource.Gemini => "Gemini",
         _ => source.ToString()
     };
 
@@ -123,6 +128,7 @@ public static class AgentMonitorSourceExtensions
         AgentMonitorSource.CodeBuddy => "CB",
         AgentMonitorSource.Trae => "TR",
         AgentMonitorSource.T3Code => "T3",
+        AgentMonitorSource.Gemini => "GM",
         _ => "AI"
     };
 }
@@ -399,6 +405,8 @@ public static class AgentMonitorRunningAppClassifier
             return AgentMonitorSource.WorkBuddy;
         if (bid.Contains("trae") || name == "trae")
             return AgentMonitorSource.Trae;
+        if (bid == "com.google.geminimacos" || name == "gemini")
+            return AgentMonitorSource.Gemini;
         return null;
     }
 

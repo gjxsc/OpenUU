@@ -2579,6 +2579,544 @@ struct AgentMonitorOrcaAdapter: AgentMonitorReadOnlySourceAdapter {
     }
 }
 
+// MARK: - 14. Gemini.app (macOS native com.google.GeminiMacOS)
+
+/// Read-only adapter for macOS native Gemini.app (`com.google.GeminiMacOS`).
+/// Inspects only non-encrypted conversation metadata in `ChatInfo2.store`
+/// (`ZCHATUUID`, timestamps, turn counts — never reads `ZENCRYPTEDPROTOBYTES`)
+/// combined with the tail of `Logs/diagnostic*.log` stream lifecycle events
+/// (`openTurn`, `addStreamingConversation`, `RECV#`, `ProcessQuery complete`,
+/// `removeStreamingConversation`, non-rollover `cancelActiveStream`).
+struct AgentMonitorGeminiAdapter: AgentMonitorReadOnlySourceAdapter {
+    let source: AgentMonitorSource = .gemini
+    private let cacheDirectoryOverride: URL?
+    private let appBundleURLOverride: URL?
+    private let maxSessions: Int
+
+    init(
+        cacheDirectoryOverride: URL? = nil,
+        appBundleURLOverride: URL? = nil,
+        maxSessions: Int = 32
+    ) {
+        self.cacheDirectoryOverride = cacheDirectoryOverride
+        self.appBundleURLOverride = appBundleURLOverride
+        self.maxSessions = max(1, maxSessions)
+    }
+
+    func collect(context: AgentMonitorAdapterContext) -> AgentMonitorAdapterOutput {
+        let fm = FileManager.default
+        let cacheDir = cacheDirectoryOverride
+            ?? context.homeDirectory
+                .appendingPathComponent("Library", isDirectory: true)
+                .appendingPathComponent("Caches", isDirectory: true)
+                .appendingPathComponent("com.google.GeminiMacOS", isDirectory: true)
+        let appBundleURL = appBundleURLOverride
+            ?? URL(fileURLWithPath: "/Applications/Gemini.app", isDirectory: true)
+
+        let cacheExists = fm.fileExists(atPath: cacheDir.path)
+        let appExists = fm.fileExists(atPath: appBundleURL.path)
+        guard cacheExists || appExists else {
+            return AgentMonitorAdapterOutput(
+                health: AgentMonitorAdapterHealth(
+                    source: source,
+                    status: "offline",
+                    hostVersion: "Gemini.app",
+                    coverage: "Gemini.app SQLite + diagnostic log (read-only)",
+                    confidence: "unknown",
+                    observedAtMs: context.nowMs,
+                    detail: "未检测到 Gemini.app 本地安装或缓存目录"
+                ),
+                records: []
+            )
+        }
+
+        let chats = readChatMetadata(cacheDirectory: cacheDir, nowMs: context.nowMs)
+        let stream = readLatestStreamState(cacheDirectory: cacheDir, nowMs: context.nowMs)
+        let coverage = stream != nil
+            ? "Gemini.app SQLite + diagnostic log (read-only)"
+            : "Gemini.app SQLite metadata (read-only)"
+
+        let staleThresholdMs: UInt64 = 1_800_000
+        let retentionMs: UInt64 = 3_600_000
+        let pendingReplyWindowMs: UInt64 = 120_000
+
+        var records: [AgentMonitorAdapterRecord] = []
+        var streamAppliedToChat = false
+
+        for (index, chat) in chats.enumerated() {
+            var phase = "completed"
+            var confidence = "reported"
+            var stale = false
+            var updatedAtMs = chat.updatedAtMs
+            var turnNumber = max(1, chat.userTurnCount)
+
+            let isNewestChat = (index == 0)
+            if isNewestChat,
+               let stream,
+               streamMatchesNewestChat(stream: stream, chat: chat)
+            {
+                streamAppliedToChat = true
+                updatedAtMs = max(updatedAtMs, stream.lastActivityMs)
+                turnNumber = max(turnNumber, stream.turnOrdinal)
+                switch stream.phase {
+                case .running:
+                    let idleMs = context.nowMs > stream.lastActivityMs
+                        ? context.nowMs - stream.lastActivityMs
+                        : 0
+                    if idleMs > staleThresholdMs {
+                        phase = "stopped_unconfirmed"
+                        stale = true
+                        confidence = "inferred"
+                    } else {
+                        phase = "running"
+                        stale = false
+                        confidence = "reported"
+                    }
+                case .completed:
+                    phase = "completed"
+                    stale = false
+                    confidence = "reported"
+                case .cancelled:
+                    phase = "cancelled"
+                    stale = false
+                    confidence = "reported"
+                }
+            } else {
+                guard chat.messageCount > 0 else {
+                    continue
+                }
+                let age = context.nowMs > updatedAtMs ? context.nowMs - updatedAtMs : 0
+                if chat.lastIsUserTurn,
+                   age <= pendingReplyWindowMs,
+                   (stream == nil || stream!.lastActivityMs <= updatedAtMs)
+                {
+                    phase = "running"
+                    confidence = "inferred"
+                }
+            }
+
+            let age = context.nowMs > updatedAtMs ? context.nowMs - updatedAtMs : 0
+            if (phase == "completed" || phase == "cancelled"), age > retentionMs {
+                continue
+            }
+
+            records.append(
+                AgentMonitorAdapterRecord(
+                    source: source,
+                    hostAlias: context.hostAlias,
+                    sessionRawID: chat.chatUUID,
+                    turnRawID: "gemini-turn-\(turnNumber)",
+                    projectIdentity: "gemini-desktop",
+                    projectLabel: "Gemini",
+                    taskLabel: nil,
+                    phase: phase,
+                    confidence: confidence,
+                    coverage: coverage,
+                    updatedAtMs: updatedAtMs,
+                    lastProgressAtMs: updatedAtMs,
+                    nowMs: context.nowMs,
+                    actionable: false,
+                    stale: stale,
+                    turnNumber: turnNumber
+                )
+            )
+            if records.count >= maxSessions {
+                break
+            }
+        }
+
+        if !streamAppliedToChat, let stream {
+            let age = context.nowMs > stream.lastActivityMs
+                ? context.nowMs - stream.lastActivityMs
+                : 0
+            let phase: String
+            let stale: Bool
+            let confidence: String
+            switch stream.phase {
+            case .running:
+                if age > staleThresholdMs {
+                    phase = "stopped_unconfirmed"
+                    stale = true
+                    confidence = "inferred"
+                } else {
+                    phase = "running"
+                    stale = false
+                    confidence = "reported"
+                }
+            case .completed:
+                phase = "completed"
+                stale = false
+                confidence = "reported"
+            case .cancelled:
+                phase = "cancelled"
+                stale = false
+                confidence = "reported"
+            }
+            if phase == "running" || phase == "stopped_unconfirmed" || age <= retentionMs {
+                let turnNumber = max(1, stream.turnOrdinal)
+                records.insert(
+                    AgentMonitorAdapterRecord(
+                        source: source,
+                        hostAlias: context.hostAlias,
+                        sessionRawID: "gemini-active-stream",
+                        turnRawID: "gemini-turn-\(turnNumber)",
+                        projectIdentity: "gemini-desktop",
+                        projectLabel: "Gemini",
+                        taskLabel: nil,
+                        phase: phase,
+                        confidence: confidence,
+                        coverage: coverage,
+                        updatedAtMs: stream.lastActivityMs,
+                        lastProgressAtMs: stream.lastActivityMs,
+                        nowMs: context.nowMs,
+                        actionable: false,
+                        stale: stale,
+                        turnNumber: turnNumber
+                    ),
+                    at: 0
+                )
+            }
+        }
+
+        return AgentMonitorAdapterOutput(
+            health: AgentMonitorAdapterHealth(
+                source: source,
+                status: "ok",
+                hostVersion: "Gemini.app",
+                coverage: coverage,
+                confidence: records.isEmpty ? "unknown" : "reported",
+                observedAtMs: context.nowMs,
+                detail: records.isEmpty
+                    ? "已连接 Gemini.app，当前无近期活跃会话"
+                    : "已读取 \(records.count) 个 Gemini.app 会话状态"
+            ),
+            records: records
+        )
+    }
+
+    private struct ChatRow {
+        let chatUUID: String
+        let updatedAtMs: UInt64
+        let messageCount: Int
+        let userTurnCount: Int
+        let lastIsUserTurn: Bool
+    }
+
+    private enum StreamPhase {
+        case running
+        case completed
+        case cancelled
+    }
+
+    private struct StreamState {
+        let phase: StreamPhase
+        let lastActivityMs: UInt64
+        let turnOrdinal: Int
+    }
+
+    private func streamMatchesNewestChat(
+        stream: StreamState,
+        chat: ChatRow
+    ) -> Bool {
+        let twoHoursMs: UInt64 = 7_200_000
+        let diff = stream.lastActivityMs > chat.updatedAtMs
+            ? stream.lastActivityMs - chat.updatedAtMs
+            : chat.updatedAtMs - stream.lastActivityMs
+        return diff <= twoHoursMs
+    }
+
+    private func readChatMetadata(
+        cacheDirectory: URL,
+        nowMs: UInt64
+    ) -> [ChatRow] {
+        let storeURLs = discoverChatInfoStores(in: cacheDirectory)
+        guard !storeURLs.isEmpty else {
+            return []
+        }
+
+        var byUUID: [String: ChatRow] = [:]
+        let coreDataEpochOffset: Double = 978_307_200.0
+        let limit = maxSessions * 2
+
+        for storeURL in storeURLs {
+            let rows: [ChatRow] = AgentMonitorReadOnlySQLite.withDatabase(at: storeURL) { database in
+                guard AgentMonitorReadOnlySQLite.hasTable("ZCHATINFOSTOREDMODEL", in: database) else {
+                    return []
+                }
+                let hasMessages = AgentMonitorReadOnlySQLite.hasTable("ZCHATMESSAGESTOREDMODEL", in: database)
+                let sql: String
+                if hasMessages {
+                    sql = """
+                    SELECT COALESCE(c.ZCHATUUID, ''),
+                           COALESCE(c.ZLASTUPDATEDTIME, 0),
+                           COUNT(m.Z_PK),
+                           SUM(CASE WHEN COALESCE(m.ZISUSERTURN, 0) = 1 THEN 1 ELSE 0 END),
+                           MAX(COALESCE(m.ZCREATEDTIME, 0)),
+                           COALESCE((
+                               SELECT m2.ZISUSERTURN
+                               FROM ZCHATMESSAGESTOREDMODEL AS m2
+                               WHERE m2.ZCHATUUID = c.ZCHATUUID
+                               ORDER BY COALESCE(m2.ZMESSAGEINDEX, 0) DESC,
+                                        COALESCE(m2.ZCREATEDTIME, 0) DESC,
+                                        m2.Z_PK DESC
+                               LIMIT 1
+                           ), 0)
+                    FROM ZCHATINFOSTOREDMODEL AS c
+                    LEFT JOIN ZCHATMESSAGESTOREDMODEL AS m ON m.ZCHATUUID = c.ZCHATUUID
+                    GROUP BY c.ZCHATUUID
+                    ORDER BY COALESCE(c.ZLASTUPDATEDTIME, 0) DESC
+                    LIMIT \(limit)
+                    """
+                } else {
+                    sql = """
+                    SELECT COALESCE(ZCHATUUID, ''),
+                           COALESCE(ZLASTUPDATEDTIME, 0),
+                           0, 0, 0, 0
+                    FROM ZCHATINFOSTOREDMODEL
+                    ORDER BY COALESCE(ZLASTUPDATEDTIME, 0) DESC
+                    LIMIT \(limit)
+                    """
+                }
+                var statement: OpaquePointer?
+                guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK,
+                      let statement else {
+                    return []
+                }
+                defer {
+                    sqlite3_finalize(statement)
+                }
+
+                var result: [ChatRow] = []
+                while sqlite3_step(statement) == SQLITE_ROW {
+                    let uuid = AgentMonitorReadOnlySQLite.text(statement, 0)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !uuid.isEmpty else { continue }
+                    let chatCoreDataSec = sqlite3_column_double(statement, 1)
+                    let msgCount = Int(sqlite3_column_int64(statement, 2))
+                    let userTurnCount = Int(sqlite3_column_int64(statement, 3))
+                    let maxMsgCoreDataSec = sqlite3_column_double(statement, 4)
+                    let lastIsUser = sqlite3_column_int64(statement, 5) == 1
+
+                    let bestCoreDataSec = max(chatCoreDataSec, maxMsgCoreDataSec)
+                    guard bestCoreDataSec > 0 else { continue }
+                    let unixMs = UInt64(max(1, ((bestCoreDataSec + coreDataEpochOffset) * 1_000.0).rounded()))
+                    let clampedMs = min(unixMs, nowMs)
+                    result.append(
+                        ChatRow(
+                            chatUUID: uuid,
+                            updatedAtMs: clampedMs,
+                            messageCount: msgCount,
+                            userTurnCount: userTurnCount,
+                            lastIsUserTurn: lastIsUser
+                        )
+                    )
+                }
+                return result
+            } ?? []
+
+            for row in rows {
+                if let existing = byUUID[row.chatUUID] {
+                    if row.updatedAtMs > existing.updatedAtMs {
+                        byUUID[row.chatUUID] = row
+                    }
+                } else {
+                    byUUID[row.chatUUID] = row
+                }
+            }
+        }
+
+        return byUUID.values.sorted { lhs, rhs in
+            if lhs.updatedAtMs != rhs.updatedAtMs {
+                return lhs.updatedAtMs > rhs.updatedAtMs
+            }
+            return lhs.chatUUID < rhs.chatUUID
+        }
+    }
+
+    private func discoverChatInfoStores(in cacheDirectory: URL) -> [URL] {
+        let fm = FileManager.default
+        let geminiDir = cacheDirectory.appendingPathComponent("Gemini", isDirectory: true)
+        var stores: [URL] = []
+        let direct = geminiDir.appendingPathComponent("ChatInfo2.store")
+        if fm.fileExists(atPath: direct.path) {
+            stores.append(direct)
+        }
+        if let children = try? fm.contentsOfDirectory(
+            at: geminiDir,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for child in children {
+                let candidate = child.appendingPathComponent("ChatInfo2.store")
+                if fm.fileExists(atPath: candidate.path) {
+                    stores.append(candidate)
+                }
+            }
+        }
+        return stores
+    }
+
+    private func readLatestStreamState(
+        cacheDirectory: URL,
+        nowMs: UInt64
+    ) -> StreamState? {
+        let fm = FileManager.default
+        let logsDir = cacheDirectory.appendingPathComponent("Logs", isDirectory: true)
+        guard let entries = try? fm.contentsOfDirectory(
+            at: logsDir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+        let diagnosticLogs = entries.filter {
+            let name = $0.lastPathComponent
+            return name.hasPrefix("diagnostic") && name.hasSuffix(".log")
+        }
+        guard let newestLog = diagnosticLogs.max(by: { lhs, rhs in
+            (fileModificationMs(lhs) ?? 0) < (fileModificationMs(rhs) ?? 0)
+        }) else {
+            return nil
+        }
+
+        guard let tailData = readTailData(at: newestLog, maxBytes: 512 * 1024),
+              let text = String(data: tailData, encoding: .utf8)
+                ?? String(bytes: tailData, encoding: .isoLatin1) else {
+            return nil
+        }
+
+        var phase: StreamPhase?
+        var lastActivityMs: UInt64 = 0
+        var turnOrdinal = 0
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
+
+        for rawLine in lines {
+            let line = String(rawLine)
+            guard line.count >= 20 else { continue }
+
+            let isStart = line.contains("RobinProcessQueryStreamer.swift openTurn(")
+                || line.contains("[Stream] SEND#1: initialRequest")
+                || line.contains("ConversationUpdateMonitor: addStreamingConversation() called.")
+                || line.contains("RobinProcessQueryStreamer.swift openResume(")
+                || line.contains("[Stream] Resuming turn")
+            let isHeartbeat = line.contains("RobinProcessQueryStreamer.swift finishGenerateResponse(")
+                || line.contains("RobinProcessQueryStreamer.swift ensureRemoteToolSession(")
+                || line.contains("RemoteControlServiceImpl.swift runSingleStream(")
+                || line.contains("RemoteControlServiceImpl.swift runRemoteToolSession(")
+                || line.contains("Suppressing push refresh — streaming is active")
+            let isComplete = line.contains("[Stream] ProcessQuery complete")
+                || line.contains("ConversationUpdateMonitor: removeStreamingConversation() called.")
+            let isCancel = line.contains("cancelActiveStream(reason:")
+                && !line.contains("proactiveRollover")
+
+            guard isStart || isHeartbeat || isComplete || isCancel else {
+                continue
+            }
+            guard let tsMs = Self.parseDiagnosticTimestampMs(line) else {
+                continue
+            }
+            let clampedMs = min(tsMs, nowMs)
+
+            if isComplete {
+                phase = .completed
+                lastActivityMs = max(lastActivityMs, clampedMs)
+            } else if isCancel {
+                phase = .cancelled
+                lastActivityMs = max(lastActivityMs, clampedMs)
+            } else if isStart {
+                if line.contains("RobinProcessQueryStreamer.swift openTurn(")
+                    || line.contains("[Stream] SEND#1: initialRequest")
+                {
+                    turnOrdinal += 1
+                }
+                phase = .running
+                lastActivityMs = max(lastActivityMs, clampedMs)
+            } else if isHeartbeat {
+                if phase == nil || phase == .running {
+                    phase = .running
+                    lastActivityMs = max(lastActivityMs, clampedMs)
+                }
+            }
+        }
+
+        guard let resolvedPhase = phase, lastActivityMs > 0 else {
+            return nil
+        }
+        return StreamState(
+            phase: resolvedPhase,
+            lastActivityMs: lastActivityMs,
+            turnOrdinal: max(1, turnOrdinal)
+        )
+    }
+
+    private func readTailData(at url: URL, maxBytes: Int) -> Data? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return nil
+        }
+        defer {
+            try? handle.close()
+        }
+        guard let fileSize = try? handle.seekToEnd() else {
+            return nil
+        }
+        let limit = UInt64(max(1, maxBytes))
+        let startOffset = fileSize > limit ? fileSize - limit : 0
+        do {
+            try handle.seek(toOffset: startOffset)
+            return try handle.readToEnd()
+        } catch {
+            return nil
+        }
+    }
+
+    /// Parses Gemini.app diagnostic UTC timestamp prefix `YYYYMMDD-HHMMSS.mmm`.
+    static func parseDiagnosticTimestampMs(_ line: String) -> UInt64? {
+        let bytes = Array(line.utf8)
+        guard bytes.count >= 19,
+              bytes[8] == 0x2D, // '-'
+              bytes[15] == 0x2E // '.'
+        else {
+            return nil
+        }
+        func digits(_ start: Int, _ count: Int) -> Int? {
+            var value = 0
+            for i in start..<(start + count) {
+                let b = bytes[i]
+                guard b >= 48 && b <= 57 else { return nil }
+                value = value * 10 + Int(b - 48)
+            }
+            return value
+        }
+        guard let year = digits(0, 4),
+              let month = digits(4, 2), (1...12).contains(month),
+              let day = digits(6, 2), (1...31).contains(day),
+              let hour = digits(9, 2), (0...23).contains(hour),
+              let minute = digits(11, 2), (0...59).contains(minute),
+              let second = digits(13, 2), (0...60).contains(second),
+              let millis = digits(16, 3)
+        else {
+            return nil
+        }
+        var components = DateComponents()
+        components.calendar = Calendar(identifier: .gregorian)
+        components.timeZone = TimeZone(secondsFromGMT: 0)
+        components.year = year
+        components.month = month
+        components.day = day
+        components.hour = hour
+        components.minute = minute
+        components.second = second
+        guard let date = components.date else {
+            return nil
+        }
+        let sec = date.timeIntervalSince1970
+        guard sec.isFinite, sec > 0 else {
+            return nil
+        }
+        return UInt64(sec) * 1_000 + UInt64(millis)
+    }
+}
+
 // MARK: - Shared helpers
 
 private struct FlexibleTimestamp: Decodable {

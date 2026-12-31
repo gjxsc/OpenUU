@@ -20,6 +20,7 @@ pub enum SourceKind {
     Codebuddy,
     Trae,
     T3Code,
+    Gemini,
 }
 
 impl SourceKind {
@@ -38,6 +39,7 @@ impl SourceKind {
             Self::Codebuddy => "codebuddy",
             Self::Trae => "trae",
             Self::T3Code => "t3_code",
+            Self::Gemini => "gemini",
         }
     }
 
@@ -56,6 +58,7 @@ impl SourceKind {
             Self::Codebuddy => "CodeBuddy",
             Self::Trae => "TRAE",
             Self::T3Code => "T3 Code",
+            Self::Gemini => "Gemini",
         }
     }
 
@@ -74,6 +77,9 @@ impl SourceKind {
             "codebuddy" | "code-buddy" => Some(Self::Codebuddy),
             "trae" => Some(Self::Trae),
             "t3_code" | "t3-code" | "t3code" | "t3" => Some(Self::T3Code),
+            "gemini" | "gemini-app" | "gemini_app" | "gemini-desktop" | "gemini_desktop" | "gemini-cli" | "gemini_cli" => {
+                Some(Self::Gemini)
+            }
             _ => None,
         }
     }
@@ -584,7 +590,7 @@ mod tests {
 
     #[test]
     fn source_kind_wire_labels_parse_serialize_and_display_for_thirteen_sources() {
-        const SOURCES: [(SourceKind, &str, &str); 13] = [
+        const SOURCES: [(SourceKind, &str, &str); 14] = [
             (SourceKind::Codex, "codex", "Codex"),
             (SourceKind::Orca, "orca", "Orca"),
             (SourceKind::Claude, "claude", "Claude Code"),
@@ -602,6 +608,7 @@ mod tests {
             (SourceKind::Codebuddy, "codebuddy", "CodeBuddy"),
             (SourceKind::Trae, "trae", "TRAE"),
             (SourceKind::T3Code, "t3_code", "T3 Code"),
+            (SourceKind::Gemini, "gemini", "Gemini"),
         ];
 
         for (kind, wire, display) in SOURCES {
