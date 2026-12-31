@@ -936,6 +936,103 @@ private func testHookWithoutMetadataProjectLabelPresentAndMissing(
     }
 }
 
+private func assertRustWireLabelValid(
+    _ value: String,
+    maxBytes: Int,
+    field: String,
+    assertions: CollectorTestAssertions
+) throws {
+    let permitted = Set(" _-.:·()[]#@".unicodeScalars)
+    try assertions.require(!value.isEmpty, "\(field) must not be empty")
+    try assertions.require(
+        value.utf8.count <= maxBytes,
+        "\(field) must be <= \(maxBytes) UTF-8 bytes, got \(value.utf8.count)"
+    )
+    for scalar in value.unicodeScalars {
+        let isControl = scalar.properties.generalCategory == .control
+        let isAllowed = !isControl && (
+            scalar.properties.isAlphabetic
+                || scalar.properties.numericType != nil
+                || permitted.contains(scalar)
+        )
+        try assertions.require(
+            isAllowed,
+            "\(field) contains unsupported Rust wire scalar U+\(String(scalar.value, radix: 16)) in '\(value)'"
+        )
+    }
+}
+
+private func testWireLabelsStripUnsupportedCharactersAndStayWithinRustBounds(
+    assertions: CollectorTestAssertions
+) throws {
+    try withCollectorTemporaryDirectory("wire-labels") { root in
+        let clock = CollectorTestClock(1_760_000_000_000)
+        let badCoverage = "Gemini.app SQLite + diagnostic log & status, extra! (read-only)"
+        let longVersion = "Gemini.app+2026.12.31-build-abcdefghijklmnopqrstuvwxyz-0123456789-overflow"
+        let record = AgentMonitorAdapterRecord(
+            source: .gemini,
+            hostAlias: "Mac mini + Host",
+            sessionRawID: "wire_label_01",
+            turnRawID: "turn_1",
+            projectIdentity: "Gemini & Friends",
+            projectLabel: "Gemini",
+            taskLabel: "测试",
+            phase: "running",
+            confidence: "reported",
+            coverage: badCoverage,
+            updatedAtMs: clock.nowMs,
+            lastProgressAtMs: clock.nowMs,
+            nowMs: clock.nowMs
+        )
+        let adapter = FixtureSourceAdapter(
+            source: .gemini,
+            output: AgentMonitorAdapterOutput(
+                health: AgentMonitorAdapterHealth(
+                    source: .gemini,
+                    status: "ok",
+                    hostVersion: longVersion,
+                    coverage: badCoverage,
+                    confidence: "reported",
+                    observedAtMs: clock.nowMs,
+                    detail: "fixture"
+                ),
+                records: [record]
+            )
+        )
+        let collector = try makeFixtureCollector(
+            root: root,
+            clock: clock,
+            adapter: adapter
+        )
+        let snapshot = try pollFixtureSnapshot(
+            collector: collector,
+            hookEvents: []
+        )
+        try assertions.require(!snapshot.sources.isEmpty, "snapshot must contain sources")
+        for source in snapshot.sources {
+            try assertRustWireLabelValid(
+                source.hostVersion,
+                maxBytes: 64,
+                field: "\(source.source).host_version",
+                assertions: assertions
+            )
+            try assertRustWireLabelValid(
+                source.coverage,
+                maxBytes: 128,
+                field: "\(source.source).coverage",
+                assertions: assertions
+            )
+        }
+        try assertions.equal(snapshot.records.count, 1, "expected 1 Gemini fixture record")
+        let emitted = snapshot.records[0]
+        try assertRustWireLabelValid(emitted.hostAlias, maxBytes: 128, field: "host_alias", assertions: assertions)
+        try assertRustWireLabelValid(emitted.projectAlias, maxBytes: 128, field: "project_alias", assertions: assertions)
+        try assertRustWireLabelValid(emitted.sessionAlias, maxBytes: 128, field: "session_alias", assertions: assertions)
+        try assertRustWireLabelValid(emitted.coverage, maxBytes: 128, field: "record.coverage", assertions: assertions)
+        try assertions.require(!emitted.coverage.contains("+"), "unsupported '+' must be stripped from record.coverage")
+    }
+}
+
 @main
 private struct AgentMonitorMultiSourceCollectorTestsMain {
     static func main() {
@@ -952,6 +1049,10 @@ private struct AgentMonitorMultiSourceCollectorTestsMain {
             (
                 "metadata-free projectLabel present vs missing",
                 testHookWithoutMetadataProjectLabelPresentAndMissing
+            ),
+            (
+                "wire labels strip unsupported characters and stay within Rust bounds",
+                testWireLabelsStripUnsupportedCharactersAndStayWithinRustBounds
             ),
         ]
         var passed = 0

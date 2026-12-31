@@ -94,8 +94,15 @@ final class AgentMonitorMultiSourceCollector {
                 sourcesBySource[kind] = SourcePayload(
                     source: source.source,
                     status: source.status,
-                    hostVersion: source.hostVersion,
-                    coverage: source.coverage,
+                    hostVersion: safeWireLabel(
+                        source.hostVersion,
+                        fallback: "Codex JSONL",
+                        maxBytes: 64
+                    ),
+                    coverage: safeWireLabel(
+                        source.coverage,
+                        fallback: "Codex JSONL lifecycle (read-only)"
+                    ),
                     confidence: source.confidence,
                     observedAtMs: source.observedAtMs
                 )
@@ -106,13 +113,25 @@ final class AgentMonitorMultiSourceCollector {
                     canonicalSessionID: record.canonicalSessionID,
                     turnID: record.turnID,
                     source: record.source,
-                    hostAlias: record.hostAlias,
-                    projectAlias: record.projectAlias,
-                    sessionAlias: record.sessionAlias,
+                    hostAlias: safeWireLabel(
+                        record.hostAlias,
+                        fallback: "OpenUU Host"
+                    ),
+                    projectAlias: safeWireLabel(
+                        record.projectAlias,
+                        fallback: "Codex 项目"
+                    ),
+                    sessionAlias: safeWireLabel(
+                        record.sessionAlias,
+                        fallback: "会话"
+                    ),
                     phase: record.phase,
                     waitReason: record.waitReason,
                     confidence: record.confidence,
-                    coverage: record.coverage,
+                    coverage: safeWireLabel(
+                        record.coverage,
+                        fallback: "Codex JSONL lifecycle (read-only)"
+                    ),
                     observedAtMs: record.observedAtMs,
                     updatedAtMs: record.updatedAtMs,
                     lastProgressAtMs: record.lastProgressAtMs,
@@ -222,7 +241,11 @@ final class AgentMonitorMultiSourceCollector {
             sourcesBySource[source] = SourcePayload(
                 source: source.rawValue,
                 status: health.status,
-                hostVersion: safeWireLabel(health.hostVersion, fallback: "OpenUU"),
+                hostVersion: safeWireLabel(
+                    health.hostVersion,
+                    fallback: "OpenUU",
+                    maxBytes: 64
+                ),
                 coverage: safeWireLabel(
                     health.coverage,
                     fallback: "metadata (read-only)"
@@ -334,9 +357,57 @@ final class AgentMonitorMultiSourceCollector {
 
     private func safeWireLabel(
         _ raw: String,
-        fallback: String
+        fallback: String,
+        maxBytes: Int = 120
     ) -> String {
-        AgentMonitorAdapterSanitizer.sanitizedLabel(raw) ?? fallback
+        guard let sanitized = AgentMonitorAdapterSanitizer.sanitizedLabel(raw) else {
+            return fallback
+        }
+        // Match crates/openuu-core/src/agent_wire.rs validate_label so no
+        // single adapter string (e.g. '+' or '&') can reject the full snapshot.
+        let permittedPunctuation = Set(" _-.:·()[]#@".unicodeScalars)
+        var filtered = ""
+        filtered.reserveCapacity(min(sanitized.utf8.count, maxBytes))
+        var previousWasSpace = false
+        for scalar in sanitized.unicodeScalars {
+            let isControl = scalar.properties.generalCategory == .control
+            let isAllowed = !isControl && (
+                scalar.properties.isAlphabetic
+                    || scalar.properties.numericType != nil
+                    || permittedPunctuation.contains(scalar)
+            )
+            if isAllowed {
+                if scalar == " " {
+                    if !previousWasSpace && !filtered.isEmpty {
+                        filtered.append(" ")
+                        previousWasSpace = true
+                    }
+                } else {
+                    filtered.unicodeScalars.append(scalar)
+                    previousWasSpace = false
+                }
+            } else if !previousWasSpace && !filtered.isEmpty {
+                filtered.append(" ")
+                previousWasSpace = true
+            }
+        }
+        let collapsed = filtered.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !collapsed.isEmpty else {
+            return fallback
+        }
+        var capped = ""
+        var byteCount = 0
+        for scalar in collapsed.unicodeScalars {
+            let scalarText = String(scalar)
+            let scalarBytes = scalarText.utf8.count
+            if byteCount + scalarBytes > maxBytes {
+                break
+            }
+            capped.append(scalarText)
+            byteCount += scalarBytes
+        }
+        let finalLabel = capped.trimmingCharacters(in: .whitespacesAndNewlines)
+        return finalLabel.isEmpty ? fallback : finalLabel
     }
 
     private func priorityRank(_ phase: String) -> Int {

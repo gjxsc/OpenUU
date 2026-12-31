@@ -893,8 +893,10 @@ struct AgentMonitorExtendedAdaptersTests {
                 context: AgentMonitorAdapterContext(now: now, homeDirectory: home.url)
             )
             try check(runningOut.health.status == "ok", "Gemini health must be ok")
+            try check(!runningOut.health.coverage.contains("+"), "Gemini coverage must not include unsupported '+' wire character")
             try check(runningOut.records.count == 1, "expected 1 active Gemini chat")
             try check(runningOut.records[0].phase == "running", "active stream with proactiveRollover must stay running")
+            try check(!runningOut.records[0].coverage.contains("+"), "Gemini record coverage must not include unsupported '+' wire character")
             try check(runningOut.records[0].projectLabel == "Gemini", "projectLabel must be Gemini")
             let encoded = String(data: try JSONEncoder().encode(runningOut), encoding: .utf8) ?? ""
             try check(!encoded.contains("c_gemini_active_01"), "raw chat UUID must not leak")

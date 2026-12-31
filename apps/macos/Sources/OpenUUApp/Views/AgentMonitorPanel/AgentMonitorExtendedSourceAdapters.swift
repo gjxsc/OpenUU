@@ -2621,7 +2621,7 @@ struct AgentMonitorGeminiAdapter: AgentMonitorReadOnlySourceAdapter {
                     source: source,
                     status: "offline",
                     hostVersion: "Gemini.app",
-                    coverage: "Gemini.app SQLite + diagnostic log (read-only)",
+                    coverage: "Gemini.app SQLite and diagnostic log (read-only)",
                     confidence: "unknown",
                     observedAtMs: context.nowMs,
                     detail: "未检测到 Gemini.app 本地安装或缓存目录"
@@ -2633,7 +2633,7 @@ struct AgentMonitorGeminiAdapter: AgentMonitorReadOnlySourceAdapter {
         let chats = readChatMetadata(cacheDirectory: cacheDir, nowMs: context.nowMs)
         let stream = readLatestStreamState(cacheDirectory: cacheDir, nowMs: context.nowMs)
         let coverage = stream != nil
-            ? "Gemini.app SQLite + diagnostic log (read-only)"
+            ? "Gemini.app SQLite and diagnostic log (read-only)"
             : "Gemini.app SQLite metadata (read-only)"
 
         let staleThresholdMs: UInt64 = 1_800_000
